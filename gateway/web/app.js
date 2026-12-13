@@ -1444,7 +1444,14 @@ async function createSession(agentId) {
   const requestId = pending?.requestId || crypto.randomUUID();
   const scope = agentPickerScope();
   if (!state.live || (!pending && (state.createOptions?.scope !== scope || !state.createOptions.agents.some(agent => agent.id === agentId)))) return;
-  const params = pending?.params || { instance_id: state.instanceId, epoch: state.epoch, title: null, agent_id: agentId };
+  const selectedProject = selectedCreateProject();
+  const params = pending?.params || {
+    instance_id: state.instanceId,
+    epoch: state.epoch,
+    title: null,
+    agent_id: agentId,
+    ...(selectedProject ? { project_root: selectedProject.project_root, workspace_id: selectedProject.workspace_id } : {}),
+  };
   const agentName = pending?.agentName || state.createOptions.agents.find(agent => agent.id === agentId).name;
   const creationKey = `zedlink.pendingCreation.${targetScope()}`;
   const creation = { scope, requestId, params, agentName };
@@ -1493,6 +1500,43 @@ function agentPickerScope() {
 let agentOptionsRequest = 0;
 let agentPickerAnchor = null;
 let agentPickerMode = "switch";
+function selectedCreateProject() {
+  const projects = state.createOptions?.projects;
+  if (!Array.isArray(projects) || !projects.length) return null;
+  const select = $("agent-picker-project");
+  const chosen = select?.value;
+  return projects.find(project => project.workspace_id === chosen || project.project_root === chosen) || projects[0];
+}
+function syncCreateProjectSelector() {
+  const row = $("agent-picker-project-row");
+  const select = $("agent-picker-project");
+  if (!row || !select) return;
+  const available = state.createOptions?.scope === agentPickerScope();
+  const projects = available && Array.isArray(state.createOptions.projects) ? state.createOptions.projects : [];
+  const show = agentPickerMode === "new" && projects.length > 1;
+  row.classList.toggle("hidden", !show);
+  if (!show) return;
+  const activeThread = state.threads.find(thread => thread.thread_id === state.threadId);
+  const currentValue = select.value;
+  const signature = JSON.stringify(projects.map(project => [project.workspace_id, project.name, project.project_root]));
+  if (select.dataset.signature !== signature) {
+    select.dataset.signature = signature;
+    select.replaceChildren();
+    for (const project of projects) {
+      const option = document.createElement("option");
+      option.value = project.workspace_id || project.project_root;
+      option.textContent = project.name || project.project_root;
+      option.title = project.project_root;
+      select.append(option);
+    }
+    const preferred = projects.find(project =>
+      (currentValue && (project.workspace_id === currentValue || project.project_root === currentValue))
+      || (activeThread?.workspace_id && project.workspace_id === activeThread.workspace_id)
+      || (activeThread?.project_root && project.project_root === activeThread.project_root));
+    if (preferred) select.value = preferred.workspace_id || preferred.project_root;
+  }
+  select.disabled = state.creatingThread || !!pendingCreation();
+}
 function agentDestination(agentId) {
   if (state.threadId && selectedAgent().id === agentId) return state.threadId;
   const seen = sessionSeen();
@@ -1505,6 +1549,7 @@ function renderAgentPicker() {
   const agents = available ? state.createOptions.agents : [];
   const list = $("agent-picker-options");
   $("agent-picker-title").textContent = agentPickerMode === "new" ? "New chat with" : "Switch agent";
+  syncCreateProjectSelector();
   $("create-session").classList.toggle("hidden", !pending);
   $("create-session").disabled = !pending || state.creatingThread || !state.live || !state.capabilities.includes("thread.create");
   $("create-session").textContent = state.creatingThread ? "Starting…" : "Check / retry creation";
@@ -1566,7 +1611,15 @@ async function loadCreateOptions() {
       seen.add(agent.id); return true;
     }).sort((a, b) => a.name.localeCompare(b.name));
     if (!agents.length) throw new Error("No agents were reported by Zed.");
-    state.createOptions = { ...result, agents, scope };
+    const projects = Array.isArray(result.projects)
+      ? result.projects.filter(project => project && typeof project.project_root === "string" && project.project_root)
+        .map(project => ({
+          workspace_id: typeof project.workspace_id === "string" ? project.workspace_id : "",
+          name: typeof project.name === "string" && project.name ? project.name : project.project_root.split("/").filter(Boolean).pop() || project.project_root,
+          project_root: project.project_root,
+        }))
+      : [];
+    state.createOptions = { ...result, agents, projects, scope };
     $("new-session-help").textContent = state.capabilities.includes("thread.create")
       ? "Each agent keeps its own conversations."
       : "Enable session creation in Zed to start new chats.";
@@ -1825,7 +1878,7 @@ function renderThreads() {
   }
   $("edit-session-tag").disabled = !state.threadId;
   const searched = state.threads.filter((thread) =>
-    `${thread.title || ""} ${normalizeAgent(thread.agent).name} ${thread.thread_id} ${tags[thread.thread_id] || ""}`.toLocaleLowerCase().includes(query)
+    `${thread.title || ""} ${thread.project_name || ""} ${thread.project_root || ""} ${normalizeAgent(thread.agent).name} ${thread.thread_id} ${tags[thread.thread_id] || ""}`.toLocaleLowerCase().includes(query)
     && (!tagSelect.value || tags[thread.thread_id] === tagSelect.value));
   const counts = { All: searched.length, "Needs attention": 0, Running: 0, Pinned: 0 };
   for (const thread of searched) {
@@ -1860,12 +1913,14 @@ function renderThreads() {
     const seenAt = Number(seen[id]) || 0;
     const group = activity.attention ? 0 : activity.running ? 1 : pinned ? 2 : seenAt ? 3 : 4;
     const agent = normalizeAgent(thread.agent);
+    const projectLabel = typeof thread.project_name === "string" ? thread.project_name : "";
+    const displayTag = [projectLabel, tags[id]].filter(Boolean).join(" · ");
     groups[group].sessions.push({
       id, title: thread.title || "Untitled Agent thread", agent: agent.name, agentImage: agentImage(agent),
       status: `${state.live ? "" : "Last known: "}${activity.label}`,
       running: !!(activity.running && state.live), attention: !!activity.attention,
       active: id === state.threadId, pinned, updated: sessionUpdated.has(sessionKey(thread)),
-      tag: tags[id] || "", seenAt,
+      tag: displayTag, seenAt,
     });
   }
   const filtered = !!tagSelect.value || sessionFilter !== "All";
