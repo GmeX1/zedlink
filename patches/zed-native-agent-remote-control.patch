@@ -1,43 +1,63 @@
 diff --git a/Cargo.lock b/Cargo.lock
-index 2da8b67677..2fa5356126 100644
+index 4f00b8e..fd49551 100644
 --- a/Cargo.lock
 +++ b/Cargo.lock
-@@ -484,3 +484,5 @@ dependencies = [
+@@ -482,7 +482,9 @@ dependencies = [
+  "command_palette_hooks",
+  "component",
   "context_server",
 + "dap",
   "db",
 + "debugger_ui",
   "editor",
-@@ -543,3 +545,5 @@ dependencies = [
+  "eval_utils",
+  "extension",
+@@ -541,7 +543,9 @@ dependencies = [
+  "serde_json",
+  "serde_json_lenient",
   "settings",
 + "sha2 0.10.9",
   "shlex 2.0.1",
 + "smol",
   "streaming_diff",
-@@ -562,2 +566,3 @@ dependencies = [
+  "task",
+  "telemetry",
+@@ -560,6 +564,7 @@ dependencies = [
+  "vim",
+  "watch",
   "workspace",
 + "worktree",
   "zed_actions",
-@@ -16746,3 +16751,5 @@ dependencies = [
+ ]
+ 
+@@ -16730,7 +16735,9 @@ dependencies = [
+  "serde_json",
+  "settings",
   "shell_command_parser",
 + "smol",
   "strum 0.28.0",
 + "task",
   "telemetry",
+  "theme",
+  "theme_settings",
 diff --git a/README.md b/README.md
-index 9f641fb384..24840eec03 100644
+index 9f641fb..24840ee 100644
 --- a/README.md
 +++ b/README.md
-@@ -1 +1,4 @@
+@@ -1,3 +1,6 @@
 +> [!IMPORTANT]
 +> Remove this line to confirm you've reviewed this PR before submitting.
 +
  # Zed
+ 
+ [![Zed](https://img.shields.io/endpoint?url=https://raw.githubusercontent.com/zed-industries/zed/main/assets/badge/v0.json)](https://zed.dev)
 diff --git a/assets/settings/default.json b/assets/settings/default.json
-index 42e347291d..8596de5b3d 100644
+index e639389..f99f249 100644
 --- a/assets/settings/default.json
 +++ b/assets/settings/default.json
-@@ -2997,2 +2997,33 @@
+@@ -2991,6 +2991,40 @@
+   //   - "proxy": "socks5h://localhost:10808"
+   //   - "proxy": "http://127.0.0.1:10809"
    "proxy": "",
 +  // Configure the private local bridge used by ZedLink. Only Agent threads
 +  // explicitly exposed with /remote-control become available remotely.
@@ -45,6 +65,9 @@ index 42e347291d..8596de5b3d 100644
 +    "enabled": false,
 +    "state_directory": "",
 +    "project_root": "",
++    "allowed_project_roots": [],
++    "allow_all_workspaces": false,
++    "auto_expose": false,
 +    "start_gateway_on_launch": true,
 +    "manager_path": "",
 +    "allow_session_creation": true,
@@ -71,11 +94,15 @@ index 42e347291d..8596de5b3d 100644
 +    "connection_origin_tls_name": "",
 +  },
    // Set to configure aliases for the command palette.
+   // When typing a query which is a key of this object, the value will be used instead.
+   //
 diff --git a/crates/acp_thread/src/acp_thread.rs b/crates/acp_thread/src/acp_thread.rs
-index 6927468e98..f7d49d1f63 100644
+index d2bf29b..b15253f 100644
 --- a/crates/acp_thread/src/acp_thread.rs
 +++ b/crates/acp_thread/src/acp_thread.rs
-@@ -4522,2 +4522,11 @@ impl AcpThread {
+@@ -4520,6 +4520,15 @@ impl AcpThread {
+         }
+     }
  
 +    pub fn current_turn_id(&self) -> Option<u64> {
 +        if let Some(turn) = &self.running_turn {
@@ -87,74 +114,122 @@ index 6927468e98..f7d49d1f63 100644
 +    }
 +
      /// Whether the agent reports this session's foreground state, rather than Zed
+     /// deriving it from its own prompt turns.
+     pub fn uses_reported_activity(&self) -> bool {
 diff --git a/crates/agent_ui/Cargo.toml b/crates/agent_ui/Cargo.toml
-index e6be8b373d..82fe43e434 100644
+index e6be8b3..82fe43e 100644
 --- a/crates/agent_ui/Cargo.toml
 +++ b/crates/agent_ui/Cargo.toml
-@@ -51,2 +51,4 @@ context_server.workspace = true
+@@ -49,6 +49,8 @@ command_palette_hooks.workspace = true
+ component.workspace = true
+ context_server.workspace = true
  db.workspace = true
 +debugger_ui.workspace = true
 +dap.workspace = true
  editor.workspace = true
-@@ -100,2 +102,4 @@ serde.workspace = true
+ eval_utils = { workspace = true, optional = true }
+ extension.workspace = true
+@@ -98,6 +100,8 @@ schemars.workspace = true
+ search.workspace = true
+ serde.workspace = true
  serde_json.workspace = true
 +sha2.workspace = true
 +smol.workspace = true
  serde_json_lenient.workspace = true
-@@ -117,2 +121,3 @@ uuid.workspace = true
+ settings.workspace = true
+ streaming_diff.workspace = true
+@@ -115,6 +119,7 @@ url.workspace = true
+ util.workspace = true
+ uuid.workspace = true
  watch.workspace = true
 +worktree.workspace = true
  workspace.workspace = true
+ git_ui_core.workspace = true
+ zed_actions.workspace = true
 diff --git a/crates/agent_ui/src/agent_ui.rs b/crates/agent_ui/src/agent_ui.rs
-index c55646c5b2..11e3b52dc7 100644
+index 07de28f..4d5af24 100644
 --- a/crates/agent_ui/src/agent_ui.rs
 +++ b/crates/agent_ui/src/agent_ui.rs
-@@ -36,2 +36,4 @@ mod ui;
+@@ -35,6 +35,8 @@ pub mod thread_worktree_archive;
+ pub mod threads_archive_view;
+ mod ui;
  mod unicode_confusables;
 +#[cfg(unix)]
 +mod zedlink_probe;
  
-@@ -688,2 +690,6 @@ pub fn init(
+ use std::rc::Rc;
+ use std::sync::Arc;
+@@ -679,6 +681,10 @@ pub fn init(
+         init_language_model_settings(cx);
+     }
      agent_panel::init(cx);
 +    #[cfg(unix)]
 +    if !is_eval {
 +        zedlink_probe::init(cx);
 +    }
      context_server_configuration::init(language_registry, fs.clone(), cx);
+     thread_metadata_store::init(cx);
+     terminal_thread_metadata_store::init(cx);
 diff --git a/crates/agent_ui/src/completion_provider.rs b/crates/agent_ui/src/completion_provider.rs
-index 2f5ecb7d42..dc2499874e 100644
+index 3f749bb..92c9b73 100644
 --- a/crates/agent_ui/src/completion_provider.rs
 +++ b/crates/agent_ui/src/completion_provider.rs
-@@ -201,2 +201,4 @@ pub enum PromptLocalCommand {
+@@ -199,6 +199,8 @@ impl PromptContextAction {
+ pub enum PromptLocalCommand {
+     ThumbsUp,
      ThumbsDown,
 +    #[cfg(unix)]
 +    RemoteControl,
  }
-@@ -208,2 +210,4 @@ impl PromptLocalCommand {
+ 
+ impl PromptLocalCommand {
+@@ -206,6 +208,8 @@ impl PromptLocalCommand {
+         match self {
+             Self::ThumbsUp => "helpful",
              Self::ThumbsDown => "not-helpful",
 +            #[cfg(unix)]
 +            Self::RemoteControl => "remote-control",
          }
-@@ -215,2 +219,4 @@ impl PromptLocalCommand {
+     }
+ 
+@@ -213,6 +217,8 @@ impl PromptLocalCommand {
+         match self {
+             Self::ThumbsUp => "Positive Feedback",
              Self::ThumbsDown => "Negative Feedback",
 +            #[cfg(unix)]
 +            Self::RemoteControl => "Remote Control",
          }
-@@ -226,2 +232,4 @@ impl PromptLocalCommand {
+     }
+ 
+@@ -224,6 +230,8 @@ impl PromptLocalCommand {
+             Self::ThumbsDown => {
+                 "Rate this response as not helpful. Sends the current conversation to the Zed team."
              }
 +            #[cfg(unix)]
 +            Self::RemoteControl => "Expose or stop exposing this native Agent thread to ZedLink.",
          }
-@@ -233,2 +241,4 @@ impl PromptLocalCommand {
+     }
+ 
+@@ -231,6 +239,8 @@ impl PromptLocalCommand {
+         match self {
+             Self::ThumbsUp => IconName::ThumbsUp,
              Self::ThumbsDown => IconName::ThumbsDown,
 +            #[cfg(unix)]
 +            Self::RemoteControl => IconName::Link,
          }
-@@ -1467,2 +1477,3 @@ impl<T: PromptCompletionProviderDelegate> CompletionProvider for PromptCompletio
+     }
+ }
+@@ -1465,6 +1475,7 @@ impl<T: PromptCompletionProviderDelegate> CompletionProvider for PromptCompletio
+                     Option<Hsla>,
+                     Arc<dyn Fn(CompletionIntent, &mut Window, &mut App) -> bool + Send + Sync>,
                  );
 +                let editor_for_local_command = editor.clone();
                  let slash_candidates: Task<Vec<(SlashCompletionCandidate, Option<SkillInfo>)>> = {
-@@ -1639,6 +1650,8 @@ impl<T: PromptCompletionProviderDelegate> CompletionProvider for PromptCompletio
+                     let source = source.clone();
+                     cx.spawn(async move |_this, cx| {
+@@ -1637,16 +1648,31 @@ impl<T: PromptCompletionProviderDelegate> CompletionProvider for PromptCompletio
+                                     insert_text_mode: None,
+                                     confirm: Some(Arc::new({
                                          let source = source.clone();
 -                                        move |intent, _window, cx| {
 -                                            cx.defer({
@@ -166,7 +241,9 @@ index 2f5ecb7d42..dc2499874e 100644
 +                                                let editor = editor.clone();
 +                                                move |window, cx| match intent {
                                                      CompletionIntent::Complete
-@@ -1648,3 +1661,16 @@ impl<T: PromptCompletionProviderDelegate> CompletionProvider for PromptCompletio
+                                                     | CompletionIntent::CompleteWithInsert
+                                                     | CompletionIntent::CompleteWithReplace => {
+                                                         source.run_local_command(command, cx);
                                                      }
 -                                                    CompletionIntent::Compose => {}
 +                                                    CompletionIntent::Compose => {
@@ -184,11 +261,15 @@ index 2f5ecb7d42..dc2499874e 100644
 +                                                        }
 +                                                    }
                                                  }
+                                             });
+                                             false
 diff --git a/crates/agent_ui/src/conversation_view/message_queue.rs b/crates/agent_ui/src/conversation_view/message_queue.rs
-index 5984ffd186..99980c13a5 100644
+index 5984ffd..99980c1 100644
 --- a/crates/agent_ui/src/conversation_view/message_queue.rs
 +++ b/crates/agent_ui/src/conversation_view/message_queue.rs
-@@ -7,2 +7,8 @@ pub struct QueueEntryId(usize);
+@@ -5,10 +5,17 @@ use super::*;
+ #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+ pub struct QueueEntryId(usize);
  
 +impl QueueEntryId {
 +    pub fn as_usize(self) -> usize {
@@ -197,25 +278,38 @@ index 5984ffd186..99980c13a5 100644
 +}
 +
  pub struct QueueEntry {
-@@ -11,2 +17,3 @@ pub struct QueueEntry {
+     pub id: QueueEntryId,
+     pub content: Vec<acp_v2::ContentBlock>,
      pub tracked_buffers: Vec<Entity<Buffer>>,
 +    pub remote_request_id: Option<String>,
      /// When true, this message interrupts the agent at the next turn boundary
+     /// instead of waiting for generation to fully complete. Only the front
+     /// entry's value matters, since messages are delivered in FIFO order.
 diff --git a/crates/agent_ui/src/conversation_view/thread_view.rs b/crates/agent_ui/src/conversation_view/thread_view.rs
-index 3cad48c440..4d6272a9e0 100644
+index 7f61b57..09eb03f 100644
 --- a/crates/agent_ui/src/conversation_view/thread_view.rs
 +++ b/crates/agent_ui/src/conversation_view/thread_view.rs
-@@ -788,2 +788,4 @@ pub struct ThreadView {
+@@ -786,6 +786,8 @@ pub struct ThreadView {
+     _sandbox_status_refresh_task: Option<Task<()>>,
+     pub hovered_edited_file_buttons: Option<usize>,
      pub current_submission: Option<SubmissionId>,
 +    remote_submission: Option<(SubmissionId, String, usize)>,
 +    remote_submissions: std::collections::VecDeque<(SubmissionId, String, usize)>,
      revealed_unsettled_submissions: HashSet<SubmissionId>,
-@@ -1336,2 +1338,4 @@ impl ThreadView {
+     submission_reveal_tasks: HashMap<SubmissionId, Task<()>>,
+     pub _subscriptions: Vec<Subscription>,
+@@ -1334,6 +1336,8 @@ impl ThreadView {
+             _sandbox_status_refresh_task: None,
+             hovered_edited_file_buttons: None,
              current_submission,
 +            remote_submission: None,
 +            remote_submissions: std::collections::VecDeque::new(),
              revealed_unsettled_submissions,
-@@ -1455,2 +1459,84 @@ impl ThreadView {
+             submission_reveal_tasks: HashMap::default(),
+             message_editor,
+@@ -1453,6 +1457,88 @@ impl ThreadView {
+         }
+     }
  
 +    pub(crate) fn send_remote_skill(
 +        &mut self,
@@ -300,7 +394,11 @@ index 3cad48c440..4d6272a9e0 100644
 +    }
 +
      fn run_local_command(
-@@ -1469,2 +1555,15 @@ impl ThreadView {
+         &mut self,
+         command: PromptLocalCommand,
+@@ -1467,6 +1553,19 @@ impl ThreadView {
+             PromptLocalCommand::ThumbsDown => {
+                 self.handle_feedback_click(ThreadFeedback::Negative, window, cx);
              }
 +            #[cfg(unix)]
 +            PromptLocalCommand::RemoteControl => {
@@ -316,7 +414,11 @@ index 3cad48c440..4d6272a9e0 100644
 +                }
 +            }
          }
-@@ -2237,2 +2336,14 @@ impl ThreadView {
+     }
+ 
+@@ -2235,6 +2334,18 @@ impl ThreadView {
+             return;
+         }
  
 +        let draft = self.message_editor.read(cx).text(cx);
 +        if let Some(command) = self
@@ -331,14 +433,22 @@ index 3cad48c440..4d6272a9e0 100644
 +        }
 +
          let message_editor = self.message_editor.clone();
-@@ -2315,2 +2426,6 @@ impl ThreadView {
+ 
+         let is_editor_empty = message_editor.read(cx).is_empty(cx);
+@@ -2313,6 +2424,10 @@ impl ThreadView {
+         self.send_impl(message_editor, window, cx)
+     }
  
 +    pub(crate) fn is_loading_message_contents(&self) -> bool {
 +        self.is_loading_contents
 +    }
 +
      /// Sends a bare `/command` turn and queues everything the user typed after
-@@ -2426,2 +2541,54 @@ impl ThreadView {
+     /// it as a follow-up message. The queued remainder auto-processes when the
+     /// command turn stops, so e.g. `/compact do X` compacts and then runs `do X`
+@@ -2424,6 +2539,58 @@ impl ThreadView {
+         is_native_command: bool,
+         window: &mut Window,
          cx: &mut Context<Self>,
 +    ) {
 +        self.send_content_with_remote_origin(contents_task, is_native_command, None, window, cx);
@@ -393,24 +503,34 @@ index 3cad48c440..4d6272a9e0 100644
 +        window: &mut Window,
 +        cx: &mut Context<Self>,
      ) {
-@@ -2514,3 +2681,4 @@ impl ThreadView {
+         let session_id = self.thread.read(cx).session_id().clone();
+         let parent_session_id = self.thread.read(cx).parent_session_id().cloned();
+@@ -2512,7 +2679,8 @@ impl ThreadView {
+             }
+ 
              let turn_start_time = Instant::now();
 -            let send = thread.update(cx, |thread, cx| {
 +            let (send, entry_start_index) = thread.update(cx, |thread, cx| {
 +                let entry_start_index = thread.entries().len();
                  thread.action_log().update(cx, |action_log, cx| {
-@@ -2532,3 +2700,3 @@ impl ThreadView {
+                     for buffer in tracked_buffers {
+                         action_log.buffer_read(buffer, cx)
+@@ -2530,16 +2698,25 @@ impl ThreadView {
+                     side = side
+                 );
  
 -                if is_native_command {
 +                let send = if is_native_command {
                      thread.send_command(contents, cx)
-@@ -2536,3 +2704,4 @@ impl ThreadView {
+                 } else {
                      thread.send(contents, cx)
 -                }
 +                };
 +                (send, entry_start_index)
              })?;
-@@ -2542,2 +2711,10 @@ impl ThreadView {
+             let submission_id = send.id;
+ 
+             let _ = this.update(cx, |this, cx| {
                  this.current_submission = Some(submission_id);
 +                this.remote_submission = remote_request_id.map(|request_id| {
 +                    let record = (submission_id, request_id, entry_start_index);
@@ -421,7 +541,11 @@ index 3cad48c440..4d6272a9e0 100644
 +                    record
 +                });
                  this.sync_generating_indicator(cx);
-@@ -2662,2 +2839,133 @@ impl ThreadView {
+                 cx.notify();
+             });
+@@ -2660,6 +2837,137 @@ impl ThreadView {
+         cx.notify();
+     }
  
 +    pub(crate) fn zedlink_error_summary(&self) -> Option<(&'static str, String, String, bool)> {
 +        self.thread_error.as_ref().map(|error| match error {
@@ -555,7 +679,11 @@ index 3cad48c440..4d6272a9e0 100644
 +    }
 +
      fn emit_thread_error_telemetry(&self, error: &ThreadError, cx: &mut Context<Self>) {
-@@ -2966,2 +3274,25 @@ impl ThreadView {
+         let (error_kind, acp_error_code, message): (&str, Option<SharedString>, SharedString) =
+             match error {
+@@ -2964,6 +3272,29 @@ impl ThreadView {
+         window: &mut Window,
+         cx: &mut Context<Self>,
      ) {
 +        self.add_to_queue_with_remote_origin(content, tracked_buffers, None, window, cx);
 +    }
@@ -581,23 +709,42 @@ index 3cad48c440..4d6272a9e0 100644
 +        cx: &mut Context<Self>,
 +    ) -> QueueEntryId {
          // The ID must be allocated up front so the editor event subscription
-@@ -2999,2 +3330,3 @@ impl ThreadView {
+         // can capture it before the entry (which owns the subscription) exists.
+         let id = self.message_queue.next_id();
+@@ -2997,12 +3328,14 @@ impl ThreadView {
+             id,
+             content,
              tracked_buffers,
 +            remote_request_id,
              steer: false,
-@@ -3005,2 +3337,3 @@ impl ThreadView {
+             editor,
+             _subscription: subscription,
+         });
+         self.sync_queue_flag_to_native_thread(cx);
          cx.notify();
 +        id
      }
-@@ -3069,2 +3402,3 @@ impl ThreadView {
+ 
+     fn handle_queue_editor_event(
+@@ -3067,6 +3400,7 @@ impl ThreadView {
+                     }
+                     entry.content = content;
                      entry.tracked_buffers = tracked_buffers;
 +                    entry.remote_request_id = None;
                  }
-@@ -3190,2 +3524,3 @@ impl ThreadView {
+                 cx.notify();
+             })?;
+@@ -3188,6 +3522,7 @@ impl ThreadView {
+             }
+         }
  
 +        let remote_request_id = entry.remote_request_id.clone();
          // A queued message can itself be a built-in command (e.g. the user typed
-@@ -3232,3 +3567,9 @@ impl ThreadView {
+         // `/compact` while a turn was generating). Detect that so we run it as a
+         // command turn without echoing it as a user message, matching the
+@@ -3230,7 +3565,13 @@ impl ThreadView {
+             Ok(Some((entry.content, entry.tracked_buffers)))
+         });
  
 -        self.send_content(contents_task, is_native_command, window, cx);
 +        self.send_content_with_remote_origin(
@@ -608,7 +755,11 @@ index 3cad48c440..4d6272a9e0 100644
 +            cx,
 +        );
      }
-@@ -8488,2 +8829,7 @@ impl ThreadView {
+ 
+     pub fn move_queued_message_to_main_editor(
+@@ -8486,6 +8827,11 @@ impl ThreadView {
+             commands.push(PromptLocalCommand::ThumbsDown);
+         }
  
 +        #[cfg(unix)]
 +        if self.parent_session_id.is_none() && crate::zedlink_probe::is_available(cx) {
@@ -616,22 +767,34 @@ index 3cad48c440..4d6272a9e0 100644
 +        }
 +
          commands
+     }
+ 
 diff --git a/crates/agent_ui/src/message_editor.rs b/crates/agent_ui/src/message_editor.rs
-index 722767b647..b5b218733b 100644
+index 1f0d595..dd93c03 100644
 --- a/crates/agent_ui/src/message_editor.rs
 +++ b/crates/agent_ui/src/message_editor.rs
-@@ -797,4 +797,3 @@ impl MessageEditor {
+@@ -786,8 +786,7 @@ impl MessageEditor {
+             .all(char::is_whitespace)
+     }
  
 -    #[cfg(test)]
 -    pub fn mention_set(&self) -> &Entity<MentionSet> {
 +    pub(crate) fn mention_set(&self) -> &Entity<MentionSet> {
          &self.mention_set
-@@ -2234,3 +2233,3 @@ fn image_preview_task_for_mention(
+     }
+ 
+@@ -2219,7 +2218,7 @@ fn image_preview_task_for_mention(
+     )
+ }
  
 -fn mention_to_content_block(
 +pub(crate) fn mention_to_content_block(
      uri: &MentionUri,
-@@ -3236,2 +3235,35 @@ mod tests {
+     mention: Option<&Mention>,
+     supports_embedded_context: bool,
+@@ -3221,6 +3220,39 @@ mod tests {
+             invoked.borrow().as_slice(),
+             &[PromptLocalCommand::ThumbsDown],
          );
 +
 +        #[cfg(unix)]
@@ -667,12 +830,14 @@ index 722767b647..b5b218733b 100644
 +            );
 +        }
      }
+ 
+     /// Opening slash-command autocomplete must emit
 diff --git a/crates/agent_ui/src/zedlink_probe.rs b/crates/agent_ui/src/zedlink_probe.rs
 new file mode 100644
-index 0000000000..297b6095bf
+index 0000000..e3dc6f3
 --- /dev/null
 +++ b/crates/agent_ui/src/zedlink_probe.rs
-@@ -0,0 +1,5023 @@
+@@ -0,0 +1,5306 @@
 +use std::{
 +    cell::{Cell, RefCell},
 +    collections::{HashMap, HashSet, VecDeque},
@@ -754,14 +919,114 @@ index 0000000000..297b6095bf
 +    response: mpsc::Sender<Value>,
 +}
 +
++#[derive(Clone, Default)]
++struct WorkspacePolicy {
++    env_project_root: Option<PathBuf>,
++    default_project_root: Option<PathBuf>,
++    allowed_project_roots: Vec<PathBuf>,
++    allow_all_workspaces: bool,
++}
++
++impl WorkspacePolicy {
++    fn from_env(project_root: PathBuf) -> Self {
++        Self {
++            env_project_root: Some(project_root.clone()),
++            default_project_root: Some(project_root),
++            allowed_project_roots: Vec::new(),
++            allow_all_workspaces: false,
++        }
++    }
++
++    fn from_settings(cx: &App) -> Self {
++        let settings = cx
++            .global::<SettingsStore>()
++            .merged_settings()
++            .zedlink
++            .clone();
++        let Some(settings) = settings else {
++            return Self::default();
++        };
++        let canonical_dir = |raw: &str| -> Option<PathBuf> {
++            let trimmed = raw.trim();
++            if trimmed.is_empty() {
++                return None;
++            }
++            let path = PathBuf::from(trimmed);
++            if !path.is_absolute() {
++                return None;
++            }
++            let canonical = fs::canonicalize(path).ok()?;
++            canonical.is_dir().then_some(canonical)
++        };
++        let default_project_root = settings.project_root.as_deref().and_then(canonical_dir);
++        let mut allowed_project_roots = settings
++            .allowed_project_roots
++            .unwrap_or_default()
++            .iter()
++            .filter_map(|raw| canonical_dir(raw))
++            .collect::<Vec<_>>();
++        allowed_project_roots.sort();
++        allowed_project_roots.dedup();
++        Self {
++            env_project_root: None,
++            default_project_root,
++            allowed_project_roots,
++            allow_all_workspaces: settings.allow_all_workspaces.unwrap_or(false),
++        }
++    }
++
++    fn is_configured(&self) -> bool {
++        self.env_project_root.is_some()
++            || self.allow_all_workspaces
++            || self.default_project_root.is_some()
++            || !self.allowed_project_roots.is_empty()
++    }
++
++    fn allows_worktree_path(&self, path: &Path) -> bool {
++        let check = |candidate: &Path| {
++            if let Some(env_root) = self.env_project_root.as_deref() {
++                return candidate == env_root;
++            }
++            if self.allow_all_workspaces {
++                return candidate.is_absolute();
++            }
++            if self
++                .default_project_root
++                .as_deref()
++                .is_some_and(|root| candidate == root)
++            {
++                return true;
++            }
++            self.allowed_project_roots
++                .iter()
++                .any(|root| candidate == root || candidate.starts_with(root))
++        };
++        if check(path) {
++            return true;
++        }
++        fs::canonicalize(path).is_ok_and(|canonical| check(&canonical))
++    }
++
++    fn canonical_worktree_root(&self, path: &Path) -> Option<PathBuf> {
++        if !self.allows_worktree_path(path) {
++            return None;
++        }
++        fs::canonicalize(path)
++            .ok()
++            .filter(|canonical| canonical.is_dir())
++            .or_else(|| path.is_dir().then(|| path.to_path_buf()))
++    }
++}
++
 +struct ProbeState {
-+    project_root: PathBuf,
++    workspace_policy: RefCell<WorkspacePolicy>,
 +    permissions: Cell<ProbePermissions>,
 +    instance_id: String,
 +    epoch: String,
 +    submissions: RefCell<HashMap<String, SubmissionRecord>>,
 +    creations: RefCell<HashMap<String, CreationRecord>>,
 +    exposed_threads: RefCell<HashSet<String>>,
++    unexposed_threads: RefCell<HashSet<String>>,
 +    subscriptions: RefCell<HashMap<String, Subscription>>,
 +    events: RefCell<HashMap<String, ThreadEvents>>,
 +    diffs: RefCell<HashMap<String, DiffRecord>>,
@@ -774,6 +1039,7 @@ index 0000000000..297b6095bf
 +
 +#[derive(Clone, Copy)]
 +struct ProbePermissions {
++    auto_expose: bool,
 +    session_creation: bool,
 +    attachments: bool,
 +    project_context: bool,
@@ -798,6 +1064,10 @@ index 0000000000..297b6095bf
 +            .zedlink
 +            .clone();
 +        Self {
++            auto_expose: settings
++                .as_ref()
++                .and_then(|settings| settings.auto_expose)
++                .unwrap_or(false),
 +            session_creation: settings
 +                .as_ref()
 +                .and_then(|settings| settings.allow_session_creation)
@@ -999,6 +1269,8 @@ index 0000000000..297b6095bf
 +struct CreationRecord {
 +    title: Option<String>,
 +    agent_id: String,
++    project_root: Option<String>,
++    workspace_id: Option<String>,
 +    thread_id: Option<String>,
 +}
 +
@@ -1053,40 +1325,49 @@ index 0000000000..297b6095bf
 +            .filter(|path| !path.is_empty())
 +            .map(PathBuf::from)
 +    });
-+    let environment_paths = || {
-+        Some((
-+            PathBuf::from(std::env::var_os("ZEDLINK_PROBE_DIR")?),
-+            PathBuf::from(std::env::var_os("ZEDLINK_PROBE_PROJECT_ROOT")?),
-+        ))
++    let environment_config = || -> Option<(PathBuf, Result<WorkspacePolicy>)> {
++        let dir = PathBuf::from(std::env::var_os("ZEDLINK_PROBE_DIR")?);
++        let raw_root = PathBuf::from(std::env::var_os("ZEDLINK_PROBE_PROJECT_ROOT")?);
++        let policy = if !raw_root.is_absolute() {
++            Err(anyhow!("project root must be absolute"))
++        } else {
++            fs::canonicalize(raw_root)
++                .context("project root unavailable")
++                .and_then(|root| {
++                    if root.is_dir() {
++                        Ok(WorkspacePolicy::from_env(root))
++                    } else {
++                        Err(anyhow!("project root is not a directory"))
++                    }
++                })
++        };
++        Some((dir, policy))
 +    };
-+    let settings_paths = || {
++    let settings_config = || -> Option<(PathBuf, Result<WorkspacePolicy>)> {
 +        let settings = settings.as_ref()?;
 +        if !settings.enabled.unwrap_or(false) {
 +            return None;
 +        }
 +        let state_directory = settings.state_directory.as_deref()?.trim();
-+        let project_root = settings.project_root.as_deref()?.trim();
-+        if state_directory.is_empty() || project_root.is_empty() {
++        if state_directory.is_empty() {
 +            return None;
 +        }
-+        Some((
-+            PathBuf::from(state_directory).join("probe"),
-+            PathBuf::from(project_root),
-+        ))
++        let policy = WorkspacePolicy::from_settings(cx);
++        if !policy.is_configured() {
++            return None;
++        }
++        Some((PathBuf::from(state_directory).join("probe"), Ok(policy)))
 +    };
-+    let Some((directory, project_root)) = environment_paths().or_else(settings_paths) else {
++    let Some((directory, policy_result)) = environment_config().or_else(settings_config) else {
 +        return;
 +    };
-+    if !directory.is_absolute() || !project_root.is_absolute() {
-+        log::warn!("ZedLink probe requires absolute directory and project paths");
++    if !directory.is_absolute() {
++        log::warn!("ZedLink probe requires an absolute state directory path");
 +        return;
 +    }
 +
 +    let setup = (|| -> Result<(UnixListener, ProbeState)> {
-+        let project_root = fs::canonicalize(project_root).context("project root unavailable")?;
-+        if !project_root.is_dir() {
-+            return Err(anyhow!("project root is not a directory"));
-+        }
++        let policy = policy_result?;
 +
 +        let mut builder = DirBuilder::new();
 +        builder.mode(0o700);
@@ -1113,13 +1394,14 @@ index 0000000000..297b6095bf
 +        Ok((
 +            listener,
 +            ProbeState {
-+                project_root,
++                workspace_policy: RefCell::new(policy),
 +                permissions: Cell::new(permissions),
 +                instance_id: uuid::Uuid::new_v4().to_string(),
 +                epoch: uuid::Uuid::new_v4().to_string(),
 +                submissions: RefCell::new(HashMap::new()),
 +                creations: RefCell::new(HashMap::new()),
 +                exposed_threads: RefCell::new(HashSet::new()),
++                unexposed_threads: RefCell::new(HashSet::new()),
 +                subscriptions: RefCell::new(HashMap::new()),
 +                events: RefCell::new(HashMap::new()),
 +                diffs: RefCell::new(HashMap::new()),
@@ -1140,7 +1422,15 @@ index 0000000000..297b6095bf
 +
 +    cx.observe_global::<SettingsStore>({
 +        let state = state.clone();
-+        move |cx| state.permissions.set(ProbePermissions::from_settings(cx))
++        move |cx| {
++            state.permissions.set(ProbePermissions::from_settings(cx));
++            if state.workspace_policy.borrow().env_project_root.is_none() {
++                let updated = WorkspacePolicy::from_settings(cx);
++                if updated.is_configured() {
++                    *state.workspace_policy.borrow_mut() = updated;
++                }
++            }
++        }
 +    })
 +    .detach();
 +
@@ -1202,17 +1492,35 @@ index 0000000000..297b6095bf
 +
 +pub(crate) fn toggle_thread_exposure(thread: &Entity<AcpThread>, cx: &mut App) -> Option<bool> {
 +    let state = cx.try_global::<ProbeGlobal>()?.0.clone();
-+    if !thread_belongs_to_project(thread, &state.project_root, cx) {
++    if !thread_belongs_to_allowed_workspace(thread, &state, cx) {
 +        return None;
 +    }
 +    let id = thread.read(cx).session_id().to_string();
 +    let was_exposed = state.exposed_threads.borrow_mut().remove(&id);
 +    if was_exposed {
 +        state.subscriptions.borrow_mut().remove(&id);
++        state.unexposed_threads.borrow_mut().insert(id);
 +        Some(false)
 +    } else {
++        state.unexposed_threads.borrow_mut().remove(&id);
 +        expose_thread(&state, thread, cx);
 +        Some(true)
++    }
++}
++
++fn auto_expose_loaded_threads(state: &Rc<ProbeState>, cx: &mut App) {
++    if !state.permissions.get().auto_expose {
++        return;
++    }
++    let loaded = loaded_thread_views(state, cx);
++    for (thread, _) in loaded {
++        let id = thread.read(cx).session_id().to_string();
++        if state.unexposed_threads.borrow().contains(&id)
++            || state.exposed_threads.borrow().contains(&id)
++        {
++            continue;
++        }
++        expose_thread(state, &thread, cx);
 +    }
 +}
 +
@@ -1547,22 +1855,54 @@ index 0000000000..297b6095bf
 +    Ok(())
 +}
 +
-+fn handle_request(request: ProbeRequest, state: &ProbeState, cx: &mut App) -> Value {
++fn handle_request(request: ProbeRequest, state: &Rc<ProbeState>, cx: &mut App) -> Value {
 +    let permissions = state.permissions.get();
 +    if !permissions.allows(&request.method, &request.params) {
 +        return error(&request.request_id, "UNSUPPORTED_CAPABILITY");
 +    }
++    auto_expose_loaded_threads(state, cx);
 +    match request.method.as_str() {
-+        "instance.info" => success(
-+            &request.request_id,
-+            json!({
-+                "instance_id": state.instance_id,
-+                "epoch": state.epoch,
-+                "capabilities": permissions.capabilities(),
-+                "project": state.project_root.file_name().and_then(|name| name.to_str()),
-+                "provisional": true,
-+            }),
-+        ),
++        "instance.info" => {
++            let open_workspaces = loaded_project_workspaces(state, cx);
++            let default_project = state
++                .workspace_policy
++                .borrow()
++                .default_project_root
++                .as_ref()
++                .and_then(|root| {
++                    root.file_name()
++                        .and_then(|name| name.to_str())
++                        .map(str::to_owned)
++                })
++                .or_else(|| {
++                    open_workspaces.first().and_then(|(_, root)| {
++                        root.file_name()
++                            .and_then(|name| name.to_str())
++                            .map(str::to_owned)
++                    })
++                });
++            let projects = open_workspaces
++                .iter()
++                .map(|(workspace, root)| {
++                    json!({
++                        "workspace_id": workspace.entity_id().as_u64().to_string(),
++                        "name": root.file_name().and_then(|name| name.to_str()),
++                        "project_root": root.to_string_lossy(),
++                    })
++                })
++                .collect::<Vec<_>>();
++            success(
++                &request.request_id,
++                json!({
++                    "instance_id": state.instance_id,
++                    "epoch": state.epoch,
++                    "capabilities": permissions.capabilities(),
++                    "project": default_project,
++                    "projects": projects,
++                    "provisional": true,
++                }),
++            )
++        }
 +        "request.status" => {
 +            if request.params.get("instance_id").and_then(Value::as_str)
 +                != Some(state.instance_id.as_str())
@@ -1588,7 +1928,7 @@ index 0000000000..297b6095bf
 +            if !state.exposed_threads.borrow().contains(&record.thread_id) {
 +                return error(&request.request_id, "THREAD_NOT_EXPOSED");
 +            }
-+            let entry_index = loaded_thread_views(&state.project_root, cx)
++            let entry_index = loaded_thread_views(state, cx)
 +                .into_iter()
 +                .find(|(thread, _)| thread.read(cx).session_id().to_string() == record.thread_id)
 +                .and_then(|(thread, view)| {
@@ -1607,9 +1947,9 @@ index 0000000000..297b6095bf
 +        }
 +        "thread.list" => {
 +            let mut seen = HashSet::new();
-+            let threads = loaded_thread_views(&state.project_root, cx)
++            let threads = loaded_thread_views_with_workspace(state, cx)
 +                .into_iter()
-+                .filter_map(|(thread, view)| {
++                .filter_map(|(workspace, project_root, thread, view)| {
 +                    let thread = thread.read(cx);
 +                    let id = thread.session_id().to_string();
 +                    (state.exposed_threads.borrow().contains(&id) && seen.insert(id.clone())).then(
@@ -1622,6 +1962,9 @@ index 0000000000..297b6095bf
 +                                zedlink_retry_value(view.read(cx).zedlink_retry_status());
 +                            json!({
 +                                "thread_id": id,
++                                "workspace_id": workspace.entity_id().as_u64().to_string(),
++                                "project_name": project_root.file_name().and_then(|name| name.to_str()),
++                                "project_root": project_root.to_string_lossy(),
 +                                "agent": thread_agent_value(&view, cx),
 +                                "title": thread.title().map(|title| title.to_string()),
 +                                "status": format!("{:?}", thread.status()),
@@ -1655,7 +1998,7 @@ index 0000000000..297b6095bf
 +            if !state.exposed_threads.borrow().contains(id) {
 +                return error(&request.request_id, "THREAD_NOT_EXPOSED");
 +            }
-+            let Some((thread, view)) = loaded_thread_views(&state.project_root, cx)
++            let Some((thread, view)) = loaded_thread_views(state, cx)
 +                .into_iter()
 +                .find(|(thread, _)| thread.read(cx).session_id().to_string() == id)
 +            else {
@@ -1823,7 +2166,7 @@ index 0000000000..297b6095bf
 +                    Err(code) => return error(&request.request_id, code),
 +                }
 +            } else {
-+                let Some(thread) = loaded_threads(&state.project_root, cx)
++                let Some(thread) = loaded_threads(state, cx)
 +                    .into_iter()
 +                    .find(|thread| thread.read(cx).session_id().to_string() == id)
 +                else {
@@ -1871,7 +2214,7 @@ index 0000000000..297b6095bf
 +                return error(&request.request_id, "INVALID_REQUEST");
 +            };
 +            if !state.exposed_threads.borrow().contains(id)
-+                || !loaded_threads(&state.project_root, cx)
++                || !loaded_threads(state, cx)
 +                    .into_iter()
 +                    .any(|thread| thread.read(cx).session_id().to_string() == id)
 +            {
@@ -1980,10 +2323,29 @@ index 0000000000..297b6095bf
 +        _ => return error(&request.request_id, "INVALID_REQUEST"),
 +    };
 +
++    let requested_project_root = match request.params.get("project_root") {
++        None | Some(Value::Null) => None,
++        Some(Value::String(root)) if !root.trim().is_empty() && root.len() <= 4096 => {
++            Some(root.trim().to_string())
++        }
++        _ => return error(&request.request_id, "INVALID_REQUEST"),
++    };
++    let requested_workspace_id = match request.params.get("workspace_id") {
++        None | Some(Value::Null) => None,
++        Some(Value::String(id)) if !id.trim().is_empty() && id.len() <= 64 => {
++            Some(id.trim().to_string())
++        }
++        _ => return error(&request.request_id, "INVALID_REQUEST"),
++    };
++
 +    {
 +        let creations = state.creations.borrow();
 +        if let Some(previous) = creations.get(&request.request_id) {
-+            if previous.title != title || previous.agent_id != agent_id {
++            if previous.title != title
++                || previous.agent_id != agent_id
++                || previous.project_root != requested_project_root
++                || previous.workspace_id != requested_workspace_id
++            {
 +                return error(&request.request_id, "REQUEST_CONFLICT");
 +            }
 +            return creation_result(&request.request_id, previous);
@@ -1993,27 +2355,40 @@ index 0000000000..297b6095bf
 +        }
 +    }
 +
-+    let panel = workspace::AppState::global(cx)
-+        .workspace_store
-+        .read(cx)
-+        .workspaces()
-+        .filter_map(|workspace| workspace.upgrade())
-+        .find_map(|workspace| {
-+            let workspace = workspace.read(cx);
-+            let project = workspace.project().clone();
-+            let matches_project = project
-+                .read(cx)
-+                .visible_worktrees(cx)
-+                .any(|worktree| worktree.read(cx).abs_path().as_ref() == state.project_root);
-+            matches_project
-+                .then(|| {
-+                    workspace
-+                        .panel::<AgentPanel>(cx)
-+                        .map(|panel| (panel, project))
-+                })
-+                .flatten()
-+        });
-+    let Some((panel, project)) = panel else {
++    let allowed_panels = loaded_project_workspaces(state, cx)
++        .into_iter()
++        .filter_map(|(workspace, root)| {
++            let workspace_id = workspace.entity_id().as_u64().to_string();
++            let workspace_ref = workspace.read(cx);
++            let project = workspace_ref.project().clone();
++            workspace_ref
++                .panel::<AgentPanel>(cx)
++                .map(|panel| (workspace_id, root, panel, project))
++        })
++        .collect::<Vec<_>>();
++    let default_root = state.workspace_policy.borrow().default_project_root.clone();
++    let requested_canonical = requested_project_root
++        .as_deref()
++        .and_then(|root| fs::canonicalize(root).ok());
++    let selected = if let Some(ref target_ws) = requested_workspace_id {
++        allowed_panels
++            .into_iter()
++            .find(|(ws_id, _, _, _)| ws_id == target_ws)
++    } else if let Some(ref target_root) = requested_project_root {
++        allowed_panels.into_iter().find(|(_, root, _, _)| {
++            root.to_string_lossy() == target_root.as_str()
++                || requested_canonical
++                    .as_deref()
++                    .is_some_and(|canonical| root == canonical)
++        })
++    } else {
++        allowed_panels
++            .iter()
++            .find(|(_, root, _, _)| default_root.as_deref() == Some(root.as_path()))
++            .cloned()
++            .or_else(|| allowed_panels.into_iter().next())
++    };
++    let Some((_, _, panel, project)) = selected else {
 +        return error(&request.request_id, "INSTANCE_UNAVAILABLE");
 +    };
 +    let agent = if agent_id == agent::ZED_AGENT_ID.as_ref() {
@@ -2060,6 +2435,8 @@ index 0000000000..297b6095bf
 +        CreationRecord {
 +            title,
 +            agent_id,
++            project_root: requested_project_root,
++            workspace_id: requested_workspace_id,
 +            thread_id: None,
 +        },
 +    );
@@ -2087,29 +2464,35 @@ index 0000000000..297b6095bf
 +}
 +
 +fn create_thread_options(request: &ProbeRequest, state: &ProbeState, cx: &mut App) -> Value {
-+    let panel = workspace::AppState::global(cx)
-+        .workspace_store
-+        .read(cx)
-+        .workspaces()
-+        .filter_map(|workspace| workspace.upgrade())
-+        .find_map(|workspace| {
-+            let workspace = workspace.read(cx);
-+            let project = workspace.project().clone();
-+            let matches_project = project
-+                .read(cx)
-+                .visible_worktrees(cx)
-+                .any(|worktree| worktree.read(cx).abs_path().as_ref() == state.project_root);
-+            matches_project
-+                .then(|| {
-+                    workspace
-+                        .panel::<AgentPanel>(cx)
-+                        .map(|panel| (panel, project))
-+                })
-+                .flatten()
-+        });
-+    let Some((_panel, project)) = panel else {
++    let allowed_panels = loaded_project_workspaces(state, cx)
++        .into_iter()
++        .filter_map(|(workspace, root)| {
++            let workspace_id = workspace.entity_id().as_u64().to_string();
++            let workspace_ref = workspace.read(cx);
++            let project = workspace_ref.project().clone();
++            workspace_ref
++                .panel::<AgentPanel>(cx)
++                .map(|panel| (workspace_id, root, panel, project))
++        })
++        .collect::<Vec<_>>();
++    let default_root = state.workspace_policy.borrow().default_project_root.clone();
++    let Some((_, primary_root, _panel, project)) = allowed_panels
++        .iter()
++        .find(|(_, root, _, _)| default_root.as_deref() == Some(root.as_path()))
++        .or_else(|| allowed_panels.first())
++    else {
 +        return error(&request.request_id, "INSTANCE_UNAVAILABLE");
 +    };
++    let projects = allowed_panels
++        .iter()
++        .map(|(workspace_id, root, _, _)| {
++            json!({
++                "workspace_id": workspace_id,
++                "name": root.file_name().and_then(|name| name.to_str()),
++                "project_root": root.to_string_lossy(),
++            })
++        })
++        .collect::<Vec<_>>();
 +    let agent_store = project.read(cx).agent_server_store().clone();
 +    let store = agent_store.read(cx);
 +    let mut agents = vec![json!({
@@ -2129,7 +2512,8 @@ index 0000000000..297b6095bf
 +        json!({
 +            "instance_id": state.instance_id,
 +            "epoch": state.epoch,
-+            "project": state.project_root.file_name().and_then(|name| name.to_str()),
++            "project": primary_root.file_name().and_then(|name| name.to_str()),
++            "projects": projects,
 +            "agents": agents,
 +        }),
 +    )
@@ -2154,7 +2538,7 @@ index 0000000000..297b6095bf
 +    if !state.exposed_threads.borrow().contains(thread_id) {
 +        return error(&request.request_id, "THREAD_NOT_EXPOSED");
 +    }
-+    let Some(thread) = loaded_threads(&state.project_root, cx)
++    let Some(thread) = loaded_threads(state, cx)
 +        .into_iter()
 +        .find(|thread| thread.read(cx).session_id().to_string() == thread_id)
 +    else {
@@ -2188,6 +2572,10 @@ index 0000000000..297b6095bf
 +    if !state.exposed_threads.borrow_mut().remove(thread_id) {
 +        return error(&request.request_id, "THREAD_NOT_EXPOSED");
 +    }
++    state
++        .unexposed_threads
++        .borrow_mut()
++        .insert(thread_id.to_string());
 +    state.subscriptions.borrow_mut().remove(thread_id);
 +    state.events.borrow_mut().remove(thread_id);
 +    success(
@@ -2202,10 +2590,11 @@ index 0000000000..297b6095bf
 +    thread: &Entity<AcpThread>,
 +    cx: &mut App,
 +) {
-+    if !thread_belongs_to_project(thread, &state.project_root, cx) {
++    if !thread_belongs_to_allowed_workspace(thread, state, cx) {
 +        return;
 +    }
 +    let thread_id = thread.read(cx).session_id().to_string();
++    state.unexposed_threads.borrow_mut().remove(&thread_id);
 +    let creation = state.creations.borrow();
 +    let Some(record) = creation.get(request_id) else {
 +        return;
@@ -2363,8 +2752,13 @@ index 0000000000..297b6095bf
 +                    AuthorizationKind::ActionChoice => "action_choice",
 +                },
 +                "permission_options": permission_options_value(options),
-+                "can_approve_once": details_available && options.allow_once_option_id().is_some(),
-+                "can_deny_once": options.deny_once_option_id().is_some(),
++                "can_approve_once": details_available
++                    && options
++                        .first_option_of_kind(acp::PermissionOptionKind::AllowOnce)
++                        .is_some(),
++                "can_deny_once": options
++                    .first_option_of_kind(acp::PermissionOptionKind::RejectOnce)
++                    .is_some(),
 +            });
 +            if let Some(subagent_id) = subagent_id {
 +                approval["subagent_id"] = json!(subagent_id);
@@ -2461,7 +2855,7 @@ index 0000000000..297b6095bf
 +    if !state.exposed_threads.borrow().contains(thread_id) {
 +        return error(&request.request_id, "THREAD_NOT_EXPOSED");
 +    }
-+    let Some((thread, view)) = loaded_thread_views(&state.project_root, cx)
++    let Some((thread, view)) = loaded_thread_views(state, cx)
 +        .into_iter()
 +        .find(|(thread, _)| thread.read(cx).session_id().to_string() == thread_id)
 +    else {
@@ -2506,7 +2900,7 @@ index 0000000000..297b6095bf
 +                Err(code) => return error(&request.request_id, code),
 +            }
 +        } else {
-+            let Some(thread) = loaded_threads(&state.project_root, cx)
++            let Some(thread) = loaded_threads(state, cx)
 +                .into_iter()
 +                .find(|thread| thread.read(cx).session_id().to_string() == thread_id)
 +            else {
@@ -2665,7 +3059,7 @@ index 0000000000..297b6095bf
 +    if !state.exposed_threads.borrow().contains(thread_id) {
 +        return error(&request.request_id, "THREAD_NOT_EXPOSED");
 +    }
-+    let Some((thread, view)) = loaded_thread_views(&state.project_root, cx)
++    let Some((thread, view)) = loaded_thread_views(state, cx)
 +        .into_iter()
 +        .find(|(thread, _)| thread.read(cx).session_id().to_string() == thread_id)
 +    else {
@@ -2690,7 +3084,7 @@ index 0000000000..297b6095bf
 +    if !state.exposed_threads.borrow().contains(parent_thread_id) {
 +        return Err("THREAD_NOT_EXPOSED");
 +    }
-+    let Some((parent, parent_view)) = loaded_thread_views(&state.project_root, cx)
++    let Some((parent, parent_view)) = loaded_thread_views(state, cx)
 +        .into_iter()
 +        .find(|(thread, _)| thread.read(cx).session_id().to_string() == parent_thread_id)
 +    else {
@@ -2936,7 +3330,7 @@ index 0000000000..297b6095bf
 +    if !state.exposed_threads.borrow().contains(thread_id) {
 +        return error(&request.request_id, "THREAD_NOT_EXPOSED");
 +    }
-+    let Some((thread, view)) = loaded_thread_views(&state.project_root, cx)
++    let Some((thread, view)) = loaded_thread_views(state, cx)
 +        .into_iter()
 +        .find(|(thread, _)| thread.read(cx).session_id().to_string() == thread_id)
 +    else {
@@ -3147,7 +3541,7 @@ index 0000000000..297b6095bf
 +    if !state.exposed_threads.borrow().contains(thread_id) {
 +        return None;
 +    }
-+    let (thread, view) = loaded_thread_views(&state.project_root, cx)
++    let (thread, view) = loaded_thread_views(state, cx)
 +        .into_iter()
 +        .find(|(thread, _)| thread.read(cx).session_id().to_string() == thread_id)?;
 +    Some((thread, view))
@@ -3567,7 +3961,7 @@ index 0000000000..297b6095bf
 +    if !state.exposed_threads.borrow().contains(thread_id) {
 +        return Err("THREAD_NOT_EXPOSED");
 +    }
-+    loaded_threads(&state.project_root, cx)
++    loaded_threads(state, cx)
 +        .into_iter()
 +        .find(|thread| thread.read(cx).session_id().to_string() == thread_id)
 +        .ok_or("THREAD_NOT_EXPOSED")
@@ -3577,14 +3971,11 @@ index 0000000000..297b6095bf
 +    request: &ProbeRequest,
 +    state: &ProbeState,
 +    cx: &App,
-+) -> std::result::Result<Entity<worktree::Worktree>, &'static str> {
++) -> std::result::Result<(Entity<worktree::Worktree>, PathBuf), &'static str> {
 +    let thread = exposed_thread_for_request(request, state, cx)?;
 +    let project = thread.read(cx).project().clone();
-+    project
-+        .read(cx)
-+        .visible_worktrees(cx)
-+        .find(|worktree| worktree.read(cx).abs_path().as_ref() == state.project_root)
-+        .ok_or("INSTANCE_UNAVAILABLE")
++    let policy = state.workspace_policy.borrow();
++    primary_allowed_worktree(&project, &policy, cx).ok_or("INSTANCE_UNAVAILABLE")
 +}
 +
 +fn excluded_remote_path(path: &str) -> bool {
@@ -3637,7 +4028,7 @@ index 0000000000..297b6095bf
 +    {
 +        return Err("INVALID_REQUEST");
 +    }
-+    let worktree = exposed_worktree(request, state, cx)?;
++    let (worktree, project_root) = exposed_worktree(request, state, cx)?;
 +    let allowed = worktree.read(cx).entries(false, 0).any(|entry| {
 +        entry.path.as_unix_str() == path
 +            && !entry.is_dir()
@@ -3651,16 +4042,16 @@ index 0000000000..297b6095bf
 +        return Err("FILE_UNAVAILABLE");
 +    }
 +    let candidate =
-+        fs::canonicalize(state.project_root.join(relative)).map_err(|_| "FILE_UNAVAILABLE")?;
-+    if !candidate.starts_with(&state.project_root) || !candidate.is_file() {
++        fs::canonicalize(project_root.join(relative)).map_err(|_| "FILE_UNAVAILABLE")?;
++    if !candidate.starts_with(&project_root) || !candidate.is_file() {
 +        return Err("FILE_UNAVAILABLE");
 +    }
 +    Ok(candidate)
 +}
 +
 +fn project_files(request: &ProbeRequest, state: &ProbeState, cx: &mut App) -> Value {
-+    let worktree = match exposed_worktree(request, state, cx) {
-+        Ok(worktree) => worktree,
++    let (worktree, project_root) = match exposed_worktree(request, state, cx) {
++        Ok(found) => found,
 +        Err(code) => return error(&request.request_id, code),
 +    };
 +    let directory = if request.method == "project.directory" {
@@ -3687,10 +4078,9 @@ index 0000000000..297b6095bf
 +                    && !entry.is_fifo
 +                    && !entry.is_ignored
 +            });
-+            let absolute = fs::canonicalize(state.project_root.join(path));
++            let absolute = fs::canonicalize(project_root.join(path));
 +            if !allowed
-+                || !absolute
-+                    .is_ok_and(|path| path.starts_with(&state.project_root) && path.is_dir())
++                || !absolute.is_ok_and(|path| path.starts_with(&project_root) && path.is_dir())
 +            {
 +                return error(&request.request_id, "FILE_UNAVAILABLE");
 +            }
@@ -3871,8 +4261,8 @@ index 0000000000..297b6095bf
 +        .get("case_sensitive")
 +        .and_then(Value::as_bool)
 +        .unwrap_or(false);
-+    let worktree = match exposed_worktree(request, state, cx) {
-+        Ok(worktree) => worktree,
++    let (worktree, project_root) = match exposed_worktree(request, state, cx) {
++        Ok(found) => found,
 +        Err(code) => return error(&request.request_id, code),
 +    };
 +    let Some(thread_id) = request.params.get("thread_id").and_then(Value::as_str) else {
@@ -3922,7 +4312,6 @@ index 0000000000..297b6095bf
 +        .searches
 +        .borrow_mut()
 +        .insert(key.clone(), SearchRecord::Loading);
-+    let project_root = state.project_root.clone();
 +    let query = query.to_string();
 +    let task = cx.background_spawn(async move {
 +        search_project_paths(
@@ -3975,6 +4364,11 @@ index 0000000000..297b6095bf
 +        Err(code) => return error(&request.request_id, code),
 +    };
 +    let project = thread.read(cx).project().clone();
++    let Some((_, thread_project_root)) =
++        primary_allowed_worktree(&project, &state.workspace_policy.borrow(), cx)
++    else {
++        return error(&request.request_id, "INSTANCE_UNAVAILABLE");
++    };
 +    let Some(repository) = project.read(cx).active_repository(cx) else {
 +        return success(
 +            &request.request_id,
@@ -3997,7 +4391,7 @@ index 0000000000..297b6095bf
 +        .filter(|entry| {
 +            repository
 +                .repo_path_to_abs_path(&entry.repo_path)
-+                .starts_with(&state.project_root)
++                .starts_with(&thread_project_root)
 +        })
 +        .map(|entry| {
 +            json!({
@@ -4160,6 +4554,11 @@ index 0000000000..297b6095bf
 +        return error(&request.request_id, "INVALID_REQUEST");
 +    }
 +    let project = thread.read(cx).project().clone();
++    let Some((_, thread_project_root)) =
++        primary_allowed_worktree(&project, &state.workspace_policy.borrow(), cx)
++    else {
++        return error(&request.request_id, "INSTANCE_UNAVAILABLE");
++    };
 +    let Some(repository) = project.read(cx).active_repository(cx) else {
 +        return error(&request.request_id, "REPOSITORY_UNAVAILABLE");
 +    };
@@ -4190,7 +4589,7 @@ index 0000000000..297b6095bf
 +            };
 +            if !repository
 +                .repo_path_to_abs_path(&entry.repo_path)
-+                .starts_with(&state.project_root)
++                .starts_with(&thread_project_root)
 +                || (stage && entry.status.staging() == StageStatus::Staged)
 +                || (!stage && entry.status.staging() == StageStatus::Unstaged)
 +            {
@@ -4379,7 +4778,7 @@ index 0000000000..297b6095bf
 +    }
 +    drop(submissions);
 +
-+    let Some((thread, view)) = loaded_thread_views(&state.project_root, cx)
++    let Some((thread, view)) = loaded_thread_views(state, cx)
 +        .into_iter()
 +        .find(|(thread, _)| thread.read(cx).session_id().to_string() == thread_id)
 +    else {
@@ -4652,8 +5051,8 @@ index 0000000000..297b6095bf
 +    }
 +}
 +
-+fn loaded_threads(project_root: &Path, cx: &App) -> Vec<Entity<AcpThread>> {
-+    loaded_thread_views(project_root, cx)
++fn loaded_threads(state: &ProbeState, cx: &App) -> Vec<Entity<AcpThread>> {
++    loaded_thread_views(state, cx)
 +        .into_iter()
 +        .map(|(thread, _)| thread)
 +        .collect()
@@ -4669,13 +5068,19 @@ index 0000000000..297b6095bf
 +    let Some(thread_id) = request.params.get("thread_id").and_then(Value::as_str) else {
 +        return error(&request.request_id, "INVALID_REQUEST");
 +    };
-+    if !state.exposed_threads.borrow().contains(thread_id)
-+        || !loaded_threads(&state.project_root, cx)
-+            .iter()
-+            .any(|thread| thread.read(cx).session_id().to_string() == thread_id)
-+    {
++    let Some(thread) = state
++        .exposed_threads
++        .borrow()
++        .contains(thread_id)
++        .then(|| {
++            loaded_threads(state, cx)
++                .into_iter()
++                .find(|thread| thread.read(cx).session_id().to_string() == thread_id)
++        })
++        .flatten()
++    else {
 +        return error(&request.request_id, "THREAD_NOT_EXPOSED");
-+    }
++    };
 +    let digest = match payload_digest(&request.params) {
 +        Ok(digest) => digest,
 +        Err(code) => return error(&request.request_id, code),
@@ -4690,13 +5095,16 @@ index 0000000000..297b6095bf
 +    if state.terminal_creations.borrow().len() >= 256 {
 +        return error(&request.request_id, "RATE_LIMITED");
 +    }
-+    let Some(workspace) = loaded_project_workspaces(&state.project_root, cx)
-+        .into_iter()
-+        .next()
++    let thread_project_id = thread.read(cx).project().entity_id();
++    let workspaces = loaded_project_workspaces(state, cx);
++    let Some((workspace, working_directory)) = workspaces
++        .iter()
++        .find(|(workspace, _)| workspace.read(cx).project().entity_id() == thread_project_id)
++        .cloned()
++        .or_else(|| workspaces.into_iter().next())
 +    else {
 +        return error(&request.request_id, "INSTANCE_UNAVAILABLE");
 +    };
-+    let working_directory = state.project_root.clone();
 +    let creation = cx.with_window(workspace.entity_id(), |window, cx| {
 +        workspace.update(cx, |workspace, cx| {
 +            TerminalPanel::add_center_terminal(workspace, window, cx, move |project, cx| {
@@ -4719,7 +5127,7 @@ index 0000000000..297b6095bf
 +        cx.update(|cx| {
 +            let response = match created {
 +                Ok(terminal) => {
-+                    match loaded_terminal_views(&state.project_root, cx)
++                    match loaded_terminal_views(&state, cx)
 +                        .into_iter()
 +                        .find(|view| view.read(cx).terminal().entity_id() == terminal.entity_id())
 +                    {
@@ -4742,7 +5150,7 @@ index 0000000000..297b6095bf
 +}
 +
 +fn terminal_list(request: &ProbeRequest, state: &ProbeState, cx: &App) -> Value {
-+    let terminals = loaded_terminal_views(&state.project_root, cx)
++    let terminals = loaded_terminal_views(state, cx)
 +        .iter()
 +        .map(|view| terminal_value(view, cx))
 +        .collect::<Vec<_>>();
@@ -4761,7 +5169,7 @@ index 0000000000..297b6095bf
 +    let Some(id) = request.params.get("terminal_id").and_then(Value::as_str) else {
 +        return error(&request.request_id, "INVALID_REQUEST");
 +    };
-+    let Some(view) = loaded_terminal_views(&state.project_root, cx)
++    let Some(view) = loaded_terminal_views(state, cx)
 +        .into_iter()
 +        .find(|view| terminal_id(view) == id)
 +    else {
@@ -4900,7 +5308,7 @@ index 0000000000..297b6095bf
 +            error(&request.request_id, "REQUEST_ID_CONFLICT")
 +        };
 +    }
-+    let Some(view) = loaded_terminal_views(&state.project_root, cx)
++    let Some(view) = loaded_terminal_views(state, cx)
 +        .into_iter()
 +        .find(|view| terminal_id(view) == id)
 +    else {
@@ -4965,7 +5373,7 @@ index 0000000000..297b6095bf
 +            error(&request.request_id, "REQUEST_ID_CONFLICT")
 +        };
 +    }
-+    let Some(view) = loaded_terminal_views(&state.project_root, cx)
++    let Some(view) = loaded_terminal_views(state, cx)
 +        .into_iter()
 +        .find(|view| terminal_id(view) == id)
 +    else {
@@ -4990,7 +5398,7 @@ index 0000000000..297b6095bf
 +}
 +
 +fn task_list(request: &ProbeRequest, state: &ProbeState, cx: &App) -> Value {
-+    let tasks = loaded_terminal_views(&state.project_root, cx)
++    let tasks = loaded_terminal_views(state, cx)
 +        .into_iter()
 +        .filter_map(|view| {
 +            let id = terminal_id(&view);
@@ -5040,7 +5448,7 @@ index 0000000000..297b6095bf
 +            error(&request.request_id, "REQUEST_ID_CONFLICT")
 +        };
 +    }
-+    let Some(view) = loaded_terminal_views(&state.project_root, cx)
++    let Some(view) = loaded_terminal_views(state, cx)
 +        .into_iter()
 +        .find(|view| terminal_id(view) == id)
 +    else {
@@ -5069,7 +5477,7 @@ index 0000000000..297b6095bf
 +    if !matches_instance(request, state) {
 +        return error(&request.request_id, "INSTANCE_UNAVAILABLE");
 +    }
-+    let tasks = configured_tasks(&state.project_root, cx)
++    let tasks = configured_tasks(state, cx)
 +        .into_iter()
 +        .map(|(_, source, task)| {
 +            json!({
@@ -5120,7 +5528,7 @@ index 0000000000..297b6095bf
 +    if state.terminal_operations.borrow().len() >= 256 {
 +        return error(&request.request_id, "RATE_LIMITED");
 +    }
-+    let Some((workspace, source, task)) = configured_tasks(&state.project_root, cx)
++    let Some((workspace, source, task)) = configured_tasks(state, cx)
 +        .into_iter()
 +        .find(|(_, _, task)| task.id.0 == task_id)
 +    else {
@@ -5148,7 +5556,7 @@ index 0000000000..297b6095bf
 +    if !matches_instance(request, state) {
 +        return error(&request.request_id, "INSTANCE_UNAVAILABLE");
 +    }
-+    let scenarios = configured_debug_scenarios(&state.project_root, cx)
++    let scenarios = configured_debug_scenarios(state, cx)
 +        .into_iter()
 +        .map(|(_, source, scenario, _)| {
 +            json!({
@@ -5200,10 +5608,9 @@ index 0000000000..297b6095bf
 +    if state.terminal_operations.borrow().len() >= 256 {
 +        return error(&request.request_id, "RATE_LIMITED");
 +    }
-+    let Some((workspace, source, scenario, context)) =
-+        configured_debug_scenarios(&state.project_root, cx)
-+            .into_iter()
-+            .find(|(_, source, scenario, _)| debug_scenario_id(source, scenario) == scenario_id)
++    let Some((workspace, source, scenario, context)) = configured_debug_scenarios(state, cx)
++        .into_iter()
++        .find(|(_, source, scenario, _)| debug_scenario_id(source, scenario) == scenario_id)
 +    else {
 +        return error(&request.request_id, "DEBUGGER_UNAVAILABLE");
 +    };
@@ -5241,7 +5648,7 @@ index 0000000000..297b6095bf
 +        return error(&request.request_id, "INSTANCE_UNAVAILABLE");
 +    }
 +    let mut sessions = Vec::new();
-+    for panel in loaded_debug_panels(&state.project_root, cx) {
++    for panel in loaded_debug_panels(state, cx) {
 +        let debug_sessions = panel.read(cx).sessions().collect::<Vec<_>>();
 +        for debug_session in debug_sessions {
 +            let session = debug_session.read(cx).session(cx);
@@ -5345,7 +5752,7 @@ index 0000000000..297b6095bf
 +    if state.terminal_operations.borrow().len() >= 256 {
 +        return error(&request.request_id, "RATE_LIMITED");
 +    }
-+    let debug_session = loaded_debug_panels(&state.project_root, cx)
++    let debug_session = loaded_debug_panels(state, cx)
 +        .into_iter()
 +        .flat_map(|panel| panel.read(cx).sessions().collect::<Vec<_>>())
 +        .find(|debug_session| {
@@ -5460,19 +5867,17 @@ index 0000000000..297b6095bf
 +}
 +
 +fn configured_tasks(
-+    project_root: &Path,
++    state: &ProbeState,
 +    cx: &App,
 +) -> Vec<(Entity<workspace::Workspace>, TaskSourceKind, ResolvedTask)> {
 +    let mut tasks = Vec::new();
-+    for workspace in loaded_project_workspaces(project_root, cx) {
++    let policy = state.workspace_policy.borrow();
++    for (workspace, project_root) in loaded_project_workspaces(state, cx) {
 +        let project = workspace.read(cx).project().clone();
-+        let project = project.read(cx);
-+        let Some(worktree) = project
-+            .visible_worktrees(cx)
-+            .find(|worktree| worktree.read(cx).abs_path().as_ref() == project_root)
-+        else {
++        let Some((worktree, _)) = primary_allowed_worktree(&project, &policy, cx) else {
 +            continue;
 +        };
++        let project = project.read(cx);
 +        let worktree_id = worktree.read(cx).id();
 +        let mut task_variables = TaskVariables::default();
 +        task_variables.insert(
@@ -5480,7 +5885,7 @@ index 0000000000..297b6095bf
 +            project_root.to_string_lossy().into_owned(),
 +        );
 +        let context = TaskContext {
-+            cwd: Some(project_root.to_path_buf()),
++            cwd: Some(project_root.clone()),
 +            task_variables,
 +            project_env: project.cli_environment(cx).unwrap_or_default(),
 +        };
@@ -5500,7 +5905,7 @@ index 0000000000..297b6095bf
 +}
 +
 +fn configured_debug_scenarios(
-+    project_root: &Path,
++    state: &ProbeState,
 +    cx: &App,
 +) -> Vec<(
 +    Entity<workspace::Workspace>,
@@ -5509,15 +5914,13 @@ index 0000000000..297b6095bf
 +    TaskContext,
 +)> {
 +    let mut scenarios = Vec::new();
-+    for workspace in loaded_project_workspaces(project_root, cx) {
++    let policy = state.workspace_policy.borrow();
++    for (workspace, project_root) in loaded_project_workspaces(state, cx) {
 +        let project = workspace.read(cx).project().clone();
-+        let project = project.read(cx);
-+        let Some(worktree) = project
-+            .visible_worktrees(cx)
-+            .find(|worktree| worktree.read(cx).abs_path().as_ref() == project_root)
-+        else {
++        let Some((worktree, _)) = primary_allowed_worktree(&project, &policy, cx) else {
 +            continue;
 +        };
++        let project = project.read(cx);
 +        let worktree_id = worktree.read(cx).id();
 +        let mut task_variables = TaskVariables::default();
 +        task_variables.insert(
@@ -5525,7 +5928,7 @@ index 0000000000..297b6095bf
 +            project_root.to_string_lossy().into_owned(),
 +        );
 +        let context = TaskContext {
-+            cwd: Some(project_root.to_path_buf()),
++            cwd: Some(project_root.clone()),
 +            task_variables,
 +            project_env: project.cli_environment(cx).unwrap_or_default(),
 +        };
@@ -5566,33 +5969,59 @@ index 0000000000..297b6095bf
 +    }
 +}
 +
-+fn loaded_debug_panels(project_root: &Path, cx: &App) -> Vec<Entity<DebugPanel>> {
-+    loaded_project_workspaces(project_root, cx)
++fn loaded_debug_panels(state: &ProbeState, cx: &App) -> Vec<Entity<DebugPanel>> {
++    loaded_project_workspaces(state, cx)
 +        .into_iter()
-+        .filter_map(|workspace| workspace.read(cx).panel::<DebugPanel>(cx))
++        .filter_map(|(workspace, _)| workspace.read(cx).panel::<DebugPanel>(cx))
 +        .collect()
 +}
 +
-+fn loaded_project_workspaces(project_root: &Path, cx: &App) -> Vec<Entity<workspace::Workspace>> {
++fn primary_allowed_worktree(
++    project: &Entity<project::Project>,
++    policy: &WorkspacePolicy,
++    cx: &App,
++) -> Option<(Entity<worktree::Worktree>, PathBuf)> {
++    let project_ref = project.read(cx);
++    if !project_ref.is_local() {
++        return None;
++    }
++    let mut first_match: Option<(Entity<worktree::Worktree>, PathBuf)> = None;
++    for worktree in project_ref.visible_worktrees(cx) {
++        let abs_path = worktree.read(cx).abs_path();
++        let Some(root) = policy.canonical_worktree_root(abs_path.as_ref()) else {
++            continue;
++        };
++        if policy.default_project_root.as_deref() == Some(root.as_path()) {
++            return Some((worktree, root));
++        }
++        if first_match.is_none() {
++            first_match = Some((worktree, root));
++        }
++    }
++    first_match
++}
++
++fn loaded_project_workspaces(
++    state: &ProbeState,
++    cx: &App,
++) -> Vec<(Entity<workspace::Workspace>, PathBuf)> {
++    let policy = state.workspace_policy.borrow();
 +    workspace::AppState::global(cx)
 +        .workspace_store
 +        .read(cx)
 +        .workspaces()
 +        .filter_map(|workspace| workspace.upgrade())
-+        .filter(|workspace| {
-+            workspace
-+                .read(cx)
-+                .project()
-+                .read(cx)
-+                .visible_worktrees(cx)
-+                .any(|worktree| worktree.read(cx).abs_path().as_ref() == project_root)
++        .filter_map(|workspace| {
++            let project = workspace.read(cx).project().clone();
++            let (_, root) = primary_allowed_worktree(&project, &policy, cx)?;
++            Some((workspace, root))
 +        })
 +        .collect()
 +}
 +
-+fn loaded_terminal_views(project_root: &Path, cx: &App) -> Vec<Entity<TerminalView>> {
++fn loaded_terminal_views(state: &ProbeState, cx: &App) -> Vec<Entity<TerminalView>> {
 +    let mut terminals = Vec::new();
-+    for workspace in loaded_project_workspaces(project_root, cx) {
++    for (workspace, _) in loaded_project_workspaces(state, cx) {
 +        let center_panes = workspace.read(cx).panes().to_vec();
 +        for pane in center_panes {
 +            for item in pane.read(cx).items() {
@@ -5649,10 +6078,16 @@ index 0000000000..297b6095bf
 +    })
 +}
 +
-+fn loaded_thread_views(
-+    project_root: &Path,
++fn loaded_thread_views_with_workspace(
++    state: &ProbeState,
 +    cx: &App,
-+) -> Vec<(Entity<AcpThread>, Entity<ThreadView>)> {
++) -> Vec<(
++    Entity<workspace::Workspace>,
++    PathBuf,
++    Entity<AcpThread>,
++    Entity<ThreadView>,
++)> {
++    let policy = state.workspace_policy.borrow();
 +    let workspaces = workspace::AppState::global(cx)
 +        .workspace_store
 +        .read(cx)
@@ -5673,20 +6108,33 @@ index 0000000000..297b6095bf
 +                continue;
 +            };
 +            let thread = view.read(cx).thread.clone();
-+            if thread_belongs_to_project(&thread, project_root, cx) {
-+                threads.push((thread, view));
++            let project = thread.read(cx).project().clone();
++            if let Some((_, root)) = primary_allowed_worktree(&project, &policy, cx) {
++                threads.push((workspace.clone(), root, thread, view));
 +            }
 +        }
 +    }
 +    threads
 +}
 +
-+fn thread_belongs_to_project(thread: &Entity<AcpThread>, project_root: &Path, cx: &App) -> bool {
++fn loaded_thread_views(
++    state: &ProbeState,
++    cx: &App,
++) -> Vec<(Entity<AcpThread>, Entity<ThreadView>)> {
++    loaded_thread_views_with_workspace(state, cx)
++        .into_iter()
++        .map(|(_, _, thread, view)| (thread, view))
++        .collect()
++}
++
++fn thread_belongs_to_allowed_workspace(
++    thread: &Entity<AcpThread>,
++    state: &ProbeState,
++    cx: &App,
++) -> bool {
 +    let project = thread.read(cx).project().clone();
-+    project
-+        .read(cx)
-+        .visible_worktrees(cx)
-+        .any(|worktree| worktree.read(cx).abs_path().as_ref() == project_root)
++    let policy = state.workspace_policy.borrow();
++    primary_allowed_worktree(&project, &policy, cx).is_some()
 +}
 +
 +fn success(request_id: &str, result: Value) -> Value {
@@ -5697,29 +6145,39 @@ index 0000000000..297b6095bf
 +    json!({"version": 1, "request_id": request_id, "error": {"code": code}})
 +}
 diff --git a/crates/debugger_ui/src/debugger_panel.rs b/crates/debugger_ui/src/debugger_panel.rs
-index 0d12d0f2ea..3683a58d08 100644
+index cdad7d0..812645a 100644
 --- a/crates/debugger_ui/src/debugger_panel.rs
 +++ b/crates/debugger_ui/src/debugger_panel.rs
-@@ -141,4 +141,3 @@ impl DebugPanel {
+@@ -139,8 +139,7 @@ impl DebugPanel {
+         });
+     }
  
 -    #[cfg(test)]
 -    pub(crate) fn sessions(&self) -> impl Iterator<Item = Entity<DebugSession>> {
 +    pub fn sessions(&self) -> impl Iterator<Item = Entity<DebugSession>> {
          self.sessions_with_children.keys().cloned()
+     }
+ 
 diff --git a/crates/debugger_ui/src/debugger_ui.rs b/crates/debugger_ui/src/debugger_ui.rs
-index 35096898de..5a28e274b5 100644
+index 3509689..5a28e27 100644
 --- a/crates/debugger_ui/src/debugger_ui.rs
 +++ b/crates/debugger_ui/src/debugger_ui.rs
-@@ -22,3 +22,3 @@ mod new_process_modal;
+@@ -20,7 +20,7 @@ pub mod debugger_panel;
+ mod dropdown_menus;
+ mod new_process_modal;
  mod persistence;
 -pub(crate) mod session;
 +pub mod session;
  
+ #[cfg(any(test, feature = "test-support"))]
+ pub mod tests;
 diff --git a/crates/project/src/task_inventory.rs b/crates/project/src/task_inventory.rs
-index 1dff2482ad..141c16c42f 100644
+index 1dff248..141c16c 100644
 --- a/crates/project/src/task_inventory.rs
 +++ b/crates/project/src/task_inventory.rs
-@@ -323,2 +323,27 @@ impl Inventory {
+@@ -321,6 +321,31 @@ impl Inventory {
+         })
+     }
  
 +    pub fn configured_tasks_for_worktree(
 +        &self,
@@ -5747,19 +6205,27 @@ index 1dff2482ad..141c16c42f 100644
 +    }
 +
      pub fn scenario_scheduled(
+         &mut self,
+         scenario: DebugScenario,
 diff --git a/crates/settings/src/vscode_import.rs b/crates/settings/src/vscode_import.rs
-index 60dece06bd..b1b37a68f7 100644
+index 60dece0..b1b37a6 100644
 --- a/crates/settings/src/vscode_import.rs
 +++ b/crates/settings/src/vscode_import.rs
-@@ -249,2 +249,3 @@ impl VsCodeSettings {
+@@ -247,6 +247,7 @@ impl VsCodeSettings {
+             modeline_lines: None,
+             feature_flags: None,
              instrumentation: None,
 +            zedlink: None,
          }
+     }
+ 
 diff --git a/crates/settings_content/src/settings_content.rs b/crates/settings_content/src/settings_content.rs
-index 8e587dcd35..6d978d8c3a 100644
+index 8e587dc..fc3dee7 100644
 --- a/crates/settings_content/src/settings_content.rs
 +++ b/crates/settings_content/src/settings_content.rs
-@@ -338,2 +338,195 @@ pub struct SettingsContent {
+@@ -336,6 +336,217 @@ pub struct SettingsContent {
+     /// Settings for developer-oriented instrumentation tools (profilers,
+     /// tracers, etc.) that can be toggled at runtime.
      pub instrumentation: Option<InstrumentationSettingsContent>,
 +
 +    /// Configuration for the local ZedLink bridge used to expose explicitly
@@ -5783,6 +6249,24 @@ index 8e587dcd35..6d978d8c3a 100644
 +    /// Absolute path of the one project whose explicitly exposed Agent threads
 +    /// may be controlled through ZedLink.
 +    pub project_root: Option<String>,
++
++    /// Additional absolute project root directories (or parent directories) whose
++    /// open local Zed workspaces may be controlled through ZedLink.
++    ///
++    /// Default: []
++    pub allowed_project_roots: Option<Vec<String>>,
++
++    /// Allows all open local Zed workspaces to be controlled through ZedLink
++    /// instead of restricting the bridge to `project_root` / `allowed_project_roots`.
++    ///
++    /// Default: false
++    pub allow_all_workspaces: Option<bool>,
++
++    /// Automatically exposes loaded Agent threads in allowed workspaces without
++    /// running `/remote-control` manually for each conversation.
++    ///
++    /// Default: false
++    pub auto_expose: Option<bool>,
 +
 +    /// Starts the configured ZedLink gateway when the local bridge starts.
 +    ///
@@ -5955,26 +6439,36 @@ index 8e587dcd35..6d978d8c3a 100644
 +    #[strum(serialize = "Custom Private HTTPS")]
 +    Custom,
  }
-@@ -415,3 +608,3 @@ fallible_options::flattened_deserialize!(SettingsContent {
+ 
+ /// Configuration for developer-oriented instrumentation tools that collect
+@@ -413,7 +624,7 @@ fallible_options::flattened_deserialize!(SettingsContent {
+         journal, log, line_indicator_format, language_models, copilot, outline_panel, project_panel,
+         node, proxy, reduce_motion, server_url, credentials_url, session, telemetry, terminal,
          title_bar, vim_mode, calls, which_key, vim, modeline_lines, feature_flags,
 -        instrumentation,
 +        instrumentation, zedlink,
      },
+     defaults: {},
+ });
 diff --git a/crates/settings_ui/Cargo.toml b/crates/settings_ui/Cargo.toml
-index 62865a2a2a..3d3c1bbb26 100644
+index 62865a2..3d3c1bb 100644
 --- a/crates/settings_ui/Cargo.toml
 +++ b/crates/settings_ui/Cargo.toml
-@@ -64,3 +64,5 @@ settings.workspace = true
+@@ -62,7 +62,9 @@ serde.workspace = true
+ serde_json.workspace = true
+ settings.workspace = true
  shell_command_parser.workspace = true
 +smol.workspace = true
  strum.workspace = true
 +task.workspace = true
  telemetry.workspace = true
+ theme.workspace = true
+ theme_settings.workspace = true
 diff --git a/crates/settings_ui/src/page_data.rs b/crates/settings_ui/src/page_data.rs
-index 82bdbbec38..aabf7044a1 100644
+index f29bcdc..7e1f179 100644
 --- a/crates/settings_ui/src/page_data.rs
 +++ b/crates/settings_ui/src/page_data.rs
-@@ -1,11 +1,20 @@
+@@ -1,13 +1,22 @@
 -use gpui::{Action as _, App};
 +use gpui::{
 +    Action as _, AnyElement, App, Context, PromptButton, PromptLevel, ReadGlobal, ScrollHandle,
@@ -5999,7 +6493,11 @@ index 82bdbbec38..aabf7044a1 100644
 +};
 +use util::ResultExt as _;
  
-@@ -25,2 +34,67 @@ const DEFAULT_STRING: String = String::new();
+ use crate::{
+     ActionLink, DynamicItem, PROJECT, SettingField, SettingItem, SettingsFieldMetadata,
+@@ -23,6 +32,71 @@ const DEFAULT_STRING: String = String::new();
+ /// A default empty string reference. Useful in `pick` functions for cases either in dynamic item fields, or when dealing with `settings::Maybe`
+ /// to avoid the "NO DEFAULT" case.
  const DEFAULT_EMPTY_STRING: Option<&String> = Some(&DEFAULT_STRING);
 +const TAILSCALE_DNS_ADMIN_URL: &str = "https://login.tailscale.com/admin/dns";
 +
@@ -6067,11 +6565,17 @@ index 82bdbbec38..aabf7044a1 100644
 +    }
 +}
  
-@@ -79,2 +153,3 @@ pub(crate) fn settings_data(cx: &App) -> Vec<SettingsPage> {
+ const DEFAULT_AUDIO_OUTPUT: AudioOutputDeviceName = AudioOutputDeviceName(None);
+ const DEFAULT_EMPTY_AUDIO_OUTPUT: Option<&AudioOutputDeviceName> = Some(&DEFAULT_AUDIO_OUTPUT);
+@@ -77,11 +151,1604 @@ pub(crate) fn settings_data(cx: &App) -> Vec<SettingsPage> {
+         version_control_page(),
+         collaboration_page(),
          ai_page(cx),
 +        zedlink_page(),
          network_page(),
-@@ -84,2 +159,1553 @@ pub(crate) fn settings_data(cx: &App) -> Vec<SettingsPage> {
+         developer_page(cx),
+     ]
+ }
  
 +fn run_zedlink_in_terminal(
 +    action: &'static str,
@@ -7173,7 +7677,7 @@ index 82bdbbec38..aabf7044a1 100644
 +        ]
 +    }
 +
-+    fn bridge_section() -> [SettingsPageItem; 6] {
++    fn bridge_section() -> [SettingsPageItem; 8] {
 +        [
 +            SettingsPageItem::SectionHeader("Bridge and Startup"),
 +            SettingsPageItem::SettingItem(SettingItem {
@@ -7243,6 +7747,47 @@ index 82bdbbec38..aabf7044a1 100644
 +                    placeholder: Some("/home/you/projects/my-project"),
 +                    ..Default::default()
 +                })),
++                files: USER,
++            }),
++            SettingsPageItem::SettingItem(SettingItem {
++                title: "Allow All Workspaces",
++                description: "Expose Agent threads across all open local Zed windows instead of limiting the bridge to Project Root or allowed_project_roots.",
++                field: Box::new(SettingField {
++                    organization_override: None,
++                    json_path: Some("zedlink.allow_all_workspaces"),
++                    pick: |settings_content| {
++                        settings_content
++                            .zedlink
++                            .as_ref()
++                            .and_then(|zedlink| zedlink.allow_all_workspaces.as_ref())
++                    },
++                    write: |settings_content, value, _| {
++                        settings_content
++                            .zedlink
++                            .get_or_insert_default()
++                            .allow_all_workspaces = value;
++                    },
++                }),
++                metadata: None,
++                files: USER,
++            }),
++            SettingsPageItem::SettingItem(SettingItem {
++                title: "Auto-Expose Threads",
++                description: "Automatically expose open Agent threads in allowed workspaces without running /remote-control in each chat.",
++                field: Box::new(SettingField {
++                    organization_override: None,
++                    json_path: Some("zedlink.auto_expose"),
++                    pick: |settings_content| {
++                        settings_content
++                            .zedlink
++                            .as_ref()
++                            .and_then(|zedlink| zedlink.auto_expose.as_ref())
++                    },
++                    write: |settings_content, value, _| {
++                        settings_content.zedlink.get_or_insert_default().auto_expose = value;
++                    },
++                }),
++                metadata: None,
 +                files: USER,
 +            }),
 +            SettingsPageItem::SettingItem(SettingItem {
@@ -7625,24 +8170,36 @@ index 82bdbbec38..aabf7044a1 100644
 +}
 +
  fn developer_page(cx: &App) -> SettingsPage {
+     use feature_flags::FeatureFlagAppExt as _;
+ 
 diff --git a/crates/settings_ui/src/settings_ui.rs b/crates/settings_ui/src/settings_ui.rs
-index b59b03276e..9a61c20306 100644
+index 483a9fe..f1c8e0f 100644
 --- a/crates/settings_ui/src/settings_ui.rs
 +++ b/crates/settings_ui/src/settings_ui.rs
-@@ -642,2 +642,3 @@ fn init_renderers(cx: &mut App) {
+@@ -640,6 +640,7 @@ fn init_renderers(cx: &mut App) {
+         .add_basic_renderer::<settings::NotifyWhenAgentWaiting>(render_dropdown)
+         .add_basic_renderer::<settings::PlaySoundWhenAgentDone>(render_dropdown)
          .add_basic_renderer::<settings::ThinkingBlockDisplay>(render_dropdown)
 +        .add_basic_renderer::<settings::ZedLinkConnectionProvider>(render_dropdown)
          .add_basic_renderer::<settings::ImageFileSizeUnit>(render_dropdown)
+         .add_basic_renderer::<settings::StatusStyle>(render_dropdown)
+         .add_basic_renderer::<settings::GitPanelClickBehavior>(render_dropdown)
 diff --git a/crates/terminal/src/alacritty.rs b/crates/terminal/src/alacritty.rs
-index 5f47be765c..c3cc7645fb 100644
+index 5f47be7..c3cc764 100644
 --- a/crates/terminal/src/alacritty.rs
 +++ b/crates/terminal/src/alacritty.rs
-@@ -20,3 +20,3 @@ use alacritty_terminal::{
+@@ -18,7 +18,7 @@ use alacritty_terminal::{
+     sync::FairMutex,
+     term::{
          Config, Osc52, RenderableCursor, SEMANTIC_ESCAPE_CHARS, Term, TermMode,
 -        cell::{Cell as AlacCell, Flags, Hyperlink as AlacHyperlink},
 +        cell::{Cell as AlacCell, Flags, Hyperlink as AlacHyperlink, LineLength},
          search::{Match, RegexIter, RegexSearch},
-@@ -987,2 +987,69 @@ pub(super) fn make_content(term: &Term<ZedListener>, last_content: &Content) ->
+     },
+     tty,
+@@ -985,6 +985,73 @@ pub(super) fn make_content(term: &Term<ZedListener>, last_content: &Content) ->
+     }
+ }
  
 +pub(super) fn styled_content(term: &Term<ZedListener>, max_bytes: usize) -> Vec<(String, Cell)> {
 +    let grid = term.grid();
@@ -7712,11 +8269,15 @@ index 5f47be765c..c3cc7645fb 100644
 +}
 +
  pub(super) fn content_text(term: &Term<ZedListener>) -> String {
+     let start = AlacPoint::new(term.topmost_line(), Column(0));
+     let end = AlacPoint::new(term.bottommost_line(), term.last_column());
 diff --git a/crates/terminal/src/terminal.rs b/crates/terminal/src/terminal.rs
-index a2c7c3f840..e0e06fd7f9 100644
+index a2c7c3f..e0e06fd 100644
 --- a/crates/terminal/src/terminal.rs
 +++ b/crates/terminal/src/terminal.rs
-@@ -2512,2 +2512,7 @@ impl Terminal {
+@@ -2510,6 +2510,11 @@ impl Terminal {
+         f(renderable_cells(&term))
+     }
  
 +    pub fn get_styled_content(&self, max_bytes: usize) -> Vec<(String, Cell)> {
 +        let term = self.term.lock_unfair();
@@ -7724,3 +8285,5 @@ index a2c7c3f840..e0e06fd7f9 100644
 +    }
 +
      pub fn get_content(&self) -> String {
+         let term = self.term.lock_unfair();
+         content_text(&term)
