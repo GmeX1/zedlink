@@ -261,10 +261,19 @@ enum PushOutcome {
 struct TlsListenerConfig {
     id: String,
     bind: SocketAddr,
-    cert: PathBuf,
-    key: PathBuf,
+    #[serde(default)]
+    cert: Option<PathBuf>,
+    #[serde(default)]
+    key: Option<PathBuf>,
     #[serde(default)]
     url: Option<String>,
+    #[serde(default)]
+    insecure_loopback: bool,
+}
+
+enum ListenerTransport {
+    Tls(RustlsConfig),
+    LoopbackHttp,
 }
 
 #[derive(Deserialize)]
@@ -324,23 +333,50 @@ fn validate_listener(listener: &TlsListenerConfig) -> Result<()> {
     if listener.id.trim().is_empty() || listener.id.len() > 64 {
         bail!("listener id must contain 1 to 64 characters");
     }
-    if !private_ip(listener.bind.ip()) {
-        bail!(
-            "listener {} must bind a loopback or private address",
-            listener.id
-        );
-    }
-    if !listener.cert.is_absolute() || !listener.key.is_absolute() {
-        bail!(
-            "listener {} certificate and key paths must be absolute",
-            listener.id
-        );
-    }
-    if fs::metadata(&listener.key)?.permissions().mode() & 0o077 != 0 {
-        bail!(
-            "listener {} TLS private key must be mode 0600 or stricter",
-            listener.id
-        );
+    if listener.insecure_loopback {
+        if !listener.bind.ip().is_loopback() {
+            bail!(
+                "loopback listener {} must bind a loopback address",
+                listener.id
+            );
+        }
+        if listener.cert.is_some() || listener.key.is_some() {
+            bail!(
+                "loopback listener {} must not specify TLS certificate or key paths",
+                listener.id
+            );
+        }
+        if listener.url.is_none() {
+            bail!(
+                "loopback listener {} must specify a trusted HTTPS public URL",
+                listener.id
+            );
+        }
+    } else {
+        if !private_ip(listener.bind.ip()) {
+            bail!(
+                "listener {} must bind a loopback or private address",
+                listener.id
+            );
+        }
+        let Some(cert) = listener.cert.as_ref() else {
+            bail!("listener {} certificate path is required", listener.id);
+        };
+        let Some(key) = listener.key.as_ref() else {
+            bail!("listener {} private key path is required", listener.id);
+        };
+        if !cert.is_absolute() || !key.is_absolute() {
+            bail!(
+                "listener {} certificate and key paths must be absolute",
+                listener.id
+            );
+        }
+        if fs::metadata(key)?.permissions().mode() & 0o077 != 0 {
+            bail!(
+                "listener {} TLS private key must be mode 0600 or stricter",
+                listener.id
+            );
+        }
     }
     if let Some(origin) = &listener.url {
         let parsed = url::Url::parse(origin).context("invalid listener HTTPS origin")?;
@@ -391,18 +427,30 @@ async fn run_gateway(
     route_origins.sort();
     route_origins.dedup();
     let mut servers_to_start = Vec::with_capacity(listeners.len());
-    let mut tls_identities = Vec::with_capacity(listeners.len());
+    let mut tls_identities = Vec::new();
     for listener in listeners {
-        let tls = RustlsConfig::from_pem_file(&listener.cert, &listener.key)
-            .await
-            .with_context(|| format!("load TLS identity for listener {}", listener.id))?;
-        tls_identities.push(TlsIdentity {
-            id: listener.id.clone(),
-            cert: listener.cert.clone(),
-            key: listener.key.clone(),
-            config: tls.clone(),
-        });
-        servers_to_start.push((listener, tls));
+        if listener.insecure_loopback {
+            servers_to_start.push((listener, ListenerTransport::LoopbackHttp));
+        } else {
+            let cert = listener
+                .cert
+                .clone()
+                .context("validated TLS listener missing certificate path")?;
+            let key = listener
+                .key
+                .clone()
+                .context("validated TLS listener missing key path")?;
+            let tls = RustlsConfig::from_pem_file(&cert, &key)
+                .await
+                .with_context(|| format!("load TLS identity for listener {}", listener.id))?;
+            tls_identities.push(TlsIdentity {
+                id: listener.id.clone(),
+                cert,
+                key,
+                config: tls.clone(),
+            });
+            servers_to_start.push((listener, ListenerTransport::Tls(tls)));
+        }
     }
     let state = Gateway::load(directory, targets, route_origins, tls_identities)?;
     let admin = state.clone();
@@ -415,18 +463,46 @@ async fn run_gateway(
     tokio::spawn(async move { notifications.notification_monitor().await });
 
     let mut servers = JoinSet::new();
-    for (listener, tls) in servers_to_start {
+    for (listener, transport) in servers_to_start {
         let app = application(state.clone());
-        eprintln!(
-            "ZedLink route {} listening on https://{}",
-            listener.id, listener.bind
-        );
-        servers.spawn(async move {
-            axum_server::bind_rustls(listener.bind, tls)
-                .serve(app.into_make_service())
-                .await
-                .with_context(|| format!("listener {} stopped", listener.id))
-        });
+        match transport {
+            ListenerTransport::Tls(tls) => {
+                eprintln!(
+                    "ZedLink route {} listening on https://{}",
+                    listener.id, listener.bind
+                );
+                servers.spawn(async move {
+                    axum_server::bind_rustls(listener.bind, tls)
+                        .serve(app.into_make_service())
+                        .await
+                        .with_context(|| format!("listener {} stopped", listener.id))
+                });
+            }
+            ListenerTransport::LoopbackHttp => {
+                let public_url = listener
+                    .url
+                    .as_deref()
+                    .unwrap_or("https://reverse-proxy")
+                    .to_owned();
+                eprintln!(
+                    "ZedLink route {} listening on http://{} (loopback behind {})",
+                    listener.id, listener.bind, public_url
+                );
+                let tcp = tokio::net::TcpListener::bind(listener.bind)
+                    .await
+                    .with_context(|| {
+                        format!(
+                            "bind loopback listener {} on {}",
+                            listener.id, listener.bind
+                        )
+                    })?;
+                servers.spawn(async move {
+                    axum::serve(tcp, app.into_make_service())
+                        .await
+                        .with_context(|| format!("listener {} stopped", listener.id))
+                });
+            }
+        }
     }
     tokio::select! {
         result = servers.join_next() => match result {
@@ -450,9 +526,33 @@ async fn main() -> Result<()> {
                 vec![TlsListenerConfig {
                     id: "primary".into(),
                     bind: address,
-                    cert: PathBuf::from(&args[2]),
-                    key: PathBuf::from(&args[3]),
+                    cert: Some(PathBuf::from(&args[2])),
+                    key: Some(PathBuf::from(&args[3])),
                     url: None,
+                    insecure_loopback: false,
+                }],
+                vec![ProbeTarget {
+                    id: "default".into(),
+                    label: "This Zed".into(),
+                    probe,
+                }],
+                directory,
+            )
+            .await
+        }
+        Some("serve-loopback") if args.len() == 5 => {
+            let address: SocketAddr = args[1].parse().context("invalid listen address")?;
+            let url = args[2].clone();
+            let probe = PathBuf::from(&args[3]);
+            let directory = PathBuf::from(&args[4]);
+            run_gateway(
+                vec![TlsListenerConfig {
+                    id: "loopback".into(),
+                    bind: address,
+                    cert: None,
+                    key: None,
+                    url: Some(url),
+                    insecure_loopback: true,
                 }],
                 vec![ProbeTarget {
                     id: "default".into(),
@@ -535,7 +635,7 @@ async fn main() -> Result<()> {
             Ok(())
         }
         _ => bail!(
-            "serve PRIVATE_IP:PORT CERT_PEM KEY_PEM PROBE_SOCKET STATE_DIR | serve-routes LISTENERS_JSON PROBE_SOCKET STATE_DIR | serve-targets LISTENERS_JSON TARGETS_JSON STATE_DIR | admin STATE_DIR pair-code|pair-short-code|devices|reload-tls|shutdown|revoke DEVICE_ID"
+            "serve PRIVATE_IP:PORT CERT_PEM KEY_PEM PROBE_SOCKET STATE_DIR | serve-loopback LOOPBACK_IP:PORT PUBLIC_HTTPS_URL PROBE_SOCKET STATE_DIR | serve-routes LISTENERS_JSON PROBE_SOCKET STATE_DIR | serve-targets LISTENERS_JSON TARGETS_JSON STATE_DIR | admin STATE_DIR pair-code|pair-short-code|devices|reload-tls|shutdown|revoke DEVICE_ID"
         ),
     }
 }
@@ -2644,5 +2744,59 @@ mod tests {
         assert_eq!(latest_stop_reason(&events, 5), Some("completed"));
         assert_eq!(latest_stop_reason(&events, 6), Some("cancelled"));
         assert_eq!(latest_stop_reason(&events, 3), None);
+    }
+
+    #[test]
+    fn validates_insecure_loopback_listener_strictly() {
+        let valid_v4 = TlsListenerConfig {
+            id: "funnel".into(),
+            bind: "127.0.0.1:5790".parse().unwrap(),
+            cert: None,
+            key: None,
+            url: Some("https://host.tailnet.ts.net".into()),
+            insecure_loopback: true,
+        };
+        assert!(validate_listener(&valid_v4).is_ok());
+
+        let valid_v6 = TlsListenerConfig {
+            bind: "[::1]:5790".parse().unwrap(),
+            ..valid_v4.clone()
+        };
+        assert!(validate_listener(&valid_v6).is_ok());
+
+        for non_loopback in ["0.0.0.0:5790", "192.168.1.10:5790", "100.64.0.5:5790"] {
+            let bad_bind = TlsListenerConfig {
+                bind: non_loopback.parse().unwrap(),
+                ..valid_v4.clone()
+            };
+            assert!(
+                validate_listener(&bad_bind).is_err(),
+                "must reject non-loopback bind {non_loopback}"
+            );
+        }
+
+        let missing_url = TlsListenerConfig {
+            url: None,
+            ..valid_v4.clone()
+        };
+        assert!(validate_listener(&missing_url).is_err());
+
+        let http_url = TlsListenerConfig {
+            url: Some("http://host.tailnet.ts.net".into()),
+            ..valid_v4.clone()
+        };
+        assert!(validate_listener(&http_url).is_err());
+
+        let with_cert = TlsListenerConfig {
+            cert: Some(PathBuf::from("/tmp/cert.pem")),
+            ..valid_v4.clone()
+        };
+        assert!(validate_listener(&with_cert).is_err());
+
+        let tls_without_paths = TlsListenerConfig {
+            insecure_loopback: false,
+            ..valid_v4
+        };
+        assert!(validate_listener(&tls_without_paths).is_err());
     }
 }
