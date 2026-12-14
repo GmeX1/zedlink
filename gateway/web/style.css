@@ -169,6 +169,15 @@ input[type=search] { appearance: none; }
 .edit-review-control { position: relative; flex: none; }
 .edit-review-control > summary { position: relative; display: grid; place-items: center; width: 38px; height: 38px; border: 1px solid var(--line); color: var(--muted); cursor: pointer; list-style: none; }
 .edit-review-control > summary::-webkit-details-marker { display: none; }
+.toolbar-refresh { margin-left: auto; flex: none; display: grid; place-items: center; width: 38px; height: 38px; padding: 0; border: 1px solid var(--line); background: transparent; color: var(--muted); font-size: 1rem; line-height: 1; cursor: pointer; transition: border-color .18s ease, color .18s ease, transform .12s ease; }
+.toolbar-refresh:hover { border-color: var(--ink); color: var(--ink); }
+.toolbar-refresh:active { transform: scale(.92); }
+.toolbar-refresh-icon { display: inline-block; line-height: 1; transform-origin: center; }
+.toolbar-refresh.is-loading { border-color: #78a8e8; color: #a9c7e8; cursor: progress; }
+.toolbar-refresh.is-loading .toolbar-refresh-icon { animation: toolbar-refresh-spin .75s linear infinite; }
+.toolbar-refresh.is-done { border-color: var(--online); color: var(--online); }
+.toolbar-refresh.is-error { border-color: #e4a2a2; color: #e4a2a2; }
+@keyframes toolbar-refresh-spin { to { transform: rotate(360deg); } }
 .edit-review-control > summary:hover, .edit-review-control[open] > summary { border-color: var(--warning); color: var(--ink); background: #17140f; }
 .edit-review-icon { font: 1.05rem ui-monospace, SFMono-Regular, Menlo, monospace; }
 .edit-review-count { position: absolute; top: -5px; right: -5px; display: grid; place-items: center; min-width: 17px; height: 17px; padding: 0 4px; background: var(--warning); color: #111; font: 700 .6rem ui-monospace, SFMono-Regular, Menlo, monospace; }

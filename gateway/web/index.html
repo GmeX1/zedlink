@@ -144,6 +144,7 @@
 
         <button id="install-app" type="button" class="primary hidden">Install ZedLink</button>
         <p id="install-help" class="muted">You can bookmark ZedLink in this browser.</p>
+        <button id="reload-app" type="button" class="quiet">Reload app</button>
         <button id="sign-out" type="button" class="quiet danger">Sign out</button>
         <p class="note">The home-screen app uses this gateway’s trusted HTTPS address and saved browser pairing. Model credentials stay in desktop Zed.</p>
 </section>
@@ -152,7 +153,7 @@
       </section>
     </aside>
     <section class="workspace" aria-label="Zed conversation">
-      <div class="conversation-toolbar"><div class="conversation-head"><button id="back-sessions" class="conversation-back" type="button" aria-label="Back to sessions" title="Back to sessions" aria-controls="sessions-panel"><svg aria-hidden="true" width="24" height="24" viewBox="0 0 32 32" fill="none"><rect x="1" y="1" width="30" height="30" stroke="currentColor" stroke-width="1.5"/><text x="16" y="24" text-anchor="middle" fill="currentColor" font-family="Georgia, serif" font-size="25" font-style="italic">Z</text></svg><span>Chats</span></button><button id="thread-state" class="state-pill" type="button" aria-label="Agent status">No session</button><details id="edit-review" class="edit-review-control hidden"><summary aria-label="Review agent edits" title="Review agent edits"><span class="edit-review-icon" aria-hidden="true">±</span><span id="edit-review-count" class="edit-review-count"></span></summary><div class="edit-review-menu" aria-label="Agent edit review"></div></details></div></div>
+      <div class="conversation-toolbar"><div class="conversation-head"><button id="back-sessions" class="conversation-back" type="button" aria-label="Back to sessions" title="Back to sessions" aria-controls="sessions-panel"><svg aria-hidden="true" width="24" height="24" viewBox="0 0 32 32" fill="none"><rect x="1" y="1" width="30" height="30" stroke="currentColor" stroke-width="1.5"/><text x="16" y="24" text-anchor="middle" fill="currentColor" font-family="Georgia, serif" font-size="25" font-style="italic">Z</text></svg><span>Chats</span></button><button id="thread-state" class="state-pill" type="button" aria-label="Agent status">No session</button><details id="edit-review" class="edit-review-control hidden"><summary aria-label="Review agent edits" title="Review agent edits"><span class="edit-review-icon" aria-hidden="true">±</span><span id="edit-review-count" class="edit-review-count"></span></summary><div class="edit-review-menu" aria-label="Agent edit review"></div></details><button id="refresh-session-toolbar" class="toolbar-refresh" type="button" aria-label="Refresh session" title="Refresh session"><span class="toolbar-refresh-icon" aria-hidden="true">↻</span></button></div></div>
 
       <div id="notice" class="notice hidden" role="status" aria-live="polite"></div>
       <section id="approvals" class="approvals hidden" aria-label="Pending Zed approvals"></section>

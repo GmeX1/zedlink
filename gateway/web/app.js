@@ -1898,11 +1898,26 @@ function renderThreads() {
     const label = option.value === "All" ? "All chats" : option.value;
     option.textContent = counts[option.value] ? `${label} (${counts[option.value]})` : label;
   }
+function formatRelativeTime(ms) {
+  if (!Number.isFinite(ms) || ms <= 0) return "";
+  const deltaSec = Math.max(0, Math.floor((Date.now() - ms) / 1000));
+  if (deltaSec < 60) return "just now";
+  const mins = Math.floor(deltaSec / 60);
+  if (mins < 60) return `${mins}m ago`;
+  const hours = Math.floor(mins / 60);
+  if (hours < 24) return `${hours}h ago`;
+  const days = Math.floor(hours / 24);
+  if (days < 7) return `${days}d ago`;
+  return new Date(ms).toLocaleDateString(undefined, { month: "short", day: "numeric" });
+}
+
   const visible = searched.filter((thread) => {
     const activity = sessionActivity(thread);
     return sessionFilter === "All" || sessionFilter === "Needs attention" && activity.attention ||
       sessionFilter === "Running" && activity.running || sessionFilter === "Pinned" && pins.has(thread.thread_id);
-  }).sort((a, b) => Number(pins.has(b.thread_id)) - Number(pins.has(a.thread_id)) || (Number(seen[b.thread_id]) || 0) - (Number(seen[a.thread_id]) || 0) || (a.title || "").localeCompare(b.title || ""));
+  }).sort((a, b) => Number(pins.has(b.thread_id)) - Number(pins.has(a.thread_id))
+    || (Number(b.updated_at_ms) || Number(seen[b.thread_id]) || 0) - (Number(a.updated_at_ms) || Number(seen[a.thread_id]) || 0)
+    || (a.title || "").localeCompare(b.title || ""));
   $("thread-count").textContent = String(visible.length);
   const groups = ["Needs attention", "Running", "Pinned", "Recently opened", "Other sessions"]
     .map(label => ({ label, sessions: [] }));
@@ -1914,13 +1929,15 @@ function renderThreads() {
     const group = activity.attention ? 0 : activity.running ? 1 : pinned ? 2 : seenAt ? 3 : 4;
     const agent = normalizeAgent(thread.agent);
     const projectLabel = typeof thread.project_name === "string" ? thread.project_name : "";
-    const displayTag = [projectLabel, tags[id]].filter(Boolean).join(" · ");
+    const activityMs = Number(thread.updated_at_ms) || seenAt || 0;
+    const ageLabel = activityMs ? formatRelativeTime(activityMs) : "";
+    const displayTag = [projectLabel, tags[id], ageLabel].filter(Boolean).join(" · ");
     groups[group].sessions.push({
       id, title: thread.title || "Untitled Agent thread", agent: agent.name, agentImage: agentImage(agent),
       status: `${state.live ? "" : "Last known: "}${activity.label}`,
       running: !!(activity.running && state.live), attention: !!activity.attention,
       active: id === state.threadId, pinned, updated: sessionUpdated.has(sessionKey(thread)),
-      tag: displayTag, seenAt,
+      tag: displayTag, seenAt: activityMs,
     });
   }
   const filtered = !!tagSelect.value || sessionFilter !== "All";
@@ -3408,9 +3425,14 @@ async function respondApproval(approval, decision, selectedPatternIndices = []) 
 function renderElicitations(items) {
   state.elicitations = Array.isArray(items) ? items : [];
   const panel = $("elicitations");
-  panel.replaceChildren();
   const pending = state.elicitations.filter((item) => item.status === "pending");
-  panel.classList.toggle("hidden", !pending.length || !state.capabilities.includes("elicitation.respond"));
+  const visible = pending.length > 0 && state.capabilities.includes("elicitation.respond");
+  const signature = JSON.stringify([state.threadId, visible, pending]);
+  panel.classList.toggle("hidden", !visible);
+  if (panel.dataset.signature === signature) return;
+  panel.dataset.signature = signature;
+  panel.replaceChildren();
+  if (!visible) return;
   for (const item of pending) {
     const card = document.createElement("article");
     card.className = "approval-card";
@@ -3547,13 +3569,18 @@ async function refreshAuxiliaryState() {
   if (!state.threadId) return;
   const scope = [targetScope(), state.instanceId, state.epoch, state.threadId].join("|");
   const params = baseThreadParams();
+  const optionalRpc = (method, fallback) =>
+    state.capabilities.includes(method)
+      ? rpc(method, params).catch((error) => error?.code === "UNSUPPORTED_CAPABILITY" ? fallback : Promise.reject(error))
+      : Promise.resolve(fallback);
   const requests = [
-    state.capabilities.includes("thread.elicitations") ? rpc("thread.elicitations", params) : Promise.resolve({ elicitations: [] }),
-    state.capabilities.includes("thread.edit_review") ? rpc("thread.edit_review", params) : Promise.resolve(null),
-    state.capabilities.includes("thread.queue") ? rpc("thread.queue", params) : Promise.resolve(null),
+    optionalRpc("thread.elicitations", { elicitations: [] }),
+    optionalRpc("thread.edit_review", null),
+    optionalRpc("thread.queue", null),
   ];
   const [elicitations, edits, queue] = await Promise.all(requests);
   if (scope !== [targetScope(), state.instanceId, state.epoch, state.threadId].join("|")) return;
+  if ($("notice").textContent.startsWith("Agent controls could not refresh:")) notice("");
   renderElicitations(elicitations?.elicitations);
   renderEditReview(edits);
   renderQueue(queue);
@@ -3901,6 +3928,23 @@ function renderCommands() {
   menu.classList.toggle("hidden", !searching || (!state.threadId && !visible.length));
 }
 
+function parseToolCallEntry(markdown) {
+  const match = markdown.match(/^\*\*Tool Call: ([\s\S]*?)\*\*\nStatus: ([^\n]*)(?:\n\n|$)/);
+  if (!match) return null;
+  const rawLabel = match[1].trim();
+  const status = match[2];
+  const body = markdown.slice(match[0].length);
+  const lines = rawLabel.split("\n");
+  if (lines.length <= 1) {
+    return { kind: "tool", label: rawLabel, status, body };
+  }
+  const summary = `${lines[0].trim()} … (${lines.length} lines)`;
+  const fence = rawLabel.includes("```") ? "````" : "```";
+  const commandBlock = `${fence}\n${rawLabel}\n${fence}`;
+  const fullBody = body.trim() ? `${commandBlock}\n\n${body}` : commandBlock;
+  return { kind: "tool", label: summary, status, body: fullBody };
+}
+
 function entryPresentation(markdown, index) {
   const agentName = selectedAgent().name;
   const headings = [
@@ -3914,8 +3958,8 @@ function entryPresentation(markdown, index) {
     const match = markdown.match(pattern);
     if (match) return { kind, label, body: markdown.slice(match[0].length) };
   }
-  const tool = markdown.match(/^\*\*Tool Call: ([^\n]*?)\*\*\nStatus: ([^\n]*)\n\n/);
-  if (tool) return { kind: "tool", label: tool[1], status: tool[2], body: markdown.slice(tool[0].length) };
+  const tool = parseToolCallEntry(markdown);
+  if (tool) return tool;
   return { kind: "native", label: `Native entry ${index + 1}`, body: markdown };
 }
 
@@ -4278,8 +4322,8 @@ function renderActivity(entries, status, activityTruncated = false) {
         if (value) updates.push({ kind: "reasoning", label: "Thinking", body: value });
       }
     } else {
-      const tool = markdown.match(/^\*\*Tool Call: ([^\n]*?)\*\*\nStatus: ([^\n]*)\n\n/);
-      if (tool) updates.push({ kind: "tool", label: tool[1], status: tool[2], body: markdown.slice(tool[0].length) });
+      const tool = parseToolCallEntry(markdown);
+      if (tool) updates.push(tool);
       else if (markdown.startsWith("## Plan\n\n")) updates.push({ kind: "plan", label: "Plan", body: markdown.slice(9).trim() });
       else if (markdown.startsWith("## Context Compaction")) updates.push({ kind: "context", label: "Context compaction", body: markdown.replace(/^## Context Compaction[^\n]*\n\n/, "").trim() });
       else if (markdown.startsWith("## Input Requested")) updates.push({ kind: "approval", label: "Approval", body: "Input requested in desktop Zed" });
@@ -4981,6 +5025,50 @@ $("target-select").addEventListener("change", () => {
   connect();
 });
 $("empty-refresh").addEventListener("click", () => connect());
+let toolbarRefreshTimer = null;
+$("refresh-session-toolbar")?.addEventListener("click", async () => {
+  const button = $("refresh-session-toolbar");
+  const icon = button?.querySelector(".toolbar-refresh-icon");
+  if (!button || button.classList.contains("is-loading")) return;
+  if (toolbarRefreshTimer) { clearTimeout(toolbarRefreshTimer); toolbarRefreshTimer = null; }
+  button.classList.remove("is-done", "is-error");
+  button.classList.add("is-loading");
+  button.disabled = true;
+  button.setAttribute("aria-busy", "true");
+  if (icon) icon.textContent = "↻";
+  const startedAt = Date.now();
+  let failed = false;
+  notice("");
+  try {
+    if (!state.instanceId) {
+      await connect();
+    } else {
+      await loadThreads();
+      if (state.threadId) {
+        startEventStream();
+        state.lastAuxiliaryAt = 0;
+        await refreshSnapshot();
+      }
+    }
+  } catch (error) {
+    failed = true;
+    notice(error.message);
+  } finally {
+    const remaining = Math.max(0, 350 - (Date.now() - startedAt));
+    if (remaining) await new Promise((resolve) => setTimeout(resolve, remaining));
+    button.classList.remove("is-loading");
+    button.disabled = false;
+    button.setAttribute("aria-busy", "false");
+    button.classList.add(failed ? "is-error" : "is-done");
+    if (icon) icon.textContent = failed ? "!" : "✓";
+    toolbarRefreshTimer = setTimeout(() => {
+      button.classList.remove("is-done", "is-error");
+      if (icon) icon.textContent = "↻";
+      toolbarRefreshTimer = null;
+    }, failed ? 1400 : 900);
+  }
+});
+$("reload-app")?.addEventListener("click", () => location.reload());
 $("empty-create").addEventListener("click", openAgentPicker);
 $("new-session").addEventListener("click", openAgentPicker);
 $("agent-picker-refresh").addEventListener("click", loadCreateOptions);
@@ -5753,12 +5841,18 @@ $("clear-pending").addEventListener("click", () => {
   notice("You can send again. If the previous message appears in Zed, avoid sending it a second time.");
 });
 setInterval(poll, 750);
+setInterval(() => {
+  if (state.threads.length && document.visibilityState !== "hidden") renderThreads();
+}, 30000);
 window.addEventListener("hashchange", () => loadGateway());
 function resumeLiveUpdates() {
   if (!state.token || document.visibilityState === "hidden") return;
   if (!state.instanceId) {
     connect();
     return;
+  }
+  if (Date.now() - (state.lastThreadsAt || 0) >= 2000) {
+    loadThreads().catch(() => {});
   }
   if (state.threadId) {
     startEventStream();
