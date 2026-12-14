@@ -834,10 +834,10 @@ index 1f0d595..dd93c03 100644
      /// Opening slash-command autocomplete must emit
 diff --git a/crates/agent_ui/src/zedlink_probe.rs b/crates/agent_ui/src/zedlink_probe.rs
 new file mode 100644
-index 0000000..e3dc6f3
+index 0000000..cd4d4a8
 --- /dev/null
 +++ b/crates/agent_ui/src/zedlink_probe.rs
-@@ -0,0 +1,5306 @@
+@@ -0,0 +1,5363 @@
 +use std::{
 +    cell::{Cell, RefCell},
 +    collections::{HashMap, HashSet, VecDeque},
@@ -1252,7 +1252,15 @@ index 0000000..e3dc6f3
 +#[derive(Default)]
 +struct ThreadEvents {
 +    last_sequence: u64,
++    last_activity_ms: Option<u64>,
 +    records: VecDeque<Value>,
++}
++
++fn now_unix_ms() -> Option<u64> {
++    std::time::SystemTime::now()
++        .duration_since(std::time::UNIX_EPOCH)
++        .ok()
++        .and_then(|duration| u64::try_from(duration.as_millis()).ok())
 +}
 +
 +struct ProbeGlobal(Rc<ProbeState>);
@@ -1370,7 +1378,7 @@ index 0000000..e3dc6f3
 +        let policy = policy_result?;
 +
 +        let mut builder = DirBuilder::new();
-+        builder.mode(0o700);
++        builder.recursive(true).mode(0o700);
 +        match builder.create(&directory) {
 +            Ok(()) => {}
 +            Err(error) if error.kind() == std::io::ErrorKind::AlreadyExists => {
@@ -1546,6 +1554,7 @@ index 0000000..e3dc6f3
 +                return;
 +            };
 +            record.last_sequence = sequence;
++            record.last_activity_ms = now_unix_ms();
 +            record.records.push_back(json!({
 +                "sequence": sequence,
 +                "kind": event_kind(event),
@@ -1949,7 +1958,7 @@ index 0000000..e3dc6f3
 +            let mut seen = HashSet::new();
 +            let threads = loaded_thread_views_with_workspace(state, cx)
 +                .into_iter()
-+                .filter_map(|(workspace, project_root, thread, view)| {
++                .filter_map(|(workspace, project_root, conversation_updated_at_ms, thread, view)| {
 +                    let thread = thread.read(cx);
 +                    let id = thread.session_id().to_string();
 +                    (state.exposed_threads.borrow().contains(&id) && seen.insert(id.clone())).then(
@@ -1960,11 +1969,30 @@ index 0000000..e3dc6f3
 +                            );
 +                            let retry_status =
 +                                zedlink_retry_value(view.read(cx).zedlink_retry_status());
++                            let info = thread.session_info();
++                            let session_updated_ms = info
++                                .updated_at
++                                .or(info.created_at)
++                                .and_then(|dt| u64::try_from(dt.timestamp_millis()).ok());
++                            let event_activity_ms = state
++                                .events
++                                .borrow()
++                                .get(&id)
++                                .and_then(|events| events.last_activity_ms);
++                            let updated_at_ms = [
++                                session_updated_ms,
++                                conversation_updated_at_ms,
++                                event_activity_ms,
++                            ]
++                            .into_iter()
++                            .flatten()
++                            .max();
 +                            json!({
 +                                "thread_id": id,
 +                                "workspace_id": workspace.entity_id().as_u64().to_string(),
 +                                "project_name": project_root.file_name().and_then(|name| name.to_str()),
 +                                "project_root": project_root.to_string_lossy(),
++                                "updated_at_ms": updated_at_ms,
 +                                "agent": thread_agent_value(&view, cx),
 +                                "title": thread.title().map(|title| title.to_string()),
 +                                "status": format!("{:?}", thread.status()),
@@ -6001,12 +6029,33 @@ index 0000000..e3dc6f3
 +    first_match
 +}
 +
++fn workspace_display_ranks(cx: &App) -> HashMap<gpui::EntityId, u8> {
++    let active_window = cx.active_window();
++    let mut ranks: HashMap<gpui::EntityId, u8> = HashMap::new();
++    for window in cx.windows() {
++        let Some(multi_workspace) = window.downcast::<workspace::MultiWorkspace>() else {
++            continue;
++        };
++        let Ok(displayed_id) = multi_workspace.read_with(cx, |mw, _| mw.workspace().entity_id())
++        else {
++            continue;
++        };
++        let rank: u8 = if active_window == Some(window) { 0 } else { 1 };
++        ranks
++            .entry(displayed_id)
++            .and_modify(|existing| *existing = (*existing).min(rank))
++            .or_insert(rank);
++    }
++    ranks
++}
++
 +fn loaded_project_workspaces(
 +    state: &ProbeState,
 +    cx: &App,
 +) -> Vec<(Entity<workspace::Workspace>, PathBuf)> {
 +    let policy = state.workspace_policy.borrow();
-+    workspace::AppState::global(cx)
++    let ranks = workspace_display_ranks(cx);
++    let mut workspaces = workspace::AppState::global(cx)
 +        .workspace_store
 +        .read(cx)
 +        .workspaces()
@@ -6016,7 +6065,10 @@ index 0000000..e3dc6f3
 +            let (_, root) = primary_allowed_worktree(&project, &policy, cx)?;
 +            Some((workspace, root))
 +        })
-+        .collect()
++        .collect::<Vec<_>>();
++    workspaces
++        .sort_by_key(|(workspace, _)| ranks.get(&workspace.entity_id()).copied().unwrap_or(2));
++    workspaces
 +}
 +
 +fn loaded_terminal_views(state: &ProbeState, cx: &App) -> Vec<Entity<TerminalView>> {
@@ -6084,33 +6136,38 @@ index 0000000..e3dc6f3
 +) -> Vec<(
 +    Entity<workspace::Workspace>,
 +    PathBuf,
++    Option<u64>,
 +    Entity<AcpThread>,
 +    Entity<ThreadView>,
 +)> {
 +    let policy = state.workspace_policy.borrow();
-+    let workspaces = workspace::AppState::global(cx)
++    let ranks = workspace_display_ranks(cx);
++    let now_ms = now_unix_ms();
++    let mut workspaces = workspace::AppState::global(cx)
 +        .workspace_store
 +        .read(cx)
 +        .workspaces()
-+        .cloned()
++        .filter_map(|workspace| workspace.upgrade())
 +        .collect::<Vec<_>>();
++    workspaces.sort_by_key(|workspace| ranks.get(&workspace.entity_id()).copied().unwrap_or(2));
 +    let mut threads = Vec::new();
 +    for workspace in workspaces {
-+        let Some(workspace) = workspace.upgrade() else {
-+            continue;
-+        };
 +        let Some(panel) = workspace.read(cx).panel::<AgentPanel>(cx) else {
 +            continue;
 +        };
 +        for conversation in panel.read(cx).conversation_views() {
-+            let conversation = conversation.read(cx);
-+            let Some(view) = conversation.root_thread_view() else {
++            let conversation_ref = conversation.read(cx);
++            let updated_at_ms = conversation_ref.updated_at(cx).and_then(|instant| {
++                let elapsed_ms = u64::try_from(instant.elapsed().as_millis()).ok()?;
++                Some(now_ms?.saturating_sub(elapsed_ms))
++            });
++            let Some(view) = conversation_ref.root_thread_view() else {
 +                continue;
 +            };
 +            let thread = view.read(cx).thread.clone();
 +            let project = thread.read(cx).project().clone();
 +            if let Some((_, root)) = primary_allowed_worktree(&project, &policy, cx) {
-+                threads.push((workspace.clone(), root, thread, view));
++                threads.push((workspace.clone(), root, updated_at_ms, thread, view));
 +            }
 +        }
 +    }
@@ -6123,7 +6180,7 @@ index 0000000..e3dc6f3
 +) -> Vec<(Entity<AcpThread>, Entity<ThreadView>)> {
 +    loaded_thread_views_with_workspace(state, cx)
 +        .into_iter()
-+        .map(|(_, _, thread, view)| (thread, view))
++        .map(|(_, _, _, thread, view)| (thread, view))
 +        .collect()
 +}
 +
