@@ -834,10 +834,10 @@ index 1f0d595..dd93c03 100644
      /// Opening slash-command autocomplete must emit
 diff --git a/crates/agent_ui/src/zedlink_probe.rs b/crates/agent_ui/src/zedlink_probe.rs
 new file mode 100644
-index 0000000..cd4d4a8
+index 0000000..09bdb1a
 --- /dev/null
 +++ b/crates/agent_ui/src/zedlink_probe.rs
-@@ -0,0 +1,5363 @@
+@@ -0,0 +1,5723 @@
 +use std::{
 +    cell::{Cell, RefCell},
 +    collections::{HashMap, HashSet, VecDeque},
@@ -884,9 +884,11 @@ index 0000000..cd4d4a8
 +
 +use crate::agent_panel::{AgentPanel, CreateThreadOptions};
 +use crate::conversation_view::{ConversationView, ThreadView};
++use crate::thread_metadata_store::{ThreadId as MetadataThreadId, ThreadMetadataStore};
 +use crate::{Agent, AgentThreadSource};
 +
 +const MAX_REQUEST_BYTES: u64 = 2 * 1024 * 1024;
++const MAX_HISTORY_LIST: usize = 100;
 +const MAX_TRANSCRIPT_PAGE_BYTES: usize = 256 * 1024;
 +const MAX_TRANSCRIPT_PAGE_ENTRIES: usize = 128;
 +const MAX_ACTIVITY_BYTES: usize = 256 * 1024;
@@ -1025,6 +1027,7 @@ index 0000000..cd4d4a8
 +    epoch: String,
 +    submissions: RefCell<HashMap<String, SubmissionRecord>>,
 +    creations: RefCell<HashMap<String, CreationRecord>>,
++    history_opens: RefCell<HashMap<String, HistoryOpenRecord>>,
 +    exposed_threads: RefCell<HashSet<String>>,
 +    unexposed_threads: RefCell<HashSet<String>>,
 +    subscriptions: RefCell<HashMap<String, Subscription>>,
@@ -1130,6 +1133,7 @@ index 0000000..cd4d4a8
 +    fn capabilities(self) -> Vec<&'static str> {
 +        let mut capabilities = vec![
 +            "thread.list",
++            "thread.history_list",
 +            "thread.snapshot",
 +            "thread.snapshot.delta",
 +            "thread.history",
@@ -1151,6 +1155,7 @@ index 0000000..cd4d4a8
 +            capabilities.extend([
 +                "thread.create",
 +                "thread.create.options",
++                "thread.open_history",
 +                "thread.rename",
 +                "thread.unexpose",
 +            ]);
@@ -1215,9 +1220,11 @@ index 0000000..cd4d4a8
 +
 +    fn allows(self, method: &str, params: &Value) -> bool {
 +        match method {
-+            "thread.create" | "thread.create.options" | "thread.rename" | "thread.unexpose" => {
-+                self.session_creation
-+            }
++            "thread.create"
++            | "thread.create.options"
++            | "thread.open_history"
++            | "thread.rename"
++            | "thread.unexpose" => self.session_creation,
 +            "thread.rewind_image" | "thread.rewind" => self.attachments,
 +            "thread.send"
 +                if params.get("context_paths").is_some() || params.get("uploads").is_some() =>
@@ -1279,6 +1286,11 @@ index 0000000..cd4d4a8
 +    agent_id: String,
 +    project_root: Option<String>,
 +    workspace_id: Option<String>,
++    thread_id: Option<String>,
++}
++
++struct HistoryOpenRecord {
++    history_id: String,
 +    thread_id: Option<String>,
 +}
 +
@@ -1408,6 +1420,7 @@ index 0000000..cd4d4a8
 +                epoch: uuid::Uuid::new_v4().to_string(),
 +                submissions: RefCell::new(HashMap::new()),
 +                creations: RefCell::new(HashMap::new()),
++                history_opens: RefCell::new(HashMap::new()),
 +                exposed_threads: RefCell::new(HashSet::new()),
 +                unexposed_threads: RefCell::new(HashSet::new()),
 +                subscriptions: RefCell::new(HashMap::new()),
@@ -2017,6 +2030,8 @@ index 0000000..cd4d4a8
 +        }
 +        "thread.create" => create_thread(&request, state, cx),
 +        "thread.create.options" => create_thread_options(&request, state, cx),
++        "thread.history_list" => history_list(&request, state, cx),
++        "thread.open_history" => open_history_thread(&request, state, cx),
 +        "thread.rename" => rename_thread(&request, state, cx),
 +        "thread.unexpose" => unexpose_thread(&request, state),
 +        "thread.snapshot" => {
@@ -2545,6 +2560,351 @@ index 0000000..cd4d4a8
 +            "agents": agents,
 +        }),
 +    )
++}
++
++fn match_open_workspace_for_paths<'a>(
++    folder_paths: &[PathBuf],
++    open_workspaces: &'a [(
++        String,
++        PathBuf,
++        Entity<workspace::Workspace>,
++        Entity<AgentPanel>,
++    )],
++) -> Option<&'a (
++    String,
++    PathBuf,
++    Entity<workspace::Workspace>,
++    Entity<AgentPanel>,
++)> {
++    for path in folder_paths {
++        if let Some(found) = open_workspaces
++            .iter()
++            .find(|(_, root, _, _)| root.as_path() == path.as_path())
++        {
++            return Some(found);
++        }
++        if let Ok(canonical) = fs::canonicalize(path) {
++            if let Some(found) = open_workspaces
++                .iter()
++                .find(|(_, root, _, _)| root.as_path() == canonical.as_path())
++            {
++                return Some(found);
++            }
++        }
++    }
++    None
++}
++
++fn history_list(request: &ProbeRequest, state: &ProbeState, cx: &mut App) -> Value {
++    let open_workspaces = loaded_project_workspaces(state, cx)
++        .into_iter()
++        .filter_map(|(workspace, root)| {
++            let workspace_id = workspace.entity_id().as_u64().to_string();
++            let panel = workspace.read(cx).panel::<AgentPanel>(cx)?;
++            Some((workspace_id, root, workspace, panel))
++        })
++        .collect::<Vec<_>>();
++    let loaded_exposed_sessions = loaded_thread_views(state, cx)
++        .into_iter()
++        .map(|(thread, _)| thread.read(cx).session_id().to_string())
++        .filter(|id| state.exposed_threads.borrow().contains(id))
++        .collect::<HashSet<_>>();
++    let query = request
++        .params
++        .get("query")
++        .and_then(Value::as_str)
++        .map(|q| q.trim().to_ascii_lowercase())
++        .filter(|q| !q.is_empty());
++    let filter_project_root = request
++        .params
++        .get("project_root")
++        .and_then(Value::as_str)
++        .map(str::trim)
++        .filter(|p| !p.is_empty());
++    let agent_store = open_workspaces.first().map(|(_, _, workspace, _)| {
++        workspace
++            .read(cx)
++            .project()
++            .read(cx)
++            .agent_server_store()
++            .clone()
++    });
++
++    let Some(store_entity) = ThreadMetadataStore::try_global(cx) else {
++        return success(
++            &request.request_id,
++            json!({
++                "instance_id": state.instance_id,
++                "epoch": state.epoch,
++                "threads": [],
++            }),
++        );
++    };
++    let store = store_entity.read(cx);
++    let mut entries = store
++        .entries()
++        .filter(|meta| meta.remote_connection.is_none() && !meta.is_draft())
++        .filter_map(|meta| {
++            let session_id = meta.session_id.as_ref()?.to_string();
++            if loaded_exposed_sessions.contains(&session_id) {
++                return None;
++            }
++            let (ws_id, ws_root, _, _) =
++                match_open_workspace_for_paths(meta.folder_paths().paths(), &open_workspaces)?;
++            let root_str = ws_root.to_string_lossy();
++            if let Some(target_root) = filter_project_root {
++                if root_str.as_ref() != target_root {
++                    return None;
++                }
++            }
++            let title = meta.display_title().to_string();
++            let project_name = ws_root
++                .file_name()
++                .and_then(|name| name.to_str())
++                .unwrap_or_default();
++            let agent_id_str = meta.agent_id.0.as_ref();
++            let is_native = agent_id_str == agent::ZED_AGENT_ID.as_ref();
++            let agent_name = if is_native {
++                "Zed Agent".to_string()
++            } else {
++                agent_store
++                    .as_ref()
++                    .and_then(|store| store.read(cx).agent_display_name(&meta.agent_id))
++                    .map(|name| name.to_string())
++                    .unwrap_or_else(|| agent_id_str.to_string())
++            };
++            if let Some(ref q) = query {
++                let haystack = format!(
++                    "{} {} {} {}",
++                    title.to_ascii_lowercase(),
++                    project_name.to_ascii_lowercase(),
++                    agent_name.to_ascii_lowercase(),
++                    session_id.to_ascii_lowercase()
++                );
++                if !haystack.contains(q.as_str()) {
++                    return None;
++                }
++            }
++            let updated_at_ms = u64::try_from(meta.updated_at.timestamp_millis()).unwrap_or(0);
++            Some((
++                updated_at_ms,
++                json!({
++                    "history_id": meta.thread_id.to_key_string(),
++                    "session_id": session_id,
++                    "title": title,
++                    "workspace_id": ws_id,
++                    "project_name": ws_root.file_name().and_then(|name| name.to_str()),
++                    "project_root": root_str,
++                    "updated_at_ms": updated_at_ms,
++                    "archived": meta.archived,
++                    "agent": {
++                        "id": agent_id_str,
++                        "name": agent_name,
++                        "kind": if is_native { "zed" } else { "external_acp" },
++                    },
++                }),
++            ))
++        })
++        .collect::<Vec<_>>();
++    entries.sort_by(|left, right| right.0.cmp(&left.0));
++    entries.truncate(MAX_HISTORY_LIST);
++    let threads = entries
++        .into_iter()
++        .map(|(_, value)| value)
++        .collect::<Vec<_>>();
++    success(
++        &request.request_id,
++        json!({
++            "instance_id": state.instance_id,
++            "epoch": state.epoch,
++            "threads": threads,
++        }),
++    )
++}
++
++fn open_history_thread(request: &ProbeRequest, state: &Rc<ProbeState>, cx: &mut App) -> Value {
++    if request.params.get("instance_id").and_then(Value::as_str) != Some(state.instance_id.as_str())
++        || request.params.get("epoch").and_then(Value::as_str) != Some(state.epoch.as_str())
++    {
++        return error(&request.request_id, "INSTANCE_UNAVAILABLE");
++    }
++    let Some(history_id) = request
++        .params
++        .get("history_id")
++        .and_then(Value::as_str)
++        .map(str::trim)
++        .filter(|id| !id.is_empty() && id.len() <= 128)
++    else {
++        return error(&request.request_id, "INVALID_REQUEST");
++    };
++    let Ok(parsed_thread_id) = serde_json::from_value::<MetadataThreadId>(json!(history_id)) else {
++        return error(&request.request_id, "INVALID_REQUEST");
++    };
++
++    {
++        let opens = state.history_opens.borrow();
++        if let Some(previous) = opens.get(&request.request_id) {
++            if previous.history_id != history_id {
++                return error(&request.request_id, "REQUEST_CONFLICT");
++            }
++            return history_open_result(&request.request_id, previous);
++        }
++        if opens.len() >= 64 {
++            return error(&request.request_id, "RATE_LIMITED");
++        }
++    }
++
++    let Some(meta) = ThreadMetadataStore::try_global(cx)
++        .and_then(|store| store.read(cx).entry(parsed_thread_id).cloned())
++    else {
++        return error(&request.request_id, "THREAD_NOT_FOUND");
++    };
++    if meta.remote_connection.is_some() || meta.is_draft() {
++        return error(&request.request_id, "THREAD_NOT_FOUND");
++    }
++
++    // If this session is already loaded in an allowed workspace, expose & return immediately.
++    if let Some(expected_sid) = meta.session_id.as_ref().map(|sid| sid.to_string()) {
++        if let Some((thread, _)) = loaded_thread_views(state, cx)
++            .into_iter()
++            .find(|(thread, _)| thread.read(cx).session_id().to_string() == expected_sid)
++        {
++            state.unexposed_threads.borrow_mut().remove(&expected_sid);
++            expose_thread(state, &thread, cx);
++            state.history_opens.borrow_mut().insert(
++                request.request_id.clone(),
++                HistoryOpenRecord {
++                    history_id: history_id.to_string(),
++                    thread_id: Some(expected_sid.clone()),
++                },
++            );
++            return success(
++                &request.request_id,
++                json!({
++                    "outcome": "ready",
++                    "thread_id": expected_sid,
++                    "provisional": true,
++                }),
++            );
++        }
++    }
++
++    let open_workspaces = loaded_project_workspaces(state, cx)
++        .into_iter()
++        .filter_map(|(workspace, root)| {
++            let workspace_id = workspace.entity_id().as_u64().to_string();
++            let panel = workspace.read(cx).panel::<AgentPanel>(cx)?;
++            Some((workspace_id, root, workspace, panel))
++        })
++        .collect::<Vec<_>>();
++    let Some((_, _, _, panel)) =
++        match_open_workspace_for_paths(meta.folder_paths().paths(), &open_workspaces)
++    else {
++        return error(&request.request_id, "INSTANCE_UNAVAILABLE");
++    };
++    let agent = if meta.agent_id.0.as_ref() == agent::ZED_AGENT_ID.as_ref() {
++        Agent::NativeAgent
++    } else {
++        Agent::Custom {
++            id: meta.agent_id.clone(),
++        }
++    };
++    let work_dirs = Some(meta.folder_paths().clone());
++    let title = meta.title();
++    let conversation = cx.with_window(panel.entity_id(), |window, cx| {
++        panel.update(cx, |panel, cx| {
++            panel.load_agent_thread(
++                agent,
++                parsed_thread_id,
++                work_dirs,
++                title,
++                false,
++                AgentThreadSource::AgentPanel,
++                window,
++                cx,
++            );
++            panel
++                .conversation_view_for_id(&parsed_thread_id, cx)
++                .cloned()
++        })
++    });
++    let Some(Some(conversation)) = conversation else {
++        return error(&request.request_id, "INSTANCE_UNAVAILABLE");
++    };
++
++    state.history_opens.borrow_mut().insert(
++        request.request_id.clone(),
++        HistoryOpenRecord {
++            history_id: history_id.to_string(),
++            thread_id: None,
++        },
++    );
++    let probe_state = state.clone();
++    if let Some(thread) = conversation.read(cx).root_thread(cx) {
++        finish_history_open(&request.request_id, &probe_state, &thread, cx);
++    } else {
++        let request_id = request.request_id.clone();
++        cx.observe(&conversation, move |conversation, cx| {
++            let Some(thread) = conversation.read(cx).root_thread(cx) else {
++                return;
++            };
++            finish_history_open(&request_id, &probe_state, &thread, cx);
++        })
++        .detach();
++    }
++
++    let opens = state.history_opens.borrow();
++    history_open_result(
++        &request.request_id,
++        opens
++            .get(&request.request_id)
++            .expect("history open record inserted"),
++    )
++}
++
++fn finish_history_open(
++    request_id: &str,
++    state: &Rc<ProbeState>,
++    thread: &Entity<AcpThread>,
++    cx: &mut App,
++) {
++    if !thread_belongs_to_allowed_workspace(thread, state, cx) {
++        return;
++    }
++    let thread_id = thread.read(cx).session_id().to_string();
++    let should_expose = state
++        .history_opens
++        .borrow()
++        .get(request_id)
++        .is_some_and(|record| record.thread_id.is_none());
++    if !should_expose {
++        return;
++    }
++    state.unexposed_threads.borrow_mut().remove(&thread_id);
++    expose_thread(state, thread, cx);
++    if let Some(record) = state.history_opens.borrow_mut().get_mut(request_id) {
++        record.thread_id = Some(thread_id);
++    }
++}
++
++fn history_open_result(request_id: &str, record: &HistoryOpenRecord) -> Value {
++    match record.thread_id.as_deref() {
++        Some(thread_id) => success(
++            request_id,
++            json!({
++                "outcome": "ready",
++                "thread_id": thread_id,
++                "provisional": true,
++            }),
++        ),
++        None => success(
++            request_id,
++            json!({
++                "outcome": "loading",
++                "provisional": true,
++            }),
++        ),
++    }
 +}
 +
 +fn rename_thread(request: &ProbeRequest, state: &ProbeState, cx: &mut App) -> Value {

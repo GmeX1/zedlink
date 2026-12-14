@@ -1121,9 +1121,17 @@ body.pairing #pair-panel { border: 0; box-shadow: none; }
 #sessions-panel { padding: 19px 15px 10px; }
 #sessions-panel .section-head { padding: 0 8px; }
 #sessions-panel h1 { margin: 3px 0 8px; font-size: 1.42rem; }
-.sidebar-primary { margin: 13px 0 3px; }
+.sidebar-primary { display: grid; grid-template-columns: minmax(0, 1fr) auto; gap: 8px; margin: 13px 0 3px; }
 #sessions-panel #new-session { display: flex; justify-content: flex-start; width: 100%; min-height: 42px; padding: 0 12px; border: 0; background: #242629; color: var(--ink); font-size: .84rem; font-weight: 650; text-align: left; }
 #sessions-panel #new-session:hover:not(:disabled) { background: #303236; }
+#sessions-panel #toggle-history { display: flex; align-items: center; justify-content: center; min-height: 42px; padding: 0 12px; border: 1px solid var(--line); background: transparent; color: var(--muted); font-size: .82rem; font-weight: 550; white-space: nowrap; }
+#sessions-panel #toggle-history:hover:not(:disabled) { border-color: var(--ink); color: var(--ink); }
+#sessions-panel #toggle-history[aria-pressed="true"] { border-color: #78a8e8; background: #1e2631; color: #c7ddf8; }
+#sessions-panel #toggle-history .nav-icon { width: 18px; height: 18px; margin-right: 6px; color: currentColor; }
+.history-panel { display: flex; flex-direction: column; flex: 1 1 auto; min-height: 58px; overflow-y: auto; overscroll-behavior: contain; }
+.history-panel.hidden { display: none; }
+.history-status { margin: 4px 8px 8px; font-size: .76rem; }
+.history-list-item { width: 100%; text-align: left; }
 .nav-icon { display: inline-grid; place-items: center; flex: none; width: 24px; height: 24px; margin-right: 10px; color: #aeb1b5; font-family: ui-sans-serif, sans-serif; font-size: 1.16rem; font-weight: 400; line-height: 1; }
 #new-session .nav-icon { color: var(--ink); font-size: 1.35rem; }
 #sessions-panel .session-search-field { margin: 7px 0 4px; }

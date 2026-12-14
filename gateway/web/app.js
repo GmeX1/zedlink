@@ -236,6 +236,12 @@ function showCreateAvailability() {
   $("new-session").disabled = !available;
   $("empty-create").disabled = !available;
   $("empty-create").classList.toggle("hidden", !state.capabilities.includes("thread.create"));
+  const historyBtn = $("toggle-history");
+  if (historyBtn) {
+    const historyAvailable = state.live && state.capabilities.includes("thread.history_list");
+    historyBtn.disabled = !historyAvailable;
+    historyBtn.classList.toggle("hidden", !state.capabilities.includes("thread.history_list"));
+  }
   $("new-session").title = available
     ? "Choose an agent and start a new chat"
     : "Start patched Zed to create a session";
@@ -1859,9 +1865,22 @@ function toggleSessionPin(id) {
   renderThreads();
 }
 
+function formatRelativeTime(ms) {
+  if (!Number.isFinite(ms) || ms <= 0) return "";
+  const deltaSec = Math.max(0, Math.floor((Date.now() - ms) / 1000));
+  if (deltaSec < 60) return "just now";
+  const mins = Math.floor(deltaSec / 60);
+  if (mins < 60) return `${mins}m ago`;
+  const hours = Math.floor(mins / 60);
+  if (hours < 24) return `${hours}h ago`;
+  const days = Math.floor(hours / 24);
+  if (days < 7) return `${days}d ago`;
+  return new Date(ms).toLocaleDateString(undefined, { month: "short", day: "numeric" });
+}
+
 function renderThreads() {
   if ($("conversation-search").open && $("conversation-search").dataset.scope !== searchIdentity()) $("conversation-search").close();
-  const signature = JSON.stringify([state.threads.map((thread) => [thread.thread_id, thread.title, thread.agent, thread.status, thread.current_turn_id, thread.had_error, thread.agent_error, thread.retry_status, thread.approval_count, thread.input_count]), state.threadId, state.live, sessionFilter, $("session-search").value, $("session-tag-filter").value, [...sessionPins()], sessionTags(), sessionSeen(), [...sessionUpdated]]);
+  const signature = JSON.stringify([state.threads.map((thread) => [thread.thread_id, thread.title, thread.project_name, thread.updated_at_ms, thread.agent, thread.status, thread.current_turn_id, thread.had_error, thread.agent_error, thread.retry_status, thread.approval_count, thread.input_count]), state.threadId, state.live, sessionFilter, $("session-search").value, $("session-tag-filter").value, [...sessionPins()], sessionTags(), sessionSeen(), [...sessionUpdated], Math.floor(Date.now() / 30000)]);
   if (signature === threadsRenderSignature) return;
   threadsRenderSignature = signature;
   const list = $("thread-list"); const scrollTop = list.scrollTop;
@@ -1898,19 +1917,6 @@ function renderThreads() {
     const label = option.value === "All" ? "All chats" : option.value;
     option.textContent = counts[option.value] ? `${label} (${counts[option.value]})` : label;
   }
-function formatRelativeTime(ms) {
-  if (!Number.isFinite(ms) || ms <= 0) return "";
-  const deltaSec = Math.max(0, Math.floor((Date.now() - ms) / 1000));
-  if (deltaSec < 60) return "just now";
-  const mins = Math.floor(deltaSec / 60);
-  if (mins < 60) return `${mins}m ago`;
-  const hours = Math.floor(mins / 60);
-  if (hours < 24) return `${hours}h ago`;
-  const days = Math.floor(hours / 24);
-  if (days < 7) return `${days}d ago`;
-  return new Date(ms).toLocaleDateString(undefined, { month: "short", day: "numeric" });
-}
-
   const visible = searched.filter((thread) => {
     const activity = sessionActivity(thread);
     return sessionFilter === "All" || sessionFilter === "Needs attention" && activity.attention ||
@@ -5069,11 +5075,156 @@ $("refresh-session-toolbar")?.addEventListener("click", async () => {
   }
 });
 $("reload-app")?.addEventListener("click", () => location.reload());
+let historyEntries = [];
+let historyLoading = false;
+let historyOpeningId = null;
+let historyRequestSeq = 0;
+
+function setHistoryOpen(open) {
+  state.historyOpen = !!open;
+  const button = $("toggle-history");
+  if (button) button.setAttribute("aria-pressed", String(state.historyOpen));
+  $("history-panel")?.classList.toggle("hidden", !state.historyOpen);
+  $("thread-list")?.classList.toggle("hidden", state.historyOpen);
+  if (state.historyOpen) {
+    $("attention-inbox")?.classList.add("hidden");
+    loadHistoryList();
+  } else {
+    renderAttentionInbox();
+  }
+}
+
+function renderHistoryList() {
+  const container = $("history-list");
+  const status = $("history-status");
+  if (!container || !status) return;
+  const query = ($("session-search")?.value || "").trim().toLocaleLowerCase();
+  const filtered = historyEntries.filter((entry) => {
+    if (!query) return true;
+    const hay = `${entry.title || ""} ${entry.project_name || ""} ${entry.project_root || ""} ${normalizeAgent(entry.agent).name} ${entry.session_id || ""}`.toLocaleLowerCase();
+    return hay.includes(query);
+  });
+  if (historyLoading && !historyEntries.length) {
+    status.textContent = "Loading saved Zed chat history…";
+  } else if (historyOpeningId) {
+    const opening = historyEntries.find((e) => e.history_id === historyOpeningId);
+    status.textContent = `Opening “${opening?.title || "chat"}” in Zed…`;
+  } else if (!filtered.length) {
+    status.textContent = historyEntries.length
+      ? "No saved chats match your search."
+      : "No closed chats found in open Zed projects.";
+  } else {
+    status.textContent = `${filtered.length} saved chat${filtered.length === 1 ? "" : "s"} in open projects. Tap to open in Zed.`;
+  }
+  container.replaceChildren();
+  for (const entry of filtered) {
+    const row = document.createElement("div");
+    row.className = "session-row";
+    const button = document.createElement("button");
+    button.type = "button";
+    button.className = "thread-item history-list-item";
+    button.disabled = !!historyOpeningId || !state.live || !state.capabilities.includes("thread.open_history");
+    const agent = normalizeAgent(entry.agent);
+    const badge = document.createElement("span");
+    badge.className = "thread-badge";
+    badge.textContent = agent.name;
+    const stateSpan = document.createElement("span");
+    stateSpan.className = "thread-status";
+    stateSpan.textContent = entry.history_id === historyOpeningId ? "Opening…" : entry.archived ? "Archived" : "Saved";
+    const title = document.createElement("strong");
+    title.textContent = entry.title || "Untitled Agent thread";
+    const age = entry.updated_at_ms ? formatRelativeTime(Number(entry.updated_at_ms)) : "";
+    const metaText = [entry.project_name, age].filter(Boolean).join(" · ");
+    button.append(badge, stateSpan);
+    const imgSrc = agentImage(agent);
+    if (imgSrc) {
+      const img = document.createElement("img");
+      img.className = "agent-artwork session-agent-artwork";
+      img.src = imgSrc;
+      img.alt = "";
+      img.loading = "lazy";
+      img.decoding = "async";
+      button.append(img);
+    }
+    button.append(title);
+    if (metaText) {
+      const small = document.createElement("small");
+      small.className = "session-tag";
+      small.textContent = metaText;
+      button.append(small);
+    }
+    button.addEventListener("click", () => openHistorySession(entry));
+    row.append(button);
+    container.append(row);
+  }
+}
+
+async function loadHistoryList() {
+  if (!state.live || !state.capabilities.includes("thread.history_list")) return;
+  const seq = ++historyRequestSeq;
+  historyLoading = true;
+  renderHistoryList();
+  try {
+    const result = await rpc("thread.history_list", {});
+    if (seq !== historyRequestSeq) return;
+    identity(result);
+    historyEntries = Array.isArray(result.threads) ? result.threads : [];
+  } catch (error) {
+    if (seq !== historyRequestSeq) return;
+    if ($("history-status")) $("history-status").textContent = `Could not load history: ${error.message}`;
+  } finally {
+    if (seq === historyRequestSeq) {
+      historyLoading = false;
+      renderHistoryList();
+    }
+  }
+}
+
+async function openHistorySession(entry) {
+  if (!entry?.history_id || historyOpeningId || !state.live || !state.capabilities.includes("thread.open_history")) return;
+  const scope = agentPickerScope();
+  const requestId = crypto.randomUUID();
+  historyOpeningId = entry.history_id;
+  renderHistoryList();
+  try {
+    for (let attempt = 0; attempt < 120; attempt += 1) {
+      if (scope !== agentPickerScope()) return;
+      const result = await rpc("thread.open_history", {
+        instance_id: state.instanceId,
+        epoch: state.epoch,
+        history_id: entry.history_id,
+      }, requestId);
+      if (scope !== agentPickerScope()) return;
+      if (result.outcome === "ready" && typeof result.thread_id === "string") {
+        historyOpeningId = null;
+        setHistoryOpen(false);
+        await loadThreads();
+        if (scope !== agentPickerScope()) return;
+        await selectThread(result.thread_id);
+        notice("");
+        return;
+      }
+      if (result.outcome !== "loading") throw new Error("Zed returned an invalid history open state.");
+      await new Promise((resolve) => setTimeout(resolve, 500));
+    }
+    throw new Error("Timed out waiting for Zed to open the saved chat.");
+  } catch (error) {
+    notice(`Could not open saved chat: ${error.message}`);
+  } finally {
+    historyOpeningId = null;
+    if (state.historyOpen) renderHistoryList();
+  }
+}
+
 $("empty-create").addEventListener("click", openAgentPicker);
 $("new-session").addEventListener("click", openAgentPicker);
+$("toggle-history")?.addEventListener("click", () => setHistoryOpen(!state.historyOpen));
 $("agent-picker-refresh").addEventListener("click", loadCreateOptions);
 $("create-session").addEventListener("click", () => createSession());
-$("session-search").addEventListener("input", renderThreads);
+$("session-search").addEventListener("input", () => {
+  renderThreads();
+  if (state.historyOpen) renderHistoryList();
+});
 $("session-search").addEventListener("keydown", (event) => {
   if (event.isComposing) return;
   if (event.key === "ArrowDown" || event.key === "Enter") {

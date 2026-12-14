@@ -53,7 +53,7 @@
         <details class="layout-diagnostics"><summary>Display troubleshooting</summary><button type="button" class="quiet layout-report">Show layout report</button><textarea class="layout-report-output hidden" readonly aria-label="Layout report" rows="8"></textarea><p class="note">Copy this report when reporting a cut-off screen. It contains screen measurements only.</p></details>
       </section>
       <section class="panel hidden" id="sessions-panel">
-        <nav class="sidebar-primary" aria-label="Session actions"><button id="new-session" type="button" class="sidebar-link sidebar-new" aria-label="Choose an agent and start a new chat" disabled title="Start patched Zed to create a session"><span class="nav-icon" aria-hidden="true"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.6" stroke-linecap="round" stroke-linejoin="round"><path d="M13 5H5v14h14v-8M11 13l1-4 7-7 3 3-7 7-4 1Z"/></svg></span><span>New chat</span></button></nav>
+        <nav class="sidebar-primary" aria-label="Session actions"><button id="new-session" type="button" class="sidebar-link sidebar-new" aria-label="Choose an agent and start a new chat" disabled title="Start patched Zed to create a session"><span class="nav-icon" aria-hidden="true"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.6" stroke-linecap="round" stroke-linejoin="round"><path d="M13 5H5v14h14v-8M11 13l1-4 7-7 3 3-7 7-4 1Z"/></svg></span><span>New chat</span></button><button id="toggle-history" type="button" class="sidebar-link sidebar-history" aria-pressed="false" disabled title="Browse closed chats from Zed history"><span class="nav-icon" aria-hidden="true"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.6" stroke-linecap="round" stroke-linejoin="round"><path d="M3 12a9 9 0 1 0 3-6.7L3 8"/><path d="M3 3v5h5"/><path d="M12 7v5l3 2"/></svg></span><span>History</span></button></nav>
         <div id="target-field" class="target-field hidden"><label for="target-select">Zed target</label><select id="target-select" aria-label="Choose a Zed instance"></select><small id="target-help">Choose a running patched Zed window.</small></div>
 
         <label class="sr-only" for="session-search">Search sessions</label>
@@ -82,6 +82,10 @@
         </div>
         <section id="attention-inbox" class="attention-inbox hidden" aria-label="Sessions needing attention"></section>
         <div id="thread-list" class="thread-list" aria-label="Exposed Zed threads"></div>
+        <section id="history-panel" class="history-panel hidden" aria-label="Saved Zed chat history">
+          <p id="history-status" class="history-status muted" role="status"></p>
+          <div id="history-list" class="thread-list"></div>
+        </section>
         <p class="sidebar-tip">To expose another thread, choose <code>/remote-control</code> in desktop Zed.</p>
         <nav class="sidebar-footer" aria-label="Workspace preferences"><button id="open-settings" type="button" class="sidebar-link">Settings</button></nav>
       </section>

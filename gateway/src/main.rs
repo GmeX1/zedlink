@@ -2038,6 +2038,8 @@ async fn rpc(State(state): State<Gateway>, headers: HeaderMap, body: Bytes) -> i
             | "diagram.render"
             | "instance.info"
             | "thread.list"
+            | "thread.history_list"
+            | "thread.open_history"
             | "thread.create"
             | "thread.create.options"
             | "thread.rename"
@@ -2338,6 +2340,7 @@ async fn rpc(State(state): State<Gateway>, headers: HeaderMap, body: Bytes) -> i
         method.as_str(),
         "thread.send"
             | "thread.create"
+            | "thread.open_history"
             | "thread.rewind_image"
             | "terminal.input"
             | "terminal.create"
