@@ -128,7 +128,8 @@ find_local_gateway() {
 
 find_icon_source() {
   for candidate in \
-    "$REPO_ROOT/assets/zedlink-zed.png" \
+    "$REPO_ROOT/assets/zedlink-icon.png" \
+    "$REPO_ROOT/gateway/web/icons/icon-512.png" \
     "$REPO_ROOT/zed-source/crates/zed/resources/app-icon-preview.png" \
     "$REPO_ROOT/zed-source/crates/zed/resources/app-icon.png" \
     "/usr/share/icons/hicolor/512x512/apps/zed.png"; do
@@ -157,7 +158,7 @@ install_from_archive() {
   install -m 755 "$extracted_zed" "$INSTALL_DIR/zed"
   install -m 755 "$extracted_gw" "$INSTALL_DIR/zedlink-gateway"
   local extracted_icon
-  extracted_icon="$(find "$tmp_dir" -type f -name 'zedlink-zed.png' | head -n 1 || true)"
+  extracted_icon="$(find "$tmp_dir" -type f \( -name 'zedlink-icon.png' -o -name 'icon-512.png' \) | head -n 1 || true)"
   if [[ -n "$extracted_icon" ]]; then
     ICON_SOURCE="$extracted_icon"
   fi
@@ -409,18 +410,20 @@ ICON_NAME="zed"
 if [[ -n "$ICON_SOURCE" && -f "$ICON_SOURCE" ]]; then
   ICON_DIR="${XDG_DATA_HOME:-$HOME/.local/share}/icons/hicolor/512x512/apps"
   mkdir -p "$ICON_DIR"
-  install -m 644 "$ICON_SOURCE" "$ICON_DIR/zedlink-zed.png"
-  ICON_NAME="zedlink-zed"
+  install -m 644 "$ICON_SOURCE" "$ICON_DIR/zedlink.png"
+  rm -f "$ICON_DIR/zedlink-zed.png"
+  ICON_NAME="zedlink"
 fi
 
 APPS_DIR="${XDG_DATA_HOME:-$HOME/.local/share}/applications"
 mkdir -p "$APPS_DIR"
-DESKTOP_FILE="$APPS_DIR/zedlink-patched-zed.desktop"
+rm -f "$APPS_DIR/zedlink-patched-zed.desktop"
+DESKTOP_FILE="$APPS_DIR/zedlink.desktop"
 cat > "$DESKTOP_FILE" <<EOF
 [Desktop Entry]
 Version=1.0
 Type=Application
-Name=ZedLink — Patched Zed
+Name=ZedLink
 GenericName=Remote-Controlled Code Editor
 Comment=Zed v1.32.0 with native ZedLink remote Agent bridge
 TryExec=$LOCAL_BIN/zedlink-zed
@@ -479,7 +482,7 @@ fi
 cat <<EOF
 
 === Setup complete ===
-1. Launch "ZedLink — Patched Zed" from your application menu (or run: zedlink-zed).
+1. Launch "ZedLink" from your application menu (or run: zedlink-zed).
 2. Check health anytime with: zedlink-ctl status
 3. Pair your phone with:      zedlink-ctl pair
 EOF

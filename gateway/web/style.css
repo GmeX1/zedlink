@@ -1136,7 +1136,7 @@ body.pairing #pair-panel { border: 0; box-shadow: none; }
 #sessions-panel #toggle-history:hover:not(:disabled) { border-color: var(--ink); color: var(--ink); }
 #sessions-panel #toggle-history[aria-pressed="true"] { border-color: #78a8e8; background: #1e2631; color: #c7ddf8; }
 #sessions-panel #toggle-history .nav-icon { width: 18px; height: 18px; margin-right: 6px; color: currentColor; }
-.history-panel { display: flex; flex-direction: column; flex: 1 1 auto; min-height: 58px; overflow-y: auto; overscroll-behavior: contain; }
+.history-panel { display: flex; flex-direction: column; flex: 1 1 auto; min-height: 0; overflow-y: auto; overscroll-behavior: contain; }
 .history-panel.hidden { display: none; }
 .history-status { margin: 4px 8px 8px; font-size: .76rem; }
 .history-list-item { width: 100%; text-align: left; }
@@ -1214,6 +1214,7 @@ body.pairing #pair-panel { border: 0; box-shadow: none; }
   #sessions-panel { padding: 14px 12px; }
   #sessions-panel .sidebar-footer { margin-top: 16px; }
   #sessions-panel .thread-list { overflow: visible; }
+  #sessions-panel .history-panel { display: block; flex: none; min-height: 0; overflow: visible; overscroll-behavior: auto; }
   .message-body th, .message-body td { min-width: 95px; padding: 8px 10px; }
 }
 

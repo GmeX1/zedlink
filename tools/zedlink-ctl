@@ -249,7 +249,9 @@ uninstall_linux() {
   systemctl --user disable --now zedlink-gateway.service 2>/dev/null || true
   rm -f "$UNIT_FILE"
   systemctl --user daemon-reload 2>/dev/null || true
+  rm -f "${XDG_DATA_HOME:-$HOME/.local/share}/applications/zedlink.desktop"
   rm -f "${XDG_DATA_HOME:-$HOME/.local/share}/applications/zedlink-patched-zed.desktop"
+  rm -f "${XDG_DATA_HOME:-$HOME/.local/share}/icons/hicolor/512x512/apps/zedlink.png"
   rm -f "${XDG_DATA_HOME:-$HOME/.local/share}/icons/hicolor/512x512/apps/zedlink-zed.png"
   rm -f "$HOME/.local/bin/zedlink-zed"
   if command -v update-desktop-database >/dev/null 2>&1; then

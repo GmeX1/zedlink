@@ -145,9 +145,11 @@ function Uninstall-ZedLink {
     try {
         Unregister-ScheduledTask -TaskName $TaskName -Confirm:$false -ErrorAction SilentlyContinue
     } catch {}
-    $startMenu = Join-Path $env:APPDATA "Microsoft\Windows\Start Menu\Programs\ZedLink — Patched Zed.lnk"
-    $desktop = Join-Path ([Environment]::GetFolderPath("Desktop")) "ZedLink — Patched Zed.lnk"
-    Remove-Item -Force -ErrorAction SilentlyContinue $startMenu, $desktop
+    $startMenu = Join-Path $env:APPDATA "Microsoft\Windows\Start Menu\Programs\ZedLink.lnk"
+    $desktop = Join-Path ([Environment]::GetFolderPath("Desktop")) "ZedLink.lnk"
+    $legacyStartMenu = Join-Path $env:APPDATA "Microsoft\Windows\Start Menu\Programs\ZedLink — Patched Zed.lnk"
+    $legacyDesktop = Join-Path ([Environment]::GetFolderPath("Desktop")) "ZedLink — Patched Zed.lnk"
+    Remove-Item -Force -ErrorAction SilentlyContinue $startMenu, $desktop, $legacyStartMenu, $legacyDesktop
     Write-Host "Removed ZedLink shortcuts and Scheduled Task ($TaskName)."
     Write-Host "Preserved Zed settings and $InstallRoot\state."
 }

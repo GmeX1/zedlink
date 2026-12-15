@@ -5,7 +5,7 @@ REPO_ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
 OUT_DIR="${1:-$REPO_ROOT/dist}"
 ZED_BIN="${ZEDLINK_ZED_BIN:-$REPO_ROOT/zed-source/target/release-fast/zed}"
 GW_BIN="${ZEDLINK_GATEWAY_BIN:-$REPO_ROOT/gateway/target/release/zedlink-gateway}"
-ICON_FILE="$REPO_ROOT/zed-source/crates/zed/resources/app-icon-preview.png"
+ICON_FILE="$REPO_ROOT/gateway/web/icons/icon-512.png"
 
 [[ -x "$ZED_BIN" ]] || { printf 'ERROR: Patched Zed binary not found: %s\n' "$ZED_BIN" >&2; exit 1; }
 [[ -x "$GW_BIN" ]] || { printf 'ERROR: Gateway binary not found: %s\n' "$GW_BIN" >&2; exit 1; }
@@ -25,7 +25,7 @@ fi
 install -m 755 "$REPO_ROOT/tools/setup_linux.sh" "$BUNDLE/tools/setup_linux.sh"
 install -m 755 "$REPO_ROOT/tools/zedlink-ctl" "$BUNDLE/tools/zedlink-ctl"
 if [[ -f "$ICON_FILE" ]]; then
-  install -m 644 "$ICON_FILE" "$BUNDLE/assets/zedlink-zed.png"
+  install -m 644 "$ICON_FILE" "$BUNDLE/assets/zedlink-icon.png"
 fi
 
 cat > "$BUNDLE/README_QUICKSTART.txt" <<'EOF'
@@ -37,7 +37,7 @@ Quick start:
   2. Run:
        bash tools/setup_linux.sh
   3. Follow the prompts (Tailscale Funnel, Cloudflare Tunnel, or your own reverse proxy).
-  4. Open "ZedLink — Patched Zed" from your application menu and pair your phone with:
+  4. Open "ZedLink" from your application menu and pair your phone with:
        zedlink-ctl pair
 EOF
 

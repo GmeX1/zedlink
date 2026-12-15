@@ -36,7 +36,7 @@ Quick start:
   2. Right-click tools\setup_windows.ps1 -> Run with PowerShell (or run in PowerShell):
        powershell -ExecutionPolicy Bypass -File tools\setup_windows.ps1
   3. Choose Tailscale Funnel, Cloudflare Tunnel, or your own VPS reverse proxy.
-  4. Launch "ZedLink — Patched Zed" from Desktop / Start Menu and enter the pairing code on your phone.
+  4. Launch "ZedLink" from Desktop / Start Menu and enter the pairing code on your phone.
 "@ | Set-Content -Encoding UTF8 -Path (Join-Path $bundle "README_QUICKSTART.txt")
 
     $zipPath = Join-Path $OutDir "zedlink-windows-x86_64.zip"

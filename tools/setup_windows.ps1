@@ -297,8 +297,8 @@ $runtime | ConvertTo-Json -Depth 4 | Set-Content -Encoding UTF8 -Path $RuntimePa
 # --- Create Start Menu & Desktop shortcuts ---
 $wsh = New-Object -ComObject WScript.Shell
 foreach ($shortcutPath in @(
-    (Join-Path $env:APPDATA "Microsoft\Windows\Start Menu\Programs\ZedLink — Patched Zed.lnk"),
-    (Join-Path ([Environment]::GetFolderPath("Desktop")) "ZedLink — Patched Zed.lnk")
+    (Join-Path $env:APPDATA "Microsoft\Windows\Start Menu\Programs\ZedLink.lnk"),
+    (Join-Path ([Environment]::GetFolderPath("Desktop")) "ZedLink.lnk")
 )) {
     $sc = $wsh.CreateShortcut($shortcutPath)
     $sc.TargetPath = $ZedBin
@@ -338,7 +338,7 @@ if ($Exposure -eq "cloudflare") {
 
 Write-Host ""
 Write-Host "=== Setup complete ==="
-Write-Host "1. Open 'ZedLink — Patched Zed' from Desktop or Start Menu."
+Write-Host "1. Open 'ZedLink' from Desktop or Start Menu."
 Write-Host "2. Check status: powershell -File `"$InstallRoot\zedlink-ctl.ps1`" status"
 Write-Host "3. Pair phone:   powershell -File `"$InstallRoot\zedlink-ctl.ps1`" pair"
 

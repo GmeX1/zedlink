@@ -33,7 +33,7 @@ bash tools/setup_linux.sh --source build
 ### What `setup_linux.sh` does
 
 - Installs patched Zed and `zedlink-gateway` (or links them with `--in-place`).
-- Creates the desktop launcher **“ZedLink — Patched Zed”** (`~/.local/share/applications/zedlink-patched-zed.desktop`) with a distinct Zed icon, plus CLI commands `zedlink-zed` and `zedlink-ctl` in `~/.local/bin/`.
+- Creates the desktop launcher **“ZedLink”** (`~/.local/share/applications/zedlink.desktop`) with the official ZedLink icon, plus CLI commands `zedlink-zed` and `zedlink-ctl` in `~/.local/bin/`.
 - Safely configures `"zedlink"` in `~/.config/zed/settings.json` (`auto_expose`, `allow_all_workspaces` or `allowed_project_roots`, `state_directory`).
 - Installs and starts the `systemd --user` service `zedlink-gateway.service` (`Restart=always`).
 - Configures your chosen remote access method:
@@ -45,7 +45,7 @@ bash tools/setup_linux.sh --source build
 ### Daily commands (Linux)
 
 ```bash
-zedlink-zed                  # Launch patched Zed (or use "ZedLink — Patched Zed" in app menu)
+zedlink-zed                  # Launch patched Zed (or use "ZedLink" in app menu)
 zedlink-ctl status           # Check gateway, patched Zed, socket, and Funnel status
 zedlink-ctl pair             # Generate a one-time pairing code (+ QR if qrencode/qrcode is installed)
 zedlink-ctl restart-gateway  # Restart only zedlink-gateway (does not close Zed)
@@ -82,7 +82,7 @@ powershell -ExecutionPolicy Bypass -File tools\setup_windows.ps1 -Source build
 - Installs `zed.exe`, `zedlink-gateway.exe`, and `zedlink-ctl.ps1` into `%LOCALAPPDATA%\ZedLink\`.
 - Locks `%LOCALAPPDATA%\ZedLink\state` with a per-user Windows ACL (`icacls`), where the native bridge stores its per-boot loopback port and 256-bit secret token.
 - Safely adds `"zedlink"` to `%APPDATA%\Zed\settings.json` (creates `.zedlink-bak` backup; leaves JSONC files untouched and prints the snippet).
-- Creates **“ZedLink — Patched Zed”** shortcuts in the **Start Menu** and on the **Desktop**.
+- Creates **“ZedLink”** shortcuts in the **Start Menu** and on the **Desktop**.
 - Registers the `ZedLinkGateway` Scheduled Task (auto-starts at logon) and configures `tailscale-funnel`, `cloudflare`, or `custom-proxy`.
 
 ### Daily commands (Windows)
@@ -99,7 +99,7 @@ powershell -File "$env:LOCALAPPDATA\ZedLink\zedlink-ctl.ps1" uninstall
 
 ## Pairing your phone (PWA)
 
-1. Launch **“ZedLink — Patched Zed”** on your computer and open any project/chat.
+1. Launch **“ZedLink”** on your computer and open any project/chat.
 2. Run `zedlink-ctl pair` (Linux) or `zedlink-ctl.ps1 pair` (Windows) to get your URL, Gateway ID, and 10-digit one-time code.
 3. On your phone, open the HTTPS URL in Chrome (Android) or Safari (iOS), tap **Install / Add to Home Screen**, open the installed app, and enter the code.
 4. Enable notifications under **Settings → Notifications → Enable notifications**.
