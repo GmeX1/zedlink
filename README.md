@@ -2,7 +2,25 @@
 
 Continue a desktop Zed Agent conversation from a browser or phone. Expose a thread in Zed, pair a device over HTTPS, and use that device to send a message, inspect the project, or resolve a tool request. Zed runs the tools and keeps the conversation and model credentials on your workstation.
 
-[Installation](wiki/Installation.md) · [Pair a device](wiki/Pairing-and-First-Run.md) · [Mobile apps](wiki/Mobile-Apps.md) · [Security](wiki/Security.md)
+[Quick Setup (Linux & Windows)](SETUP.md) · [Installation](wiki/Installation.md) · [Pair a device](wiki/Pairing-and-First-Run.md) · [Mobile apps](wiki/Mobile-Apps.md) · [Security](wiki/Security.md)
+
+## About this fork (`GmeX1/zedlink`)
+
+This is a maintained fork of [`tjnull/zedlink`](https://github.com/tjnull/zedlink) focused on **Zed `v1.32.0`**, **external ACP agents** (e.g. Google Antigravity, Codex, Claude Code), and a smooth **mobile PWA + Web Push** workflow.
+
+### Key differences from upstream
+
+- **Zed `v1.32.0` rebase:** bridge patch rebased cleanly onto Zed `v1.32.0` (`53049128656d`) with `MultiWorkspace` active-window ranking.
+- **Zero-friction multi-workspace & auto-expose:** optional `zedlink.auto_expose`, `allow_all_workspaces` / `allowed_project_roots`, project badges on sessions, and a project selector when creating new chats.
+- **Full chat history across all projects:** browse and reopen closed Zed conversations from the PWA **History** view — including chats from closed projects, loaded cleanly in the background (`OpenMode::Add`) without stealing desktop focus.
+- **External ACP agent controls:** read and update ACP `config_options` (model, thinking/reasoning effort, mode) and `session_modes` directly from the PWA, with active model display in the header and full question/answer rendering for `ask_question` / elicitations.
+- **Two-way draft sync:** debounced synchronization between desktop Zed's `MessageEditor` and the PWA input box with active-typing conflict protection and automatic clear on send.
+- **Mobile PWA polish:** official Zed SVG icons (`Copy`, `Scroll to User Message`, `Scroll to Top`, `Queue message`, `Stop`), distinct user message bubbles, a dedicated **Queue** button while an agent is running, two-tap **Stop** confirmation, relative last-activity timestamps, dismissible auto-clearing network notices, and smoother mobile scrolling.
+- **Tunnel-agnostic `serve-loopback` & installers:** loopback HTTP listener (`serve-loopback`) for **Tailscale Funnel**, **Cloudflare Tunnel**, or your own VPS reverse proxy (`Caddy` / `Nginx`), plus end-to-end installers for **Linux** (`tools/setup_linux.sh`, `zedlink-ctl`, `ZedLink` app launcher) and **native Windows** (cross-platform loopback+token bridge, `tools/setup_windows.ps1`, `zedlink-ctl.ps1`).
+
+See **[SETUP.md](SETUP.md)** for Linux and Windows installation instructions.
+
+---
 
 ## Watch the walkthrough
 
