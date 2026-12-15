@@ -834,10 +834,10 @@ index 1f0d595..dd93c03 100644
      /// Opening slash-command autocomplete must emit
 diff --git a/crates/agent_ui/src/zedlink_probe.rs b/crates/agent_ui/src/zedlink_probe.rs
 new file mode 100644
-index 0000000..09bdb1a
+index 0000000..06860fe
 --- /dev/null
 +++ b/crates/agent_ui/src/zedlink_probe.rs
-@@ -0,0 +1,5723 @@
+@@ -0,0 +1,6491 @@
 +use std::{
 +    cell::{Cell, RefCell},
 +    collections::{HashMap, HashSet, VecDeque},
@@ -906,6 +906,7 @@ index 0000000..09bdb1a
 +const MAX_DIFF_BYTES: usize = 512 * 1024;
 +const MAX_TERMINAL_SNAPSHOT_BYTES: usize = 256 * 1024;
 +const MAX_TERMINAL_INPUT_BYTES: usize = 16 * 1024;
++const MAX_DRAFT_BYTES: usize = 8 * 1024;
 +
 +#[derive(Deserialize)]
 +#[serde(deny_unknown_fields)]
@@ -1038,6 +1039,11 @@ index 0000000..09bdb1a
 +    terminal_operations: RefCell<HashMap<String, String>>,
 +    terminal_creations: RefCell<HashMap<String, (String, Value)>>,
 +    clipboard_operations: RefCell<HashMap<String, String>>,
++    resolved_elicitations: RefCell<HashMap<String, Value>>,
++    draft_subscriptions: RefCell<HashMap<String, Subscription>>,
++    draft_revisions: RefCell<HashMap<String, u64>>,
++    draft_debounce_tasks: RefCell<HashMap<String, Task<()>>>,
++    last_remote_draft: RefCell<HashMap<String, String>>,
 +}
 +
 +#[derive(Clone, Copy)]
@@ -1140,6 +1146,8 @@ index 0000000..09bdb1a
 +            "thread.events",
 +            "thread.commands",
 +            "thread.settings",
++            "thread.draft",
++            "thread.draft.set",
 +            "thread.elicitations",
 +            "thread.queue",
 +            "thread.queue.remove",
@@ -1431,6 +1439,11 @@ index 0000000..09bdb1a
 +                terminal_operations: RefCell::new(HashMap::new()),
 +                terminal_creations: RefCell::new(HashMap::new()),
 +                clipboard_operations: RefCell::new(HashMap::new()),
++                resolved_elicitations: RefCell::new(HashMap::new()),
++                draft_subscriptions: RefCell::new(HashMap::new()),
++                draft_revisions: RefCell::new(HashMap::new()),
++                draft_debounce_tasks: RefCell::new(HashMap::new()),
++                last_remote_draft: RefCell::new(HashMap::new()),
 +            },
 +        ))
 +    })();
@@ -1502,9 +1515,10 @@ index 0000000..09bdb1a
 +
 +    cx.spawn(async move |cx| {
 +        while let Ok(command) = receiver.recv().await {
-+            let result = cx.update(|cx| handle_request(command.request, &state, cx));
-+            if command.response.send(result).is_err() {
-+                continue;
++            let response_tx = command.response;
++            let result = cx.update(|cx| handle_request(command.request, &state, &response_tx, cx));
++            if let Some(result) = result {
++                let _ = response_tx.send(result);
 +            }
 +        }
 +    })
@@ -1520,6 +1534,10 @@ index 0000000..09bdb1a
 +    let was_exposed = state.exposed_threads.borrow_mut().remove(&id);
 +    if was_exposed {
 +        state.subscriptions.borrow_mut().remove(&id);
++        state.draft_subscriptions.borrow_mut().remove(&id);
++        state.draft_debounce_tasks.borrow_mut().remove(&id);
++        state.draft_revisions.borrow_mut().remove(&id);
++        state.last_remote_draft.borrow_mut().remove(&id);
 +        state.unexposed_threads.borrow_mut().insert(id);
 +        Some(false)
 +    } else {
@@ -1543,6 +1561,179 @@ index 0000000..09bdb1a
 +        }
 +        expose_thread(state, &thread, cx);
 +    }
++}
++
++fn ensure_draft_subscription(
++    state: &Rc<ProbeState>,
++    thread_id: &str,
++    view: &Entity<ThreadView>,
++    cx: &mut App,
++) {
++    if state.draft_subscriptions.borrow().contains_key(thread_id) {
++        return;
++    }
++    let editor = view.read(cx).message_editor.read(cx).editor().clone();
++    let id = thread_id.to_string();
++    let subscription = cx.subscribe(&editor, {
++        let state = state.clone();
++        move |editor, event: &editor::EditorEvent, cx| {
++            if !matches!(event, editor::EditorEvent::BufferEdited) {
++                return;
++            }
++            let current = editor.read(cx).text(cx);
++            if state
++                .last_remote_draft
++                .borrow()
++                .get(&id)
++                .is_some_and(|remote| remote == &current)
++            {
++                state.last_remote_draft.borrow_mut().remove(&id);
++                return;
++            }
++            state.last_remote_draft.borrow_mut().remove(&id);
++            {
++                let mut revisions = state.draft_revisions.borrow_mut();
++                let revision = revisions.entry(id.clone()).or_insert(0);
++                *revision = revision.saturating_add(1);
++            }
++            let state_for_task = state.clone();
++            let id_for_task = id.clone();
++            let task = cx.spawn(async move |cx| {
++                cx.background_executor()
++                    .timer(Duration::from_millis(350))
++                    .await;
++                let _ = cx.update(|_cx| {
++                    if !state_for_task.exposed_threads.borrow().contains(&id_for_task) {
++                        return;
++                    }
++                    let mut events = state_for_task.events.borrow_mut();
++                    let record = events.entry(id_for_task.clone()).or_default();
++                    let Some(sequence) = record.last_sequence.checked_add(1) else {
++                        return;
++                    };
++                    record.last_sequence = sequence;
++                    record.records.push_back(json!({
++                        "sequence": sequence,
++                        "kind": "draft.changed",
++                        "stop_reason": Value::Null,
++                        "activity": Value::Null,
++                        "entry_index": Value::Null,
++                    }));
++                    if record.records.len() > 256 {
++                        record.records.pop_front();
++                    }
++                });
++            });
++            state
++                .draft_debounce_tasks
++                .borrow_mut()
++                .insert(id.clone(), task);
++        }
++    });
++    state
++        .draft_subscriptions
++        .borrow_mut()
++        .insert(thread_id.to_string(), subscription);
++}
++
++fn read_thread_draft(
++    state: &Rc<ProbeState>,
++    thread_id: &str,
++    view: &Entity<ThreadView>,
++    cx: &mut App,
++) -> (Option<String>, u64, bool) {
++    ensure_draft_subscription(state, thread_id, view, cx);
++    let message_editor = view.read(cx).message_editor.clone();
++    let has_mentions = !message_editor.read(cx).mention_set().read(cx).is_empty();
++    let raw_text = message_editor.read(cx).text(cx);
++    let text = (!has_mentions && raw_text.len() <= MAX_DRAFT_BYTES).then_some(raw_text);
++    let revision = state
++        .draft_revisions
++        .borrow()
++        .get(thread_id)
++        .copied()
++        .unwrap_or(0);
++    (text, revision, has_mentions)
++}
++
++fn thread_draft(request: &ProbeRequest, state: &Rc<ProbeState>, cx: &mut App) -> Value {
++    let Some(thread_id) = request.params.get("thread_id").and_then(Value::as_str) else {
++        return error(&request.request_id, "INVALID_REQUEST");
++    };
++    let Some((_, view)) = exposed_thread_view(thread_id, state, cx) else {
++        return error(&request.request_id, "THREAD_NOT_EXPOSED");
++    };
++    let (text, revision, has_mentions) = read_thread_draft(state, thread_id, &view, cx);
++    success(
++        &request.request_id,
++        json!({
++            "thread_id": thread_id,
++            "text": text,
++            "revision": revision,
++            "has_mentions": has_mentions,
++            "provisional": true,
++        }),
++    )
++}
++
++fn set_thread_draft(request: &ProbeRequest, state: &Rc<ProbeState>, cx: &mut App) -> Value {
++    let Some(thread_id) = request.params.get("thread_id").and_then(Value::as_str) else {
++        return error(&request.request_id, "INVALID_REQUEST");
++    };
++    if request.params.get("instance_id").and_then(Value::as_str) != Some(state.instance_id.as_str())
++        || request.params.get("epoch").and_then(Value::as_str) != Some(state.epoch.as_str())
++    {
++        return error(&request.request_id, "INSTANCE_UNAVAILABLE");
++    }
++    let Some(text) = request.params.get("text").and_then(Value::as_str) else {
++        return error(&request.request_id, "INVALID_REQUEST");
++    };
++    if text.len() > MAX_DRAFT_BYTES {
++        return error(&request.request_id, "PAYLOAD_TOO_LARGE");
++    }
++    let Some((_, view)) = exposed_thread_view(thread_id, state, cx) else {
++        return error(&request.request_id, "THREAD_NOT_EXPOSED");
++    };
++    ensure_draft_subscription(state, thread_id, &view, cx);
++    let message_editor = view.read(cx).message_editor.clone();
++    let has_mentions = !message_editor.read(cx).mention_set().read(cx).is_empty();
++    let current_text = message_editor.read(cx).text(cx);
++    if has_mentions && current_text != text {
++        return error(&request.request_id, "UNSUPPORTED_CAPABILITY");
++    }
++    if current_text != text {
++        let editor = message_editor.read(cx).editor().clone();
++        let singleton = editor.read(cx).buffer().read(cx).as_singleton();
++        let Some(buffer) = singleton else {
++            return error(&request.request_id, "UNSUPPORTED_CAPABILITY");
++        };
++        state
++            .last_remote_draft
++            .borrow_mut()
++            .insert(thread_id.to_string(), text.to_string());
++        buffer.update(cx, |buffer, cx| {
++            buffer.set_text(text.to_string(), cx);
++        });
++        let mut revisions = state.draft_revisions.borrow_mut();
++        let revision = revisions.entry(thread_id.to_string()).or_insert(0);
++        *revision = revision.saturating_add(1);
++    }
++    let revision = state
++        .draft_revisions
++        .borrow()
++        .get(thread_id)
++        .copied()
++        .unwrap_or(0);
++    success(
++        &request.request_id,
++        json!({
++            "thread_id": thread_id,
++            "text": text,
++            "revision": revision,
++            "has_mentions": has_mentions,
++            "provisional": true,
++        }),
++    )
 +}
 +
 +fn expose_thread(state: &Rc<ProbeState>, thread: &Entity<AcpThread>, cx: &mut App) {
@@ -1766,10 +1957,249 @@ index 0000000..09bdb1a
 +    }
 +}
 +
++fn truncate_utf8(text: &str, max_bytes: usize) -> String {
++    if text.len() <= max_bytes {
++        return text.to_string();
++    }
++    let mut end = max_bytes;
++    while end > 0 && !text.is_char_boundary(end) {
++        end -= 1;
++    }
++    format!("{}…", text[..end].trim_end())
++}
++
++fn format_compact_value(value: &Value, max_bytes: usize) -> Option<String> {
++    match value {
++        Value::Null => None,
++        Value::String(text) => {
++            let trimmed = text.trim();
++            (!trimmed.is_empty()).then(|| truncate_utf8(trimmed, max_bytes))
++        }
++        Value::Bool(flag) => Some(if *flag { "Yes" } else { "No" }.to_string()),
++        Value::Number(num) => Some(num.to_string()),
++        Value::Array(items) if items.is_empty() => None,
++        Value::Object(map) if map.is_empty() => None,
++        _ => serde_json::to_string_pretty(value)
++            .ok()
++            .map(|json| truncate_utf8(&json, max_bytes)),
++    }
++}
++
++fn format_elicitation_markdown(
++    thread: &AcpThread,
++    elicitation_id: &acp_thread::ElicitationEntryId,
++    state: Option<&ProbeState>,
++) -> String {
++    let Some((_, elicitation)) = thread.elicitation(elicitation_id) else {
++        return "## Input Requested\n\n".to_string();
++    };
++    let status = match elicitation.status {
++        acp_thread::ElicitationStatus::Pending { .. } => "Waiting for input",
++        acp_thread::ElicitationStatus::Accepted => "Submitted",
++        acp_thread::ElicitationStatus::Declined => "Declined",
++        acp_thread::ElicitationStatus::Canceled => "Canceled",
++        acp_thread::ElicitationStatus::Completed => "Completed",
++    };
++    let mut markdown = format!("## Input Requested\n\nStatus: {status}\n\n");
++    let message = elicitation.request.message.trim();
++    if !message.is_empty() {
++        markdown.push_str(message);
++        markdown.push_str("\n\n");
++    }
++    if let Ok(request_json) = serde_json::to_value(&elicitation.request) {
++        if let Some(url) = request_json.get("url").and_then(Value::as_str) {
++            markdown.push_str(&format!("URL: {url}\n\n"));
++        }
++        if let Some(properties) = request_json
++            .get("requestedSchema")
++            .and_then(|schema| schema.get("properties"))
++            .and_then(Value::as_object)
++        {
++            for (field_name, schema) in properties {
++                let title = schema
++                    .get("title")
++                    .and_then(Value::as_str)
++                    .filter(|s| !s.trim().is_empty())
++                    .unwrap_or(field_name.as_str());
++                let description = schema
++                    .get("description")
++                    .and_then(Value::as_str)
++                    .map(str::trim)
++                    .filter(|s| !s.is_empty());
++                if title != message {
++                    if let Some(desc) = description {
++                        markdown.push_str(&format!("**{title}** — {desc}\n"));
++                    } else {
++                        markdown.push_str(&format!("**{title}**\n"));
++                    }
++                }
++                let mut options = Vec::new();
++                if let Some(one_of) = schema.get("oneOf").and_then(Value::as_array) {
++                    for opt in one_of {
++                        let label = opt
++                            .get("title")
++                            .or_else(|| opt.get("const"))
++                            .and_then(Value::as_str);
++                        if let Some(label) = label {
++                            options.push(label.to_string());
++                        }
++                    }
++                } else if let Some(values) = schema.get("enum").and_then(Value::as_array) {
++                    let names = schema.get("enumNames").and_then(Value::as_array);
++                    for (idx, val) in values.iter().enumerate() {
++                        if let Some(label) = names
++                            .and_then(|n| n.get(idx))
++                            .and_then(Value::as_str)
++                            .or_else(|| val.as_str())
++                        {
++                            options.push(label.to_string());
++                        }
++                    }
++                }
++                if !options.is_empty() {
++                    for option in options {
++                        markdown.push_str(&format!("- {option}\n"));
++                    }
++                }
++                markdown.push('\n');
++            }
++        }
++    }
++    if let Some(resolved) = state.and_then(|state| {
++        state
++            .resolved_elicitations
++            .borrow()
++            .get(elicitation_id.0.as_ref())
++            .cloned()
++    }) {
++        if let Some(content) = resolved.get("content").and_then(Value::as_object) {
++            let mut parts = Vec::new();
++            for (key, value) in content {
++                if let Some(formatted) = format_compact_value(value, 512) {
++                    if content.len() == 1 {
++                        parts.push(formatted);
++                    } else {
++                        parts.push(format!("{key}: {formatted}"));
++                    }
++                }
++            }
++            if !parts.is_empty() {
++                markdown.push_str(&format!("**Response:** {}\n\n", parts.join("; ")));
++            }
++        }
++    }
++    markdown
++}
++
++fn format_empty_tool_call_details(tool_call: &acp_thread::ToolCall) -> Option<String> {
++    if !tool_call.content().is_empty() {
++        return None;
++    }
++    let mut parts = Vec::new();
++    let is_question_tool = tool_call
++        .tool_name
++        .as_deref()
++        .or(tool_call.name.as_deref())
++        .is_some_and(|name| name.contains("ask_question") || name.contains("question"))
++        || tool_call
++            .raw_input
++            .as_ref()
++            .is_some_and(|input| input.get("questions").is_some());
++
++    if is_question_tool {
++        if let Some(questions) = tool_call
++            .raw_input
++            .as_ref()
++            .and_then(|input| input.get("questions"))
++            .and_then(Value::as_array)
++        {
++            for (index, item) in questions.iter().enumerate() {
++                let prompt = item
++                    .get("question")
++                    .or_else(|| item.get("prompt"))
++                    .and_then(Value::as_str)
++                    .map(str::trim)
++                    .filter(|s| !s.is_empty());
++                if let Some(prompt) = prompt {
++                    if questions.len() > 1 {
++                        parts.push(format!("**Question {}:** {}", index + 1, prompt));
++                    } else {
++                        parts.push(format!("**Question:** {prompt}"));
++                    }
++                }
++                if let Some(options) = item.get("options").and_then(Value::as_array) {
++                    let list = options
++                        .iter()
++                        .filter_map(|opt| {
++                            opt.as_str().or_else(|| {
++                                opt.get("label")
++                                    .or_else(|| opt.get("title"))
++                                    .or_else(|| opt.get("value"))
++                                    .and_then(Value::as_str)
++                            })
++                        })
++                        .map(|opt| format!("- {opt}"))
++                        .collect::<Vec<_>>();
++                    if !list.is_empty() {
++                        parts.push(list.join("\n"));
++                    }
++                }
++            }
++        } else if let Some(question) = tool_call
++            .raw_input
++            .as_ref()
++            .and_then(|input| input.get("question").or_else(|| input.get("message")))
++            .and_then(Value::as_str)
++            .map(str::trim)
++            .filter(|s| !s.is_empty())
++        {
++            parts.push(format!("**Question:** {question}"));
++        }
++
++        if let Some(raw_output) = tool_call.raw_output.as_ref() {
++            if let Some(answer) = format_compact_value(raw_output, 1536) {
++                parts.push(format!("**Answer:**\n\n{answer}"));
++            }
++        }
++    } else if let Some(raw_output) = tool_call.raw_output.as_ref() {
++        if let Some(formatted) = format_compact_value(raw_output, 2048) {
++            if matches!(raw_output, Value::Object(_) | Value::Array(_)) {
++                parts.push(format!("```json\n{formatted}\n```"));
++            } else {
++                parts.push(formatted);
++            }
++        }
++    }
++
++    (!parts.is_empty()).then(|| format!("{}\n\n", parts.join("\n\n")))
++}
++
++fn entry_to_markdown(
++    thread: &AcpThread,
++    entry: &AgentThreadEntry,
++    state: Option<&ProbeState>,
++    cx: &App,
++) -> String {
++    match entry {
++        AgentThreadEntry::Elicitation(elicitation_id) => {
++            format_elicitation_markdown(thread, elicitation_id, state)
++        }
++        AgentThreadEntry::ToolCall(tool_call) => {
++            let mut markdown = tool_call.to_markdown(cx);
++            if let Some(details) = format_empty_tool_call_details(tool_call) {
++                markdown.push_str(&details);
++            }
++            markdown
++        }
++        _ => entry.to_markdown(cx),
++    }
++}
++
 +fn transcript_page(
 +    thread: &AcpThread,
 +    before_entry_index: usize,
 +    max_entries: usize,
++    state: Option<&ProbeState>,
 +    cx: &App,
 +) -> (usize, usize, Vec<String>, Vec<Value>) {
 +    let end = before_entry_index.min(thread.entries().len());
@@ -1777,7 +2207,7 @@ index 0000000..09bdb1a
 +    let mut entries = Vec::new();
 +    let mut entry_meta = Vec::new();
 +    for entry in thread.entries()[..end].iter().rev() {
-+        let markdown = entry.to_markdown(cx);
++        let markdown = entry_to_markdown(thread, entry, state, cx);
 +        if !entries.is_empty()
 +            && (entries.len() >= max_entries || used + markdown.len() > MAX_TRANSCRIPT_PAGE_BYTES)
 +        {
@@ -1877,12 +2307,25 @@ index 0000000..09bdb1a
 +    Ok(())
 +}
 +
-+fn handle_request(request: ProbeRequest, state: &Rc<ProbeState>, cx: &mut App) -> Value {
++fn handle_request(
++    request: ProbeRequest,
++    state: &Rc<ProbeState>,
++    response_tx: &mpsc::Sender<Value>,
++    cx: &mut App,
++) -> Option<Value> {
 +    let permissions = state.permissions.get();
 +    if !permissions.allows(&request.method, &request.params) {
-+        return error(&request.request_id, "UNSUPPORTED_CAPABILITY");
++        return Some(error(&request.request_id, "UNSUPPORTED_CAPABILITY"));
 +    }
 +    auto_expose_loaded_threads(state, cx);
++    if request.method == "thread.settings.update" {
++        return update_thread_settings(&request, state, response_tx, cx);
++    }
++    Some(handle_sync_request(request, state, cx))
++}
++
++fn handle_sync_request(request: ProbeRequest, state: &Rc<ProbeState>, cx: &mut App) -> Value {
++    let permissions = state.permissions.get();
 +    match request.method.as_str() {
 +        "instance.info" => {
 +            let open_workspaces = loaded_project_workspaces(state, cx);
@@ -2047,6 +2490,8 @@ index 0000000..09bdb1a
 +            else {
 +                return error(&request.request_id, "THREAD_NOT_EXPOSED");
 +            };
++            let (draft_text, draft_revision, draft_has_mentions) =
++                read_thread_draft(state, id, &view, cx);
 +            let server_view = view.read(cx).server_view.upgrade();
 +            let thread = thread.read(cx);
 +            let (active_request_id, active_request_entry_index) =
@@ -2115,16 +2560,28 @@ index 0000000..09bdb1a
 +                match delta_count.filter(|count| *count <= MAX_TRANSCRIPT_PAGE_ENTRIES) {
 +                    Some(0) => (total_entries, total_entries, Vec::new(), Vec::new(), true),
 +                    Some(count) => {
-+                        let page = transcript_page(thread, total_entries, count, cx);
++                        let page = transcript_page(thread, total_entries, count, Some(state), cx);
 +                        if Some(page.0) == delta_start {
 +                            (page.0, page.1, page.2, page.3, true)
 +                        } else {
-+                            let page = transcript_page(thread, total_entries, tail_entry_count, cx);
++                            let page = transcript_page(
++                                thread,
++                                total_entries,
++                                tail_entry_count,
++                                Some(state),
++                                cx,
++                            );
 +                            (page.0, page.1, page.2, page.3, false)
 +                        }
 +                    }
 +                    None => {
-+                        let page = transcript_page(thread, total_entries, tail_entry_count, cx);
++                        let page = transcript_page(
++                            thread,
++                            total_entries,
++                            tail_entry_count,
++                            Some(state),
++                            cx,
++                        );
 +                        (page.0, page.1, page.2, page.3, false)
 +                    }
 +                };
@@ -2139,7 +2596,7 @@ index 0000000..09bdb1a
 +                    let mut activity_entries = Vec::new();
 +                    let mut activity_truncated = false;
 +                    for entry in thread.entries().iter().rev() {
-+                        let markdown = entry.to_markdown(cx);
++                        let markdown = entry_to_markdown(thread, entry, Some(state), cx);
 +                        if activity_used + markdown.len() > MAX_ACTIVITY_BYTES {
 +                            activity_truncated = true;
 +                            if activity_entries.is_empty() {
@@ -2176,7 +2633,7 @@ index 0000000..09bdb1a
 +                    "retry_status": retry_status,
 +                    "activity": thread_activity_value(thread),
 +                    "pending_approvals": pending_approvals(thread, cx),
-+                    "subagents": subagent_snapshots(thread, server_view.as_ref(), cx),
++                    "subagents": subagent_snapshots(thread, server_view.as_ref(), Some(state), cx),
 +                    "entries_markdown": entries,
 +                    "delta": delta_used,
 +                    "entries_meta": entry_meta,
@@ -2187,6 +2644,9 @@ index 0000000..09bdb1a
 +                    "truncated": truncated,
 +                    "activity_entries_markdown": activity_entries,
 +                    "activity_truncated": activity_truncated,
++                    "draft_text": draft_text,
++                    "draft_revision": draft_revision,
++                    "draft_has_mentions": draft_has_mentions,
 +                    "provisional": true,
 +                    "last_sequence": state.events.borrow().get(id).map_or(0, |events| events.last_sequence),
 +                }),
@@ -2228,8 +2688,13 @@ index 0000000..09bdb1a
 +            if before_entry_index > total_entries {
 +                return error(&request.request_id, "RESYNC_REQUIRED");
 +            }
-+            let (entry_start_index, entry_end_index, entries, entry_meta) =
-+                transcript_page(thread, before_entry_index, MAX_TRANSCRIPT_PAGE_ENTRIES, cx);
++            let (entry_start_index, entry_end_index, entries, entry_meta) = transcript_page(
++                thread,
++                before_entry_index,
++                MAX_TRANSCRIPT_PAGE_ENTRIES,
++                Some(state),
++                cx,
++            );
 +            success(
 +                &request.request_id,
 +                json!({
@@ -2298,7 +2763,8 @@ index 0000000..09bdb1a
 +        }
 +        "thread.commands" => command_list(&request, state, cx),
 +        "thread.settings" => thread_settings(&request, state, cx),
-+        "thread.settings.update" => update_thread_settings(&request, state, cx),
++        "thread.draft" => thread_draft(&request, state, cx),
++        "thread.draft.set" => set_thread_draft(&request, state, cx),
 +        "thread.elicitations" => elicitation_list(&request, state, cx),
 +        "elicitation.respond" => elicitation_response(&request, state, cx),
 +        "thread.queue" => queue_state(&request, state, cx),
@@ -2965,6 +3431,10 @@ index 0000000..09bdb1a
 +        .borrow_mut()
 +        .insert(thread_id.to_string());
 +    state.subscriptions.borrow_mut().remove(thread_id);
++    state.draft_subscriptions.borrow_mut().remove(thread_id);
++    state.draft_debounce_tasks.borrow_mut().remove(thread_id);
++    state.draft_revisions.borrow_mut().remove(thread_id);
++    state.last_remote_draft.borrow_mut().remove(thread_id);
 +    state.events.borrow_mut().remove(thread_id);
 +    success(
 +        &request.request_id,
@@ -3159,6 +3629,7 @@ index 0000000..09bdb1a
 +fn subagent_snapshots(
 +    root: &AcpThread,
 +    server_view: Option<&Entity<ConversationView>>,
++    state: Option<&ProbeState>,
 +    cx: &App,
 +) -> Vec<Value> {
 +    let mut seen: HashSet<String> = HashSet::default();
@@ -3206,7 +3677,7 @@ index 0000000..09bdb1a
 +            let mut entries = Vec::new();
 +            let mut truncated = false;
 +            for entry in child.entries().iter().rev() {
-+                let markdown = entry.to_markdown(cx);
++                let markdown = entry_to_markdown(&child, entry, state, cx);
 +                if !entries.is_empty() && used + markdown.len() > MAX_SUBAGENT_SNAPSHOT_BYTES {
 +                    truncated = true;
 +                    break;
@@ -3252,7 +3723,7 @@ index 0000000..09bdb1a
 +    let server_view = view.read(cx).server_view.upgrade();
 +    let thread = thread.read(cx);
 +    let mut approvals = pending_approvals(thread, cx);
-+    for subagent in subagent_snapshots(thread, server_view.as_ref(), cx) {
++    for subagent in subagent_snapshots(thread, server_view.as_ref(), Some(state), cx) {
 +        if let Some(child_approvals) = subagent["pending_approvals"].as_array() {
 +            approvals.extend(child_approvals.iter().cloned());
 +        }
@@ -3818,17 +4289,125 @@ index 0000000..09bdb1a
 +    )
 +}
 +
-+fn update_thread_settings(request: &ProbeRequest, state: &ProbeState, cx: &mut App) -> Value {
++fn session_config_category_name(category: Option<&acp::SessionConfigOptionCategory>) -> Value {
++    match category {
++        None => Value::Null,
++        Some(acp::SessionConfigOptionCategory::Mode) => json!("mode"),
++        Some(acp::SessionConfigOptionCategory::Model) => json!("model"),
++        Some(acp::SessionConfigOptionCategory::ModelConfig) => json!("model_config"),
++        Some(acp::SessionConfigOptionCategory::Speed) => json!("speed"),
++        Some(acp::SessionConfigOptionCategory::ThoughtLevel) => json!("thought_level"),
++        Some(acp::SessionConfigOptionCategory::Other(other)) => json!(other),
++        Some(_) => json!("other"),
++    }
++}
++
++fn serialize_select_option(option: &acp::SessionConfigSelectOption) -> Value {
++    json!({
++        "value": option.value.0.as_ref(),
++        "name": option.name,
++        "description": option.description,
++    })
++}
++
++fn serialize_session_config_option(option: &acp::SessionConfigOption) -> Option<Value> {
++    let category = session_config_category_name(option.category.as_ref());
++    match &option.kind {
++        acp::SessionConfigKind::Select(select) => {
++            let (options, groups) = match &select.options {
++                acp::SessionConfigSelectOptions::Ungrouped(items) => (
++                    items.iter().map(serialize_select_option).collect::<Vec<_>>(),
++                    Vec::new(),
++                ),
++                acp::SessionConfigSelectOptions::Grouped(groups) => (
++                    Vec::new(),
++                    groups
++                        .iter()
++                        .map(|group| {
++                            json!({
++                                "id": group.group_id.0.as_ref(),
++                                "name": group.name,
++                                "options": group
++                                    .options
++                                    .iter()
++                                    .map(serialize_select_option)
++                                    .collect::<Vec<_>>(),
++                            })
++                        })
++                        .collect::<Vec<_>>(),
++                ),
++                _ => return None,
++            };
++            Some(json!({
++                "id": option.config_id.0.as_ref(),
++                "name": option.name,
++                "description": option.description,
++                "category": category,
++                "kind": "select",
++                "current_value": select.current_value.0.as_ref(),
++                "options": options,
++                "groups": groups,
++            }))
++        }
++        acp::SessionConfigKind::Boolean(boolean) => Some(json!({
++            "id": option.config_id.0.as_ref(),
++            "name": option.name,
++            "description": option.description,
++            "category": category,
++            "kind": "boolean",
++            "current_value": boolean.current_value,
++        })),
++        _ => None,
++    }
++}
++
++fn select_option_contains_value(select: &acp::SessionConfigSelect, target: &str) -> bool {
++    match &select.options {
++        acp::SessionConfigSelectOptions::Ungrouped(items) => {
++            items.iter().any(|item| item.value.0.as_ref() == target)
++        }
++        acp::SessionConfigSelectOptions::Grouped(groups) => groups
++            .iter()
++            .any(|group| group.options.iter().any(|item| item.value.0.as_ref() == target)),
++        _ => false,
++    }
++}
++
++fn find_select_option_name(select: &acp::SessionConfigSelect, target: &str) -> Option<String> {
++    match &select.options {
++        acp::SessionConfigSelectOptions::Ungrouped(items) => items
++            .iter()
++            .find(|item| item.value.0.as_ref() == target)
++            .map(|item| item.name.clone()),
++        acp::SessionConfigSelectOptions::Grouped(groups) => groups.iter().find_map(|group| {
++            group
++                .options
++                .iter()
++                .find(|item| item.value.0.as_ref() == target)
++                .map(|item| item.name.clone())
++        }),
++        _ => None,
++    }
++}
++
++const SYNTHETIC_SESSION_MODE_CONFIG_ID: &str = "__zedlink_session_mode";
++
++fn update_thread_settings(
++    request: &ProbeRequest,
++    state: &ProbeState,
++    response_tx: &mpsc::Sender<Value>,
++    cx: &mut App,
++) -> Option<Value> {
 +    let Some(thread_id) = request.params.get("thread_id").and_then(Value::as_str) else {
-+        return error(&request.request_id, "INVALID_REQUEST");
++        return Some(error(&request.request_id, "INVALID_REQUEST"));
 +    };
 +    if request.params.get("instance_id").and_then(Value::as_str) != Some(state.instance_id.as_str())
 +        || request.params.get("epoch").and_then(Value::as_str) != Some(state.epoch.as_str())
 +    {
-+        return error(&request.request_id, "INSTANCE_UNAVAILABLE");
++        return Some(error(&request.request_id, "INSTANCE_UNAVAILABLE"));
 +    }
 +    let Some(parameters) = request.params.as_object() else {
-+        return error(&request.request_id, "INVALID_REQUEST");
++        return Some(error(&request.request_id, "INVALID_REQUEST"));
 +    };
 +    if parameters.keys().any(|key| {
 +        !matches!(
@@ -3840,21 +4419,145 @@ index 0000000..09bdb1a
 +                | "thinking_enabled"
 +                | "model_id"
 +                | "provider_id"
++                | "config_options"
 +        )
 +    }) {
-+        return error(&request.request_id, "INVALID_REQUEST");
++        return Some(error(&request.request_id, "INVALID_REQUEST"));
 +    }
++    let Some((thread, view)) = exposed_thread_view(thread_id, state, cx) else {
++        return Some(error(&request.request_id, "THREAD_NOT_EXPOSED"));
++    };
++    let native_thread = view.read(cx).as_native_thread(cx);
++
++    if let Some(config_updates) = parameters.get("config_options") {
++        if native_thread.is_some()
++            || parameters.contains_key("profile_id")
++            || parameters.contains_key("thinking_enabled")
++            || parameters.contains_key("model_id")
++            || parameters.contains_key("provider_id")
++        {
++            return Some(error(&request.request_id, "INVALID_REQUEST"));
++        }
++        let Some(entries) = config_updates.as_array() else {
++            return Some(error(&request.request_id, "INVALID_REQUEST"));
++        };
++        if entries.is_empty() || entries.len() > 16 {
++            return Some(error(&request.request_id, "INVALID_REQUEST"));
++        }
++        if thread.read(cx).status() != ThreadStatus::Idle {
++            return Some(error(&request.request_id, "THREAD_BUSY"));
++        }
++        let connection = thread.read(cx).connection().clone();
++        let session_id = thread.read(cx).session_id().clone();
++
++        if let Some(provider) = connection.session_config_options(&session_id, cx) {
++            if provider.is_read_only() {
++                return Some(error(&request.request_id, "UNSUPPORTED_CAPABILITY"));
++            }
++            let current_options = provider.config_options();
++            let mut validated = Vec::with_capacity(entries.len());
++            for entry in entries {
++                let Some(config_id) = entry
++                    .get("config_id")
++                    .and_then(Value::as_str)
++                    .filter(|id| !id.is_empty() && id.len() <= 128)
++                else {
++                    return Some(error(&request.request_id, "INVALID_REQUEST"));
++                };
++                let Some(option) = current_options
++                    .iter()
++                    .find(|item| item.config_id.0.as_ref() == config_id)
++                else {
++                    return Some(error(&request.request_id, "INVALID_REQUEST"));
++                };
++                let Some(raw_value) = entry.get("value") else {
++                    return Some(error(&request.request_id, "INVALID_REQUEST"));
++                };
++                let value = match (&option.kind, raw_value) {
++                    (acp::SessionConfigKind::Select(select), Value::String(val))
++                        if !val.is_empty()
++                            && val.len() <= 256
++                            && select_option_contains_value(select, val) =>
++                    {
++                        acp::SessionConfigOptionValue::id(val.clone())
++                    }
++                    (acp::SessionConfigKind::Boolean(_), Value::Bool(flag)) => {
++                        acp::SessionConfigOptionValue::boolean(*flag)
++                    }
++                    _ => return Some(error(&request.request_id, "INVALID_REQUEST")),
++                };
++                validated.push((option.config_id.clone(), value));
++            }
++
++            let request_id = request.request_id.clone();
++            let thread_id = thread_id.to_string();
++            let response_tx = response_tx.clone();
++            cx.spawn(async move |cx| {
++                for (config_id, value) in validated {
++                    let task = cx.update(|cx| provider.set_config_option(config_id, value, cx));
++                    if task.await.is_err() {
++                        let _ = response_tx.send(error(&request_id, "UNSUPPORTED_CAPABILITY"));
++                        return;
++                    }
++                }
++                let payload = cx.update(|cx| {
++                    thread_settings_value(&thread_id, &thread, &view, None, cx)
++                });
++                let _ = response_tx.send(success(&request_id, payload));
++            })
++            .detach();
++            return None;
++        }
++
++        if let Some(modes) = connection.session_modes(&session_id, cx) {
++            if entries.len() != 1
++                || entries[0].get("config_id").and_then(Value::as_str)
++                    != Some(SYNTHETIC_SESSION_MODE_CONFIG_ID)
++            {
++                return Some(error(&request.request_id, "INVALID_REQUEST"));
++            }
++            let Some(mode_id) = entries[0].get("value").and_then(Value::as_str) else {
++                return Some(error(&request.request_id, "INVALID_REQUEST"));
++            };
++            let Some(matched) = modes
++                .all_modes()
++                .into_iter()
++                .find(|mode| mode.value.0.as_ref() == mode_id)
++            else {
++                return Some(error(&request.request_id, "INVALID_REQUEST"));
++            };
++            let request_id = request.request_id.clone();
++            let thread_id = thread_id.to_string();
++            let response_tx = response_tx.clone();
++            cx.spawn(async move |cx| {
++                let task = cx.update(|cx| modes.set_mode(matched.value, cx));
++                if task.await.is_err() {
++                    let _ = response_tx.send(error(&request_id, "UNSUPPORTED_CAPABILITY"));
++                    return;
++                }
++                let payload = cx.update(|cx| {
++                    thread_settings_value(&thread_id, &thread, &view, None, cx)
++                });
++                let _ = response_tx.send(success(&request_id, payload));
++            })
++            .detach();
++            return None;
++        }
++
++        return Some(error(&request.request_id, "UNSUPPORTED_CAPABILITY"));
++    }
++
 +    let profile_id = match parameters.get("profile_id") {
 +        None => None,
 +        Some(Value::String(profile_id)) if !profile_id.is_empty() && profile_id.len() <= 128 => {
 +            Some(AgentProfileId(profile_id.as_str().into()))
 +        }
-+        _ => return error(&request.request_id, "INVALID_REQUEST"),
++        _ => return Some(error(&request.request_id, "INVALID_REQUEST")),
 +    };
 +    let thinking_enabled = match parameters.get("thinking_enabled") {
 +        None => None,
 +        Some(Value::Bool(enabled)) => Some(*enabled),
-+        _ => return error(&request.request_id, "INVALID_REQUEST"),
++        _ => return Some(error(&request.request_id, "INVALID_REQUEST")),
 +    };
 +    let requested_model = match (parameters.get("provider_id"), parameters.get("model_id")) {
 +        (None, None) => None,
@@ -3866,32 +4569,29 @@ index 0000000..09bdb1a
 +        {
 +            Some((provider_id.clone(), model_id.clone()))
 +        }
-+        _ => return error(&request.request_id, "INVALID_REQUEST"),
++        _ => return Some(error(&request.request_id, "INVALID_REQUEST")),
 +    };
 +    if profile_id.is_none() && thinking_enabled.is_none() && requested_model.is_none() {
-+        return error(&request.request_id, "INVALID_REQUEST");
++        return Some(error(&request.request_id, "INVALID_REQUEST"));
 +    }
-+    let Some((thread, view)) = exposed_thread_view(thread_id, state, cx) else {
-+        return error(&request.request_id, "THREAD_NOT_EXPOSED");
-+    };
-+    let Some(native_thread) = view.read(cx).as_native_thread(cx) else {
-+        return error(&request.request_id, "UNSUPPORTED_CAPABILITY");
++    let Some(native_thread) = native_thread else {
++        return Some(error(&request.request_id, "UNSUPPORTED_CAPABILITY"));
 +    };
 +    if thread.read(cx).status() != ThreadStatus::Idle {
-+        return error(&request.request_id, "THREAD_BUSY");
++        return Some(error(&request.request_id, "THREAD_BUSY"));
 +    }
 +    if let Some(profile_id) = profile_id.as_ref()
 +        && !AgentProfile::available_profiles(cx).contains_key(profile_id)
 +    {
-+        return error(&request.request_id, "INVALID_REQUEST");
++        return Some(error(&request.request_id, "INVALID_REQUEST"));
 +    }
 +    if let Some(enabled) = thinking_enabled {
 +        let native = native_thread.read(cx);
 +        let Some(model) = native.model() else {
-+            return error(&request.request_id, "UNSUPPORTED_CAPABILITY");
++            return Some(error(&request.request_id, "UNSUPPORTED_CAPABILITY"));
 +        };
 +        if !model.supports_thinking() || (!enabled && !model.supports_disabling_thinking()) {
-+            return error(&request.request_id, "UNSUPPORTED_CAPABILITY");
++            return Some(error(&request.request_id, "UNSUPPORTED_CAPABILITY"));
 +        }
 +    }
 +    let selected_model = requested_model.and_then(|(provider_id, model_id)| {
@@ -3902,7 +4602,7 @@ index 0000000..09bdb1a
 +            })
 +    });
 +    if parameters.get("model_id").is_some() && selected_model.is_none() {
-+        return error(&request.request_id, "INVALID_REQUEST");
++        return Some(error(&request.request_id, "INVALID_REQUEST"));
 +    }
 +    native_thread.update(cx, |thread, cx| {
 +        if let Some(profile_id) = profile_id {
@@ -3915,10 +4615,10 @@ index 0000000..09bdb1a
 +            thread.set_model(model, cx);
 +        }
 +    });
-+    success(
++    Some(success(
 +        &request.request_id,
 +        thread_settings_value(thread_id, &thread, &view, Some(&native_thread), cx),
-+    )
++    ))
 +}
 +
 +fn exposed_thread_view(
@@ -3944,18 +4644,73 @@ index 0000000..09bdb1a
 +) -> Value {
 +    let agent = thread_agent_value(view, cx);
 +    let Some(native_thread) = native_thread else {
++        let thread_ref = thread.read(cx);
++        let connection = thread_ref.connection().clone();
++        let session_id = thread_ref.session_id().clone();
++        let status = format!("{:?}", thread_ref.status());
++        let agent_id_str = view.read(cx).agent_id.to_string();
++
++        let (config_options, editable, model_value) =
++            if let Some(provider) = connection.session_config_options(&session_id, cx) {
++                let raw_options = provider.config_options();
++                let model_value = raw_options.iter().find_map(|option| {
++                    if option.category.as_ref() != Some(&acp::SessionConfigOptionCategory::Model) {
++                        return None;
++                    }
++                    let acp::SessionConfigKind::Select(select) = &option.kind else {
++                        return None;
++                    };
++                    let id = select.current_value.0.as_ref();
++                    let name = find_select_option_name(select, id)
++                        .unwrap_or_else(|| id.to_string());
++                    Some(json!({
++                        "id": id,
++                        "name": name,
++                        "provider_id": agent_id_str,
++                    }))
++                });
++                let serialized = raw_options
++                    .iter()
++                    .filter_map(serialize_session_config_option)
++                    .collect::<Vec<_>>();
++                let editable = !provider.is_read_only() && !serialized.is_empty();
++                (serialized, editable, model_value.unwrap_or(Value::Null))
++            } else if let Some(modes) = connection.session_modes(&session_id, cx) {
++                let all_modes = modes.all_modes();
++                let current_mode = modes.current_mode();
++                let serialized = if all_modes.is_empty() {
++                    Vec::new()
++                } else {
++                    vec![json!({
++                        "id": SYNTHETIC_SESSION_MODE_CONFIG_ID,
++                        "name": "Mode",
++                        "description": Value::Null,
++                        "category": "mode",
++                        "kind": "select",
++                        "current_value": current_mode.0.as_ref(),
++                        "options": all_modes.iter().map(serialize_select_option).collect::<Vec<_>>(),
++                        "groups": [],
++                    })]
++                };
++                let editable = !serialized.is_empty();
++                (serialized, editable, Value::Null)
++            } else {
++                (Vec::new(), false, Value::Null)
++            };
++
 +        return json!({
 +            "thread_id": thread_id,
-+            "status": format!("{:?}", thread.read(cx).status()),
++            "status": status,
 +            "agent": agent,
-+            "model": Value::Null,
++            "model": model_value,
 +            "profile_id": Value::Null,
 +            "profiles": [],
++            "config_options": config_options,
 +            "thinking_enabled": Value::Null,
 +            "supports_images": Value::Null,
 +            "thinking_supported": false,
 +            "thinking_can_disable": false,
-+            "editable": false,
++            "editable": editable,
 +            "configuration_owner": "external_agent",
 +            "provisional": true,
 +        });
@@ -4088,6 +4843,19 @@ index 0000000..09bdb1a
 +        });
 +    if !is_pending {
 +        return error(&request.request_id, "ELICITATION_EXPIRED");
++    }
++    if let Some(action_name) = action {
++        let mut resolved = state.resolved_elicitations.borrow_mut();
++        if resolved.len() >= 128 {
++            resolved.clear();
++        }
++        resolved.insert(
++            elicitation_id.to_string(),
++            json!({
++                "action": action_name,
++                "content": request.params.get("content").cloned().unwrap_or(Value::Null),
++            }),
++        );
 +    }
 +    thread.update(cx, |thread, cx| {
 +        thread.respond_to_elicitation(&id, response, cx)

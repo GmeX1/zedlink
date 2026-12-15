@@ -120,10 +120,11 @@
           <div class="thread-info"><h3 id="thread-title">Agent session</h3><p id="mobile-session-meta" class="muted" aria-live="polite"></p><p id="thread-agent-kind" class="eyebrow">ZED AGENT</p><p id="thread-meta">The thread stays in desktop Zed.</p><button id="context-budget" class="context-budget" type="button" title="Context usage from desktop Zed">Context unknown</button><div id="context-budget-panel" class="context-budget-panel hidden"><strong id="context-budget-detail">Context usage unavailable</strong><div class="budget-track"><span id="context-budget-fill"></span></div><p>Reported by the selected native Zed Agent. Usage may be unavailable for external agents.</p><button id="compact-native" type="button" disabled>Compact this thread in Zed</button></div></div>
         </details>
           <form id="native-settings-form">
-            <div class="setting-field"><label id="zed-model-label" for="zed-model">Current model</label><select id="zed-model" disabled><option>No session selected</option></select></div>
+            <div id="zed-model-field" class="setting-field"><label id="zed-model-label" for="zed-model">Current model</label><select id="zed-model" disabled><option>No session selected</option></select></div>
             <div class="settings-row"><span>Context usage</span><strong id="zed-context-usage">Unavailable</strong></div>
             <div id="zed-profile-field" class="setting-field"><label for="zed-profile">Agent profile</label><select id="zed-profile" disabled><option>Select a session</option></select><small>Changes the native Agent profile and its configured tools for this thread.</small></div>
             <label id="zed-thinking-row" class="settings-switch" for="zed-thinking"><span><strong>Model thinking</strong><small>Uses the model’s native thinking control when supported.</small></span><input id="zed-thinking" role="switch" type="checkbox" disabled></label>
+            <div id="acp-config-options" class="acp-config-options hidden"></div>
             <button id="save-zed-settings" class="primary" type="submit" disabled>Apply to Zed</button>
           </form>
           <p id="zed-settings-help" class="note">Settings become editable when an idle exposed session is selected.</p>
@@ -143,7 +144,7 @@
 </section>
 <section id="settings-device" class="settings-pane hidden" role="tabpanel" aria-labelledby="settings-tab-device"><h2>This device</h2><p class="settings-intro">Installation, diagnostics and browser access.</p>
           <div class="settings-row"><span>Runtime</span><strong>Zed hosted agent</strong></div>
-          <div class="settings-row"><span>Web UI build</span><code id="ui-build">2026.12.02.6</code></div>
+          <div class="settings-row"><span>Web UI build</span><code id="ui-build">2026.12.02.7</code></div>
           <details class="layout-diagnostics"><summary>Display troubleshooting</summary><button type="button" class="quiet layout-report">Show layout report</button><textarea class="layout-report-output hidden" readonly aria-label="Layout report" rows="8"></textarea><p class="note">Copy this report when reporting a cut-off screen. It contains screen measurements only.</p></details>
 
         <button id="install-app" type="button" class="primary hidden">Install ZedLink</button>

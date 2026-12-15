@@ -2050,6 +2050,8 @@ async fn rpc(State(state): State<Gateway>, headers: HeaderMap, body: Bytes) -> i
             | "thread.commands"
             | "thread.settings"
             | "thread.settings.update"
+            | "thread.draft"
+            | "thread.draft.set"
             | "thread.elicitations"
             | "elicitation.respond"
             | "thread.queue"

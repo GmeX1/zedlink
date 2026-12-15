@@ -186,7 +186,10 @@ input[type=search] { appearance: none; }
 .edit-review-menu .approval-actions { justify-content: stretch; max-width: none; }
 .edit-review-menu .approval-actions button { flex: 1; }
 .notice, .delivery { border: 1px solid #735f43; background: #1c1915; color: #edcf9d; font-size: .76rem; line-height: 1.45; }
-.notice { margin: 12px max(24px, calc((100% - 1220px) / 2)) 0; padding: 9px 12px; }
+.notice { display: flex; align-items: flex-start; justify-content: space-between; gap: 10px; margin: 12px max(24px, calc((100% - 1220px) / 2)) 0; padding: 9px 12px; }
+.notice-text { flex: 1; min-width: 0; overflow-wrap: anywhere; }
+.notice-dismiss { flex: none; display: inline-grid; place-items: center; width: 24px; height: 24px; margin: -3px -4px -3px 0; padding: 0; border: 0; border-radius: 6px; background: transparent; color: inherit; font-size: 1rem; line-height: 1; opacity: .75; cursor: pointer; }
+.notice-dismiss:hover, .notice-dismiss:focus-visible { opacity: 1; background: rgba(255, 255, 255, 0.08); }
 .panel .notice { margin: 14px 0 0; }
 .agent-health { display: grid; align-self: flex-start; grid-template-columns: minmax(0, 1fr) auto; gap: 18px; align-items: center; width: min(100%, 1060px); margin: 12px 0; padding: 12px 14px; border: 1px solid #7f4545; background: #1d0f10; color: #ffd0d0; }
 .agent-health strong { display: block; font-size: .82rem; }
@@ -491,6 +494,7 @@ body.review-open { overflow: hidden; }
 #zed-settings-state { color: var(--subtle); font: .66rem ui-monospace, SFMono-Regular, Menlo, monospace; text-transform: uppercase; letter-spacing: .08em; }
 #zed-settings-state.ready { color: var(--online); }
 #zed-settings-thread { margin: 12px 0 18px; overflow: hidden; font-size: .74rem; text-overflow: ellipsis; white-space: nowrap; }
+.acp-config-options { display: block; }
 .setting-field { margin: 15px 0; }
 .setting-field label { margin: 0 0 7px; }
 .setting-field small, .settings-switch small { display: block; margin-top: 6px; color: var(--subtle); font-size: .68rem; font-weight: 400; line-height: 1.4; }

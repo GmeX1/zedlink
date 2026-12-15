@@ -269,12 +269,37 @@ function renderEmptyWorkspace() {
   $("show-context").disabled = true;
   showCreateAvailability();
 }
-function notice(message) {
-  if (document.body.classList.contains("context-open")) workspaceNotice(message);
+function isTransientNotice(message) {
+  if (!message) return false;
+  return /timed out|was interrupted|Agent controls could not refresh|Gateway HTTPS|Failed to fetch|NetworkError|Could not reach|temporarily unavailable/i.test(message);
+}
+function notice(message, options = {}) {
+  const text = typeof message === "string" ? message : "";
+  state.noticeMessage = text;
+  state.noticeTransient = Boolean(text && (options.transient ?? isTransientNotice(text)));
+  if (document.body.classList.contains("context-open")) workspaceNotice(text);
   for (const id of ["notice", "pair-notice", "settings-notice"]) {
-    $(id).textContent = message;
-    $(id).classList.toggle("hidden", !message);
+    const el = $(id);
+    if (!el) continue;
+    el.classList.toggle("hidden", !text);
+    if (!text) {
+      el.replaceChildren();
+      continue;
+    }
+    const span = document.createElement("span");
+    span.className = "notice-text";
+    span.textContent = text;
+    const close = document.createElement("button");
+    close.type = "button";
+    close.className = "notice-dismiss";
+    close.textContent = "×";
+    close.setAttribute("aria-label", "Dismiss notice");
+    close.addEventListener("click", () => notice(""));
+    el.replaceChildren(span, close);
   }
+}
+function clearTransientNotice() {
+  if (state.noticeTransient) notice("");
 }
 function delivery(message, uncertain = false) {
   $("delivery").textContent = message;
@@ -427,8 +452,12 @@ function renderHeaderModel() {
   } else if (agent.kind === "external_acp") {
     const suffix = state.retryStatus ? " · retrying" : state.threadError ? " · request failed" : "";
     const status = state.retryStatus ? "warning" : state.threadError ? "error" : "";
-    setHeaderRuntime("header-model", `Agent · ${agent.name}${suffix}`, status,
-      `${agent.name} owns its model, authentication, and runtime configuration. The session is hosted in desktop Zed.`);
+    const modelName = state.threadSettings?.model?.name;
+    const label = modelName ? `${agent.name} · ${modelName}${suffix}` : `Agent · ${agent.name}${suffix}`;
+    setHeaderRuntime("header-model", label, status,
+      modelName
+        ? `${agent.name} is using ${modelName}. Hosted in desktop Zed.`
+        : `${agent.name} owns its model, authentication, and runtime configuration. The session is hosted in desktop Zed.`);
   } else if (!supported) {
     setHeaderRuntime("header-model", "Model · update Zed", "warning", "Restart the updated patched Zed build to report this session's model.");
   } else if (state.settingsBusy && !state.threadSettings?.model?.name) {
@@ -941,6 +970,7 @@ async function rpc(method, params = {}, requestId = crypto.randomUUID()) {
     error.probeRejection = true;
     throw error;
   }
+  clearTransientNotice();
   return data.result;
 }
 
@@ -1018,6 +1048,7 @@ function startEventStream() {
       state.lastLiveEventAt = Date.now();
       document.body.dataset.liveTransport = "websocket";
       connection("Zed connected · live updates", "online");
+      clearTransientNotice();
       if (Number.isInteger(result.last_sequence)) state.sequence = Math.max(state.sequence, result.last_sequence);
       if (result.events.some((item) => item?.kind === "entry.removed")) {
         state.renderedEntries = [];
@@ -1025,9 +1056,13 @@ function startEventStream() {
         state.totalEntries = 0;
         $("transcript-entries").replaceChildren();
       }
-      if (result.events.length || (state.threadStatus && state.threadStatus !== "Idle"
+      const hasNonDraftEvent = result.events.some((item) => item?.kind !== "draft.changed");
+      const hasDraftEvent = result.events.some((item) => item?.kind === "draft.changed");
+      if (hasNonDraftEvent || (state.threadStatus && state.threadStatus !== "Idle"
           && Date.now() - state.lastSnapshotAt >= 2500)) {
         refreshSnapshot().catch((error) => notice(error.message));
+      } else if (hasDraftEvent) {
+        pullRemoteDraft().catch(() => {});
       }
     } catch (error) {
       if (error.code === "UNAUTHENTICATED") {
@@ -2080,8 +2115,12 @@ async function selectThread(threadId) {
   updateComposerAction();
   $("thread-title").textContent = selectedThreadTitle(threadId);
   renderSelectedAgent();
+  resetDraftSync(threadId);
+  state.draftSync.suppressInput = true;
   $("prompt").value = safeStore.read(promptDraftKey()) || "";
   $("prompt").dispatchEvent(new Event("input", { bubbles: true }));
+  state.draftSync.suppressInput = false;
+  state.draftSync.lastSyncedText = $("prompt").value;
   const scope = searchIdentity();
   try {
     await loadThreads();
@@ -3586,7 +3625,7 @@ async function refreshAuxiliaryState() {
   ];
   const [elicitations, edits, queue] = await Promise.all(requests);
   if (scope !== [targetScope(), state.instanceId, state.epoch, state.threadId].join("|")) return;
-  if ($("notice").textContent.startsWith("Agent controls could not refresh:")) notice("");
+  if ((state.noticeMessage || "").startsWith("Agent controls could not refresh:")) notice("");
   renderElicitations(elicitations?.elicitations);
   renderEditReview(edits);
   renderQueue(queue);
@@ -3762,6 +3801,91 @@ async function loadThreadSettings() {
   }
 }
 
+function renderAcpConfigOptions(options, editable) {
+  const container = $("acp-config-options");
+  if (!container) return;
+  const items = Array.isArray(options) ? options : [];
+  container.classList.toggle("hidden", !items.length);
+  if (!items.length) {
+    container.dataset.signature = "";
+    container.replaceChildren();
+    return;
+  }
+  const signature = JSON.stringify(items);
+  if (container.dataset.signature !== signature) {
+    container.dataset.signature = signature;
+    container.replaceChildren();
+    for (const option of items) {
+      if (!option || typeof option.id !== "string") continue;
+      if (option.kind === "boolean") {
+        const row = document.createElement("label");
+        row.className = "settings-switch";
+        const textWrap = document.createElement("span");
+        const title = document.createElement("strong");
+        title.textContent = option.name || option.id;
+        textWrap.append(title);
+        if (option.description) {
+          const desc = document.createElement("small");
+          desc.textContent = option.description;
+          textWrap.append(desc);
+        }
+        const input = document.createElement("input");
+        input.type = "checkbox";
+        input.setAttribute("role", "switch");
+        input.checked = option.current_value === true;
+        input.dataset.acpConfigId = option.id;
+        input.dataset.acpConfigKind = "boolean";
+        row.append(textWrap, input);
+        container.append(row);
+      } else if (option.kind === "select") {
+        const field = document.createElement("div");
+        field.className = "setting-field";
+        const label = document.createElement("label");
+        const inputId = `acp-opt-${option.id.replace(/[^a-z0-9_-]/gi, "_")}`;
+        label.htmlFor = inputId;
+        label.textContent = option.name || option.id;
+        const select = document.createElement("select");
+        select.id = inputId;
+        select.dataset.acpConfigId = option.id;
+        select.dataset.acpConfigKind = "select";
+        const groups = Array.isArray(option.groups) ? option.groups : [];
+        const flat = Array.isArray(option.options) ? option.options : [];
+        if (groups.length) {
+          for (const group of groups) {
+            const optgroup = document.createElement("optgroup");
+            optgroup.label = group.name || group.id || "Options";
+            for (const item of group.options || []) {
+              const opt = new Option(item.name || item.value, item.value);
+              opt.selected = item.value === option.current_value;
+              optgroup.append(opt);
+            }
+            select.append(optgroup);
+          }
+        } else {
+          for (const item of flat) {
+            const opt = new Option(item.name || item.value, item.value);
+            opt.selected = item.value === option.current_value;
+            select.add(opt);
+          }
+        }
+        if (!select.options.length && typeof option.current_value === "string") {
+          select.add(new Option(option.current_value, option.current_value, true, true));
+        }
+        field.append(label, select);
+        if (option.description) {
+          const desc = document.createElement("small");
+          desc.textContent = option.description;
+          field.append(desc);
+        }
+        container.append(field);
+      }
+    }
+  }
+  for (const control of container.querySelectorAll("[data-acp-config-id]")) {
+    control.disabled = !editable;
+  }
+}
+
 function renderThreadSettings() {
   const settings = state.threadSettings;
   const selected = state.threads.find((thread) => thread.thread_id === state.threadId);
@@ -3770,14 +3894,17 @@ function renderThreadSettings() {
   const busy = state.threadStatus && state.threadStatus !== "Idle";
   const agent = normalizeAgent(settings?.agent || selected?.agent);
   const external = agent.kind === "external_acp";
+  const acpOptions = external && Array.isArray(settings?.config_options) ? settings.config_options : [];
+  const hasAcpOptions = acpOptions.length > 0;
   renderSelectedAgent();
+  $("zed-model-field")?.classList.toggle("hidden", hasAcpOptions);
   $("zed-model-label").textContent = external ? "Agent configuration" : "Current model";
   $("zed-profile-field").classList.toggle("hidden", external);
   $("zed-thinking-row").classList.toggle("hidden", external);
-  $("save-zed-settings").classList.toggle("hidden", external);
+  $("save-zed-settings").classList.toggle("hidden", external && !hasAcpOptions);
   renderHeaderModel();
   const stateLabel = $("zed-settings-state");
-  $("zed-settings-thread").textContent = selected?.title || "Select an exposed session to manage its native Zed options.";
+  $("zed-settings-thread").textContent = selected?.title || "Select an exposed session to manage its Zed options.";
   const model = $("zed-model");
   model.replaceChildren();
   for (const item of settings?.models || []) {
@@ -3810,24 +3937,32 @@ function renderThreadSettings() {
   const thinking = $("zed-thinking");
   thinking.checked = settings?.thinking_enabled === true;
   const thinkingEditable = !!settings?.thinking_supported && !!settings?.thinking_can_disable;
-  const editable = supported && !!settings && settings.editable !== false && !external && !busy && !state.settingsBusy;
-  model.disabled = !editable || !settings?.models?.length;
-  profile.disabled = !editable;
-  thinking.disabled = !editable || !thinkingEditable;
-  $("save-zed-settings").disabled = !editable || (!profile.options.length && !thinkingEditable);
+  const editable = supported && !!settings && settings.editable !== false && (!external || hasAcpOptions) && !busy && !state.settingsBusy;
+  renderAcpConfigOptions(acpOptions, editable && hasAcpOptions);
+  model.disabled = !editable || external || !settings?.models?.length;
+  profile.disabled = !editable || external;
+  thinking.disabled = !editable || external || !thinkingEditable;
+  $("save-zed-settings").disabled = !editable || (external ? !hasAcpOptions : (!profile.options.length && !thinkingEditable));
   stateLabel.className = editable ? "ready" : "";
   if (state.settingsBusy) stateLabel.textContent = "Loading";
   else if (!state.threadId) stateLabel.textContent = "No session";
-  else if (external) stateLabel.textContent = agent.name;
   else if (!supported) stateLabel.textContent = "Update required";
   else if (busy) stateLabel.textContent = "Agent running";
+  else if (external && !hasAcpOptions) stateLabel.textContent = agent.name;
+  else if (external && settings?.editable === false) stateLabel.textContent = "Read only";
   else stateLabel.textContent = "Ready";
   if (!state.threadId) {
-    $("zed-settings-help").textContent = "Select an exposed session to edit its native options.";
+    $("zed-settings-help").textContent = "Select an exposed session to edit its options.";
+  } else if (external && hasAcpOptions && settings?.editable === false) {
+    $("zed-settings-help").textContent = `${agent.name} reports read-only configuration for this session.`;
+  } else if (external && hasAcpOptions && busy) {
+    $("zed-settings-help").textContent = "Settings are locked while this Agent turn is running.";
+  } else if (external && hasAcpOptions) {
+    $("zed-settings-help").textContent = `Changes apply directly to ${agent.name} in desktop Zed. Credentials remain in Zed.`;
   } else if (external) {
     $("zed-settings-help").textContent = `${agent.name} owns its model, authentication, and configuration. Change those options in its desktop Zed controls; ZedLink can still stream, send, cancel, run commands, and resolve approvals.`;
   } else if (!supported) {
-    $("zed-settings-help").textContent = "Restart the updated patched Zed build to enable native session settings.";
+    $("zed-settings-help").textContent = "Restart the updated patched Zed build to enable session settings.";
   } else if (busy) {
     $("zed-settings-help").textContent = "Settings are locked while this Agent turn is running.";
   } else if (settings && !thinkingEditable) {
@@ -3860,13 +3995,40 @@ async function saveThreadSettings(event) {
   if (!state.threadId || !state.threadSettings || state.settingsBusy
       || !state.capabilities.includes("thread.settings.update")) return;
   const threadId = state.threadId;
-  const profileId = $("zed-profile").value;
-  const thinkingEnabled = $("zed-thinking").checked;
-  const [providerId, modelId] = $("zed-model").value.split("\n", 2);
-  state.settingsBusy = true;
-  renderThreadSettings();
-  try {
-    const params = {
+  const agent = normalizeAgent(state.threadSettings.agent);
+  const external = agent.kind === "external_acp";
+  const acpOptions = external && Array.isArray(state.threadSettings.config_options) ? state.threadSettings.config_options : [];
+  let params;
+  let successMessage;
+  if (external && acpOptions.length) {
+    const changes = [];
+    const byId = new Map(acpOptions.map((item) => [item.id, item]));
+    for (const control of $("acp-config-options").querySelectorAll("[data-acp-config-id]")) {
+      const configId = control.dataset.acpConfigId;
+      const option = byId.get(configId);
+      if (!option) continue;
+      const nextValue = control.dataset.acpConfigKind === "boolean" ? control.checked : control.value;
+      if (nextValue !== option.current_value) {
+        changes.push({ config_id: configId, value: nextValue });
+      }
+    }
+    if (!changes.length) {
+      notice("Session settings already match desktop Zed.");
+      setTimeout(() => {
+        if (state.noticeMessage === "Session settings already match desktop Zed.") notice("");
+      }, 3000);
+      return;
+    }
+    params = {
+      instance_id: state.instanceId, epoch: state.epoch, thread_id: threadId,
+      config_options: changes,
+    };
+    successMessage = `${agent.name} session settings updated.`;
+  } else {
+    const profileId = $("zed-profile").value;
+    const thinkingEnabled = $("zed-thinking").checked;
+    const [providerId, modelId] = $("zed-model").value.split("\n", 2);
+    params = {
       instance_id: state.instanceId, epoch: state.epoch, thread_id: threadId,
       profile_id: profileId,
       ...(providerId && modelId ? { provider_id: providerId, model_id: modelId } : {}),
@@ -3874,12 +4036,17 @@ async function saveThreadSettings(event) {
     if (state.threadSettings.thinking_supported && state.threadSettings.thinking_can_disable) {
       params.thinking_enabled = thinkingEnabled;
     }
+    successMessage = "Native Zed session settings updated.";
+  }
+  state.settingsBusy = true;
+  renderThreadSettings();
+  try {
     const result = await rpc("thread.settings.update", params);
     if (state.threadId !== threadId || result.thread_id !== threadId) return;
     state.threadSettings = result;
-    notice("Native Zed session settings updated.");
+    notice(successMessage);
     setTimeout(() => {
-      if ($("notice").textContent === "Native Zed session settings updated.") notice("");
+      if (state.noticeMessage === successMessage) notice("");
     }, 4000);
   } catch (error) {
     notice(error.message);
@@ -3953,10 +4120,20 @@ function parseToolCallEntry(markdown) {
 
 function entryPresentation(markdown, index) {
   const agentName = selectedAgent().name;
+  const inputMatch = markdown.match(/^## Input Requested\n\n(?:Status: ([^\n]+)\n\n)?/);
+  if (inputMatch) {
+    const status = inputMatch[1] || "";
+    const body = markdown.slice(inputMatch[0].length);
+    return {
+      kind: "tool",
+      label: body.trim() ? "Input requested" : "Input requested in Zed",
+      status,
+      body,
+    };
+  }
   const headings = [
     [/^## User(?: \(checkpoint\))?\n\n/, "user", "You"],
     [/^## Assistant\n\n/, "assistant", agentName],
-    [/^## Input Requested\n\n/, "tool", "Input requested in Zed"],
     [/^## Plan\n\n/, "tool", "Plan"],
     [/^## Context Compaction[^\n]*\n\n/, "tool", "Context summary"],
   ];
@@ -4744,6 +4921,9 @@ async function snapshot() {
   if (follow) scroller.scrollTop = scroller.scrollHeight;
   updateLatestAction();
   state.turnId = Number.isInteger(result.current_turn_id) ? result.current_turn_id : null;
+  if (Object.hasOwn(result, "draft_text")) {
+    applyRemoteDraft(result.thread_id, result.draft_text, Number(result.draft_revision || 0), result.draft_has_mentions === true);
+  }
   if (summary && (summary.status !== result.status || summary.current_turn_id !== state.turnId
       || summary.had_error !== result.had_error || summary.agent_error !== result.agent_error
       || summary.retry_status !== result.retry_status)) {
@@ -4936,8 +5116,16 @@ async function sendPending() {
       ...(pending.contextPaths?.length ? { context_paths: pending.contextPaths } : {}),
       ...(pending.uploads?.length ? { uploads: pending.uploads } : {}),
     }, pending.id);
+    if (state.draftSync?.timer) clearTimeout(state.draftSync.timer);
+    if (state.draftSync) {
+      state.draftSync.timer = null;
+      state.draftSync.lastSyncedText = "";
+      state.draftSync.lastLocalEditAt = 0;
+    }
+    state.draftSync && (state.draftSync.suppressInput = true);
     $("prompt").value = "";
     safeStore.remove(promptDraftKey());
+    if (state.draftSync) state.draftSync.suppressInput = false;
     $("prompt").style.height = "auto";
     state.contextPaths = [];
     state.uploads = [];
@@ -5391,12 +5579,101 @@ function resizePrompt() {
   prompt.style.height = `${Math.min(prompt.scrollHeight, 132)}px`;
 }
 window.addEventListener("resize", resizePrompt);
+function resetDraftSync(threadId = null) {
+  if (state.draftSync?.timer) clearTimeout(state.draftSync.timer);
+  state.draftSync = {
+    threadId,
+    lastSyncedText: "",
+    revision: 0,
+    lastLocalEditAt: 0,
+    timer: null,
+    inFlight: false,
+    suppressInput: false,
+  };
+}
+resetDraftSync();
+
+function applyRemoteDraft(threadId, text, revision = 0, hasMentions = false) {
+  if (!state.draftSync || state.draftSync.threadId !== threadId || threadId !== state.threadId) return;
+  if (hasMentions || typeof text !== "string") return;
+  if (Number.isFinite(revision) && revision < state.draftSync.revision) return;
+  const prompt = $("prompt");
+  const current = prompt.value;
+  if (current === text) {
+    state.draftSync.lastSyncedText = text;
+    if (Number.isFinite(revision)) state.draftSync.revision = revision;
+    return;
+  }
+  const activelyTyping = state.draftSync.inFlight || Boolean(state.draftSync.timer)
+    || (Date.now() - state.draftSync.lastLocalEditAt < 2000);
+  if (activelyTyping) return;
+  const hasUnsyncedLocal = Boolean(current) && current !== state.draftSync.lastSyncedText && state.draftSync.lastLocalEditAt > 0;
+  if (hasUnsyncedLocal) return;
+  state.draftSync.suppressInput = true;
+  prompt.value = text;
+  if (state.threadId) {
+    if (text) safeStore.write(promptDraftKey(), text);
+    else safeStore.remove(promptDraftKey());
+  }
+  resizePrompt();
+  updatePromptStarters();
+  renderCommands();
+  state.draftSync.suppressInput = false;
+  state.draftSync.lastSyncedText = text;
+  if (Number.isFinite(revision)) state.draftSync.revision = revision;
+}
+
+async function pullRemoteDraft() {
+  const threadId = state.threadId;
+  if (!threadId || !state.capabilities.includes("thread.draft")) return;
+  const result = await rpc("thread.draft", { thread_id: threadId });
+  if (state.threadId !== threadId) return;
+  applyRemoteDraft(result.thread_id, result.text, Number(result.revision || 0), result.has_mentions === true);
+}
+
+function scheduleDraftPush() {
+  if (!state.draftSync || state.draftSync.suppressInput) return;
+  const threadId = state.threadId;
+  if (!threadId || !state.instanceId || !state.epoch || !state.capabilities.includes("thread.draft.set")) return;
+  if (state.draftSync.threadId !== threadId) resetDraftSync(threadId);
+  state.draftSync.lastLocalEditAt = Date.now();
+  if (state.draftSync.timer) clearTimeout(state.draftSync.timer);
+  const text = $("prompt").value;
+  state.draftSync.timer = setTimeout(async () => {
+    if (!state.draftSync || state.draftSync.threadId !== threadId) return;
+    state.draftSync.timer = null;
+    if (state.threadId !== threadId || text === state.draftSync.lastSyncedText) return;
+    state.draftSync.inFlight = true;
+    try {
+      const result = await rpc("thread.draft.set", {
+        instance_id: state.instanceId,
+        epoch: state.epoch,
+        thread_id: threadId,
+        text,
+      });
+      if (state.draftSync && state.draftSync.threadId === threadId) {
+        state.draftSync.lastSyncedText = text;
+        if (Number.isFinite(Number(result?.revision))) {
+          state.draftSync.revision = Math.max(state.draftSync.revision, Number(result.revision));
+        }
+      }
+    } catch {
+      /* Draft sync is best-effort; do not disrupt typing with error banners. */
+    } finally {
+      if (state.draftSync && state.draftSync.threadId === threadId) {
+        state.draftSync.inFlight = false;
+      }
+    }
+  }, 450);
+}
+
 $("prompt").addEventListener("input", () => {
   updatePromptStarters();
   if (state.threadId) safeStore.write(promptDraftKey(), $("prompt").value);
   resizePrompt();
   closeComposerTools();
   renderCommands();
+  scheduleDraftPush();
 });
 function stageAgentCommand(command) {
   const prompt = $("prompt");
