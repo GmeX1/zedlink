@@ -412,7 +412,7 @@ if [[ -n "$ICON_SOURCE" && -f "$ICON_SOURCE" ]]; then
   mkdir -p "$ICON_DIR"
   install -m 644 "$ICON_SOURCE" "$ICON_DIR/zedlink.png"
   rm -f "$ICON_DIR/zedlink-zed.png"
-  ICON_NAME="zedlink"
+  ICON_NAME="$ICON_DIR/zedlink.png"
 fi
 
 APPS_DIR="${XDG_DATA_HOME:-$HOME/.local/share}/applications"
@@ -446,6 +446,9 @@ if command -v update-desktop-database >/dev/null 2>&1; then
 fi
 if command -v gtk-update-icon-cache >/dev/null 2>&1; then
   gtk-update-icon-cache -f -t "${XDG_DATA_HOME:-$HOME/.local/share}/icons/hicolor" 2>/dev/null || true
+fi
+if command -v kbuildsycoca6 >/dev/null 2>&1; then
+  kbuildsycoca6 --noincremental >/dev/null 2>&1 || true
 fi
 
 printf 'Installed desktop launcher: %s\n' "$DESKTOP_FILE"
