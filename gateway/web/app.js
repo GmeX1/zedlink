@@ -825,10 +825,16 @@ function updateComposerAction() {
   const canSendNow = !!state.threadId && !state.pending && !!state.token && state.live
     && navigator.onLine !== false && state.gatewayReachable !== false;
   const hasDraft = Boolean($("prompt").value.trim() || state.contextPaths.length || state.uploads.length);
+  if (!stopping && state.stopConfirmArmed) disarmStopConfirm();
   button.dataset.mode = stopping ? "stop" : "send";
   button.classList.toggle("stop-mode", stopping);
-  button.setAttribute("aria-label", stopping ? `Stop current ${agent.name} turn` : "Send message");
-  button.title = stopping ? `Stop current ${agent.name} turn` : "Send message";
+  button.classList.toggle("stop-armed", stopping && !!state.stopConfirmArmed);
+  button.setAttribute("aria-label", stopping
+    ? (state.stopConfirmArmed ? `Confirm stop ${agent.name} turn` : `Stop current ${agent.name} turn`)
+    : "Send message");
+  button.title = stopping
+    ? (state.stopConfirmArmed ? "Tap again to stop agent" : `Stop current ${agent.name} turn`)
+    : "Send message";
   button.disabled = stopping ? state.stoppingTurn : !canSendNow;
   if (queueButton) {
     queueButton.classList.toggle("hidden", !(stopping && hasDraft));
@@ -4405,6 +4411,18 @@ function renderToolBody(target, body) {
   }
 }
 
+const ZED_ICON_PATHS = {
+  copy: '<svg aria-hidden="true" width="15" height="15" viewBox="0 0 16 16" fill="none"><path d="M12.486 6.2H7.24795C6.66895 6.2 6.19995 6.669 6.19995 7.248V12.486C6.19995 13.064 6.66895 13.533 7.24795 13.533H12.486C13.064 13.533 13.533 13.064 13.533 12.486V7.248C13.533 6.669 13.064 6.2 12.486 6.2Z" stroke="currentColor" stroke-width="1.2" stroke-linecap="round" stroke-linejoin="round"/><path d="M3.91712 10.203C3.63951 10.2022 3.37351 10.0915 3.1773 9.89511C2.98109 9.69872 2.87064 9.43261 2.87012 9.155V3.917C2.87091 3.63956 2.98147 3.37371 3.17765 3.17753C3.37383 2.98135 3.63968 2.87079 3.91712 2.87H9.15512C9.43273 2.87053 9.69883 2.98097 9.89523 3.17718C10.0916 3.37339 10.2023 3.63939 10.2031 3.917" stroke="currentColor" stroke-width="1.2" stroke-linecap="round" stroke-linejoin="round"/></svg>',
+  check: '<svg aria-hidden="true" width="15" height="15" viewBox="0 0 16 16" fill="none"><path d="M3.2 8.5L6.5 11.8L12.8 4.6" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round"/></svg>',
+  userArrowUp: '<svg aria-hidden="true" width="15" height="15" viewBox="0 0 16 16" fill="none"><path d="M12.0295 14.8008V10.0281" stroke="currentColor" stroke-width="1.2" stroke-linecap="round" stroke-linejoin="round"/><path d="M14.4177 11.8366L12.0297 9.44867L9.64166 11.8366" stroke="currentColor" stroke-width="1.2" stroke-linecap="round" stroke-linejoin="round"/><path d="M1.66669 12.3688C1.66667 11.445 1.93321 10.5408 2.43433 9.76481C2.93545 8.98877 3.64985 8.37383 4.49181 7.99376C5.33376 7.61369 6.26751 7.48465 7.18099 7.62211C8.09447 7.75958 8.94888 8.15772 9.64169 8.76875" stroke="currentColor" stroke-width="1.2" stroke-linecap="round" stroke-linejoin="round"/><path d="M7.61473 7.34036C7.25075 7.49113 6.86064 7.56873 6.46668 7.56873C5.67103 7.56873 4.90796 7.25266 4.34535 6.69005C3.78275 6.12744 3.46667 5.36438 3.46667 4.56873C3.46667 3.77308 3.78275 3.01001 4.34535 2.44741C4.90796 1.8848 5.67103 1.56873 6.46668 1.56873C6.86064 1.56873 7.25075 1.64632 7.61473 1.79709C7.9787 1.94785 8.30942 2.16883 8.58799 2.44741C8.86657 2.72598 9.08755 3.0567 9.23831 3.42068C9.38908 3.78465 9.46667 4.17476 9.46667 4.56873C9.46667 4.96269 9.38908 5.3528 9.23831 5.71678C9.08755 6.08075 8.86657 6.41147 8.58799 6.69005C8.30942 6.96862 7.9787 7.1896 7.61473 7.34036Z" stroke="currentColor" stroke-width="1.2" stroke-linecap="round" stroke-linejoin="round"/></svg>',
+  arrowUp: '<svg aria-hidden="true" width="15" height="15" viewBox="0 0 16 16" fill="none"><path d="M8 3L12.5 7.5M8 3L3.5 7.5M8 3V13" stroke="currentColor" stroke-width="1.3" stroke-linecap="round" stroke-linejoin="round"/></svg>',
+};
+function zedIconElement(name) {
+  const tpl = document.createElement("template");
+  tpl.innerHTML = ZED_ICON_PATHS[name] || "";
+  return tpl.content.firstElementChild;
+}
+
 function makeEntry(markdown, index) {
   const presentation = entryPresentation(markdown, index);
   let copyText = presentation.body;
@@ -4428,20 +4446,35 @@ function makeEntry(markdown, index) {
   copy.textContent = "Copy";
   copy.setAttribute("aria-label", `Copy ${presentation.label} content`);
   copy.addEventListener("click", async () => {
+    const isIconBtn = copy.classList.contains("zed-icon-btn");
     const previous = copy.dataset.label || copy.textContent;
     copy.dataset.label = previous;
     try {
       await navigator.clipboard.writeText(copyText);
-      copy.textContent = "Copied";
+      if (isIconBtn) {
+        copy.replaceChildren(zedIconElement("check"));
+        copy.classList.add("is-copied");
+      } else {
+        copy.textContent = "Copied";
+      }
       clearTimeout(copy.feedbackTimer);
-      copy.feedbackTimer = setTimeout(() => { copy.textContent = previous; }, 1800);
+      copy.feedbackTimer = setTimeout(() => {
+        if (isIconBtn) {
+          copy.replaceChildren(zedIconElement("copy"));
+          copy.classList.remove("is-copied");
+        } else {
+          copy.textContent = previous;
+        }
+      }, 1800);
     }
     catch { notice("Clipboard access is unavailable in this browser."); }
   });
   if (presentation.kind === "user") {
     article.setAttribute("aria-label", "Your message");
-    copy.classList.add("prompt-copy");
+    copy.classList.add("prompt-copy", "zed-icon-btn");
+    copy.replaceChildren(zedIconElement("copy"));
     copy.setAttribute("aria-label", "Copy your message");
+    copy.title = "Copy message";
   } else if (presentation.kind === "assistant") heading.append(label);
   else if (presentation.kind !== "tool") heading.append(label, copy);
   if (presentation.kind === "tool") {
@@ -4483,16 +4516,29 @@ function makeEntry(markdown, index) {
       if (copyText.trim()) {
         const actions = document.createElement("div");
         actions.className = "reply-actions";
-        copy.textContent = "Copy reply";
-        copy.setAttribute("aria-label", "Copy reply");
-        copy.classList.add("reply-copy");
+        copy.classList.add("reply-copy", "zed-icon-btn");
+        copy.replaceChildren(zedIconElement("copy"));
+        copy.setAttribute("aria-label", "Copy agent response");
+        copy.title = "Copy This Agent Response";
         const toUser = document.createElement("button");
         toUser.type = "button";
-        toUser.className = "message-copy reply-nav";
-        toUser.textContent = "↑ User message";
+        toUser.className = "message-copy reply-nav zed-icon-btn";
+        toUser.replaceChildren(zedIconElement("userArrowUp"));
         toUser.setAttribute("aria-label", "Scroll to user message");
+        toUser.title = "Scroll to User Message";
         toUser.addEventListener("click", () => scrollToUserMessageBefore(article));
-        actions.append(copy, toUser);
+        const toTop = document.createElement("button");
+        toTop.type = "button";
+        toTop.className = "message-copy reply-nav zed-icon-btn";
+        toTop.replaceChildren(zedIconElement("arrowUp"));
+        toTop.setAttribute("aria-label", "Scroll to top");
+        toTop.title = "Scroll to Top";
+        toTop.addEventListener("click", () => {
+          state.followTranscript = false;
+          $("messages").scrollTo({ top: 0, behavior: "smooth" });
+          updateLatestAction();
+        });
+        actions.append(copy, toUser, toTop);
         article.append(actions);
       }
     }
@@ -5609,8 +5655,33 @@ $("jump-latest").addEventListener("click", () => {
 });
 $("load-history").addEventListener("click", showEarlierConversation);
 $("show-newer-entries").addEventListener("click", showNewerConversation);
+function disarmStopConfirm() {
+  if (state.stopConfirmTimer) clearTimeout(state.stopConfirmTimer);
+  state.stopConfirmTimer = null;
+  state.stopConfirmArmed = false;
+  if ($("delivery").textContent === "Tap Stop again to cancel this turn.") delivery("");
+  $("send")?.classList.remove("stop-armed");
+}
+
+function handleStopTap() {
+  if (!canStopTurn() || state.stoppingTurn) return;
+  if (state.stopConfirmArmed) {
+    disarmStopConfirm();
+    cancelCurrentTurn();
+    return;
+  }
+  state.stopConfirmArmed = true;
+  if (state.stopConfirmTimer) clearTimeout(state.stopConfirmTimer);
+  state.stopConfirmTimer = setTimeout(() => {
+    disarmStopConfirm();
+    updateComposerAction();
+  }, 4000);
+  delivery("Tap Stop again to cancel this turn.");
+  updateComposerAction();
+}
+
 $("send").addEventListener("click", () => {
-  if (canStopTurn()) cancelCurrentTurn();
+  if (canStopTurn()) handleStopTap();
   else $("composer-form").requestSubmit();
 });
 $("queue-send")?.addEventListener("click", () => {
