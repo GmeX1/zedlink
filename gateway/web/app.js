@@ -4918,7 +4918,9 @@ async function snapshot() {
     });
   }
   if (document.body.classList.contains("context-open")) renderActivityIndex();
-  if (follow) scroller.scrollTop = scroller.scrollHeight;
+  if (follow && scroller.scrollHeight - scroller.scrollTop - scroller.clientHeight > 2) {
+    scroller.scrollTop = scroller.scrollHeight;
+  }
   updateLatestAction();
   state.turnId = Number.isInteger(result.current_turn_id) ? result.current_turn_id : null;
   if (Object.hasOwn(result, "draft_text")) {
@@ -5116,17 +5118,22 @@ async function sendPending() {
       ...(pending.contextPaths?.length ? { context_paths: pending.contextPaths } : {}),
       ...(pending.uploads?.length ? { uploads: pending.uploads } : {}),
     }, pending.id);
+    const sentText = pending.text;
+    const sentThreadId = pending.threadId;
     if (state.draftSync?.timer) clearTimeout(state.draftSync.timer);
     if (state.draftSync) {
       state.draftSync.timer = null;
       state.draftSync.lastSyncedText = "";
-      state.draftSync.lastLocalEditAt = 0;
+      state.draftSync.lastSentText = sentText;
+      state.draftSync.lastSentAt = Date.now();
+      state.draftSync.lastLocalEditAt = Date.now();
     }
     state.draftSync && (state.draftSync.suppressInput = true);
     $("prompt").value = "";
     safeStore.remove(promptDraftKey());
     if (state.draftSync) state.draftSync.suppressInput = false;
     $("prompt").style.height = "auto";
+    clearRemoteDraft(sentThreadId);
     state.contextPaths = [];
     state.uploads = [];
     renderAttachmentStrip();
@@ -5476,7 +5483,7 @@ function atLatestWindow() {
 }
 
 function nearTranscriptEnd(container) {
-  return container.scrollHeight - container.scrollTop - container.clientHeight < 48;
+  return container.scrollHeight - container.scrollTop - container.clientHeight < 96;
 }
 
 // Keep the range in the rendered reply so switching threads or replacing a
@@ -5575,8 +5582,14 @@ $("prompt-starters").addEventListener("click", event => {
 });
 function resizePrompt() {
   const prompt = $("prompt");
+  if (!prompt.value) {
+    if (prompt.style.height && prompt.style.height !== "auto") prompt.style.height = "auto";
+    return;
+  }
+  const previousHeight = prompt.style.height;
   prompt.style.height = "auto";
-  prompt.style.height = `${Math.min(prompt.scrollHeight, 132)}px`;
+  const nextHeight = `${Math.min(prompt.scrollHeight, 132)}px`;
+  prompt.style.height = nextHeight || previousHeight;
 }
 window.addEventListener("resize", resizePrompt);
 function resetDraftSync(threadId = null) {
@@ -5584,6 +5597,8 @@ function resetDraftSync(threadId = null) {
   state.draftSync = {
     threadId,
     lastSyncedText: "",
+    lastSentText: null,
+    lastSentAt: 0,
     revision: 0,
     lastLocalEditAt: 0,
     timer: null,
@@ -5593,10 +5608,28 @@ function resetDraftSync(threadId = null) {
 }
 resetDraftSync();
 
+function clearRemoteDraft(threadId) {
+  if (!threadId || !state.instanceId || !state.epoch || !state.capabilities.includes("thread.draft.set")) return;
+  rpc("thread.draft.set", {
+    instance_id: state.instanceId,
+    epoch: state.epoch,
+    thread_id: threadId,
+    text: "",
+  }).then((result) => {
+    if (state.draftSync && state.draftSync.threadId === threadId && Number.isFinite(Number(result?.revision))) {
+      state.draftSync.revision = Math.max(state.draftSync.revision, Number(result.revision));
+    }
+  }).catch(() => {});
+}
+
 function applyRemoteDraft(threadId, text, revision = 0, hasMentions = false) {
   if (!state.draftSync || state.draftSync.threadId !== threadId || threadId !== state.threadId) return;
   if (hasMentions || typeof text !== "string") return;
   if (Number.isFinite(revision) && revision < state.draftSync.revision) return;
+  if (state.draftSync.lastSentText && text === state.draftSync.lastSentText
+      && Date.now() - state.draftSync.lastSentAt < 10000) {
+    return;
+  }
   const prompt = $("prompt");
   const current = prompt.value;
   if (current === text) {
@@ -6403,7 +6436,10 @@ function syncVisualViewport(viewport = window.visualViewport) {
   // WebKit can briefly report a zero viewport during a tab/PWA transition.
   // Keep the last usable height instead of collapsing the entire mobile app.
   if (Number.isFinite(height) && height >= 100) {
-    document.documentElement.style.setProperty("--app-height", `${Math.round(height)}px`);
+    const rounded = `${Math.round(height)}px`;
+    if (document.documentElement.style.getPropertyValue("--app-height") !== rounded) {
+      document.documentElement.style.setProperty("--app-height", rounded);
+    }
     document.documentElement.classList.toggle("compact-viewport", height <= 480);
   }
 }

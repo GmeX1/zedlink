@@ -201,7 +201,7 @@ input[type=search] { appearance: none; }
 .agent-health.retrying { border-color: #735f43; background: #1c1915; color: #edcf9d; }
 .agent-health.retrying p { color: #cdb78f; }
 
-.messages { display: flex; flex: 1; flex-direction: column; gap: 0; min-height: 0; overflow: auto; padding: 22px max(24px, calc((100% - 1180px) / 2)) 26px; scroll-behavior: smooth; overscroll-behavior: contain; }
+.messages { display: flex; flex: 1; flex-direction: column; gap: 0; min-height: 0; overflow: auto; overflow-anchor: none; contain: layout style; padding: 22px max(24px, calc((100% - 1180px) / 2)) 26px; scroll-behavior: smooth; overscroll-behavior: contain; }
 .transcript-entries { display: contents; }
 .load-history { align-self: center; margin: 2px 0 18px; border: 0; border-bottom: 1px solid var(--line); background: transparent; color: var(--muted); padding: 7px 2px; }
 .load-history:hover, .load-history:focus-visible { color: var(--ink); border-color: var(--ink); }
@@ -1502,16 +1502,15 @@ body[data-reading-code-wrap="true"] .tool-output pre { white-space: pre-wrap; ov
   .composer .action-menu button, .reply-copy { min-height: 44px; }
 }
 
-/* Keep reader actions attached to the composer as drafts and attachments grow. */
+/* Keep reader actions floating above the composer so toggling them never shifts the input box. */
 .messages { scroll-behavior: auto; }
 .composer-wrap { position: relative; }
 .reader-actions {
-  display: flex; justify-content: center; gap: 6px;
-}
-.reader-actions:has(button:not(.hidden)) {
-  margin-bottom: 5px;
+  position: absolute; left: 0; right: 0; bottom: calc(100% + 8px); z-index: 6;
+  display: flex; justify-content: center; gap: 6px; pointer-events: none;
 }
 .reader-actions button {
+  pointer-events: auto;
   min-height: 38px; padding: 6px 14px; border: 1px solid #555963;
   border-radius: 2rem; background: #22252a; color: var(--ink); box-shadow: 0 3px 12px #0008;
   font-size: .83rem; font-weight: 550;

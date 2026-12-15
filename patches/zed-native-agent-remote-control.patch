@@ -834,10 +834,10 @@ index 1f0d595..dd93c03 100644
      /// Opening slash-command autocomplete must emit
 diff --git a/crates/agent_ui/src/zedlink_probe.rs b/crates/agent_ui/src/zedlink_probe.rs
 new file mode 100644
-index 0000000..06860fe
+index 0000000..0c959e7
 --- /dev/null
 +++ b/crates/agent_ui/src/zedlink_probe.rs
-@@ -0,0 +1,6491 @@
+@@ -0,0 +1,6525 @@
 +use std::{
 +    cell::{Cell, RefCell},
 +    collections::{HashMap, HashSet, VecDeque},
@@ -5895,6 +5895,37 @@ index 0000000..06860fe
 +    Ok(content)
 +}
 +
++fn clear_matching_draft(
++    state: &ProbeState,
++    thread_id: &str,
++    view: &Entity<ThreadView>,
++    sent_text: &str,
++    cx: &mut App,
++) {
++    let message_editor = view.read(cx).message_editor.clone();
++    if !message_editor.read(cx).mention_set().read(cx).is_empty() {
++        return;
++    }
++    let current = message_editor.read(cx).text(cx);
++    if current.is_empty() || current.trim() != sent_text.trim() {
++        return;
++    }
++    let editor = message_editor.read(cx).editor().clone();
++    let Some(buffer) = editor.read(cx).buffer().read(cx).as_singleton() else {
++        return;
++    };
++    state
++        .last_remote_draft
++        .borrow_mut()
++        .insert(thread_id.to_string(), String::new());
++    buffer.update(cx, |buffer, cx| {
++        buffer.set_text(String::new(), cx);
++    });
++    let mut revisions = state.draft_revisions.borrow_mut();
++    let revision = revisions.entry(thread_id.to_string()).or_insert(0);
++    *revision = revision.saturating_add(1);
++}
++
 +fn send_request(request: &ProbeRequest, state: &ProbeState, cx: &mut App) -> Value {
 +    let Some(thread_id) = request.params.get("thread_id").and_then(Value::as_str) else {
 +        return error(&request.request_id, "INVALID_REQUEST");
@@ -6031,6 +6062,7 @@ index 0000000..06860fe
 +                queue_entry_id: None,
 +            },
 +        );
++        clear_matching_draft(state, thread_id, &view, text, cx);
 +        return send_result(&request.request_id, outcome, None);
 +    }
 +    let native_command = selected_command
@@ -6091,6 +6123,7 @@ index 0000000..06860fe
 +                    queue_entry_id: None,
 +                },
 +            );
++            clear_matching_draft(state, thread_id, &view, text, cx);
 +            return send_result(&request.request_id, "unknown", None);
 +        }
 +    }
@@ -6162,6 +6195,7 @@ index 0000000..06860fe
 +            queue_entry_id,
 +        },
 +    );
++    clear_matching_draft(state, thread_id, &view, text, cx);
 +    send_result(&request.request_id, outcome, queue_entry_id)
 +}
 +
