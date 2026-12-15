@@ -129,17 +129,17 @@ input[type=search] { appearance: none; }
 .thread-item strong { clear: both; display: -webkit-box; overflow: hidden; margin-top: 9px; -webkit-box-orient: vertical; -webkit-line-clamp: 2; font-size: .93rem; font-weight: 600; line-height: 1.35; }
 .thread-item small { display: block; overflow: hidden; margin-top: 8px; color: var(--subtle); font-size: .69rem; text-overflow: ellipsis; white-space: nowrap; }
 .thread-badge { color: var(--subtle); font-family: ui-monospace, SFMono-Regular, Menlo, monospace; font-size: .63rem; letter-spacing: .12em; }
-.thread-status { display: inline-flex; float: right; align-items: center; gap: 7px; color: var(--online); font-size: .69rem; }
+.thread-status { display: inline-flex; float: right; align-items: center; gap: 7px; color: var(--online); font-size: .69rem; white-space: nowrap; }
 .thread-status::before { background: currentColor; }
 .thread-status.busy { color: #99b7e2; }
 .thread-status.busy::before { display: none; }
 .thread-status.error { color: #e99b9b; }
 .thread-item.error { border-left-color: #b75f5f; background: linear-gradient(90deg, #211011 0, transparent 72%); }
-.thread-progress { display: inline-flex; align-items: center; gap: 2px; width: 15px; height: 13px; }
-.thread-progress i { display: block; width: 3px; height: 4px; background: currentColor; animation: session-working .9s ease-in-out infinite alternate; }
+.thread-progress { display: inline-flex; align-items: center; gap: 2px; width: 15px; height: 12px; flex: none; contain: strict; }
+.thread-progress i { display: block; width: 3px; height: 12px; background: currentColor; transform-origin: center; animation: session-working .9s ease-in-out infinite alternate; }
 .thread-progress i:nth-child(2) { animation-delay: -.3s; }
 .thread-progress i:nth-child(3) { animation-delay: -.6s; }
-@keyframes session-working { from { height: 3px; opacity: .5; } to { height: 12px; opacity: 1; } }
+@keyframes session-working { from { transform: scaleY(.25); opacity: .5; } to { transform: scaleY(1); opacity: 1; } }
 .sidebar-tip { margin: 19px 0 23px; color: var(--subtle); font-size: .73rem; }
 .sidebar-tip code { color: var(--ink); }
 
@@ -327,7 +327,7 @@ body.no-session .messages { padding-bottom: 40px; }
 .composer:focus-within { border-color: #62666c; background: #121416; box-shadow: 0 12px 36px #000b, 0 0 0 1px #62666c33; }
 .composer textarea { flex: 1; min-width: 0; min-height: 40px; max-height: 132px; padding: 9px 5px 8px; border: 0; background: transparent; resize: none; line-height: 1.42; }
 .composer textarea:focus-visible { outline: none; }
-.composer-bottom { flex: none; }
+.composer-bottom { flex: none; display: inline-flex; align-items: center; gap: 6px; }
 .composer-bottom span { display: none; }
 .composer-bottom .primary { display: grid; place-items: center; width: 40px; height: 40px; min-height: 40px; border: 0; border-radius: 50%; padding: 0; font-size: 1.15rem; line-height: 1; transition: transform .12s ease, background .12s ease, color .12s ease; }
 .composer-bottom .primary:hover:not(:disabled) { transform: translateY(-1px); }
@@ -664,7 +664,7 @@ body.pairing :is(.workspace, .runtime-summary, .mobile-tabs, #sessions-panel, #s
 @media (prefers-reduced-motion: reduce) {
   .messages { scroll-behavior: auto; }
   .composer-bottom .primary.stop-mode { animation: none; }
-  .thread-progress i { height: 8px; animation: none; }
+  .thread-progress i { transform: scaleY(.65); animation: none; }
 }
 
 /* Keep terminal output visible above the software keyboard. */

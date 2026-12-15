@@ -819,16 +819,21 @@ function updatePromptStarters() {
 function updateComposerAction() {
   updatePromptStarters();
   const button = $("send");
+  const queueButton = $("queue-send");
   const stopping = canStopTurn();
   const agent = selectedAgent();
+  const canSendNow = !!state.threadId && !state.pending && !!state.token && state.live
+    && navigator.onLine !== false && state.gatewayReachable !== false;
+  const hasDraft = Boolean($("prompt").value.trim() || state.contextPaths.length || state.uploads.length);
   button.dataset.mode = stopping ? "stop" : "send";
   button.classList.toggle("stop-mode", stopping);
   button.setAttribute("aria-label", stopping ? `Stop current ${agent.name} turn` : "Send message");
   button.title = stopping ? `Stop current ${agent.name} turn` : "Send message";
-  button.disabled = stopping
-    ? state.stoppingTurn
-    : !state.threadId || !!state.pending || !state.token || !state.live
-      || navigator.onLine === false || state.gatewayReachable === false;
+  button.disabled = stopping ? state.stoppingTurn : !canSendNow;
+  if (queueButton) {
+    queueButton.classList.toggle("hidden", !(stopping && hasDraft));
+    queueButton.disabled = !canSendNow;
+  }
   $("show-actions").disabled = !state.threadId || !state.token || !state.live;
   if ($("show-actions").disabled) closeComposerTools();
   renderTurnProgress();
@@ -5554,6 +5559,9 @@ $("send").addEventListener("click", () => {
   if (canStopTurn()) cancelCurrentTurn();
   else $("composer-form").requestSubmit();
 });
+$("queue-send")?.addEventListener("click", () => {
+  $("composer-form").requestSubmit();
+});
 $("show-sessions").addEventListener("click", () => {
   document.querySelector(".history-options").open = false;
   if (document.body.classList.contains("mobile-settings") || !$("settings-panel").classList.contains("hidden")) {
@@ -5702,6 +5710,7 @@ function scheduleDraftPush() {
 
 $("prompt").addEventListener("input", () => {
   updatePromptStarters();
+  updateComposerAction();
   if (state.threadId) safeStore.write(promptDraftKey(), $("prompt").value);
   resizePrompt();
   closeComposerTools();
