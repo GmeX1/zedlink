@@ -834,24 +834,30 @@ index 1f0d595..dd93c03 100644
      /// Opening slash-command autocomplete must emit
 diff --git a/crates/agent_ui/src/zedlink_probe.rs b/crates/agent_ui/src/zedlink_probe.rs
 new file mode 100644
-index 0000000..29880e8
+index 0000000..1fefdd3
 --- /dev/null
 +++ b/crates/agent_ui/src/zedlink_probe.rs
-@@ -0,0 +1,6635 @@
+@@ -0,0 +1,6780 @@
 +use std::{
 +    cell::{Cell, RefCell},
 +    collections::{HashMap, HashSet, VecDeque},
-+    fs::{self, DirBuilder, Permissions},
++    fs::{self, DirBuilder},
 +    io::{BufRead, BufReader, Read, Write},
-+    os::unix::{
-+        fs::{DirBuilderExt, FileTypeExt, PermissionsExt},
-+        net::{UnixListener, UnixStream},
-+    },
 +    path::{Component, Path, PathBuf},
 +    rc::Rc,
 +    sync::mpsc,
 +    time::Duration,
 +};
++#[cfg(unix)]
++use std::{
++    fs::Permissions,
++    os::unix::{
++        fs::{DirBuilderExt, FileTypeExt, PermissionsExt},
++        net::{UnixListener, UnixStream},
++    },
++};
++#[cfg(windows)]
++use std::net::{TcpListener, TcpStream};
 +
 +use acp_thread::{
 +    AcpThread, AcpThreadEvent, AgentThreadEntry, AssistantMessageChunk, AuthorizationKind,
@@ -1394,31 +1400,9 @@ index 0000000..29880e8
 +        return;
 +    }
 +
-+    let setup = (|| -> Result<(UnixListener, ProbeState)> {
++    let setup = (|| -> Result<(ProbeListener, ProbeState)> {
 +        let policy = policy_result?;
-+
-+        let mut builder = DirBuilder::new();
-+        builder.recursive(true).mode(0o700);
-+        match builder.create(&directory) {
-+            Ok(()) => {}
-+            Err(error) if error.kind() == std::io::ErrorKind::AlreadyExists => {
-+                let metadata = fs::symlink_metadata(&directory)?;
-+                if !metadata.file_type().is_dir() || metadata.permissions().mode() & 0o077 != 0 {
-+                    return Err(anyhow!("existing probe directory is not private"));
-+                }
-+            }
-+            Err(error) => return Err(error).context("private socket directory unavailable"),
-+        }
-+        let socket = directory.join("zedlink.sock");
-+        if let Ok(metadata) = fs::symlink_metadata(&socket) {
-+            if !metadata.file_type().is_socket() || UnixStream::connect(&socket).is_ok() {
-+                return Err(anyhow!("probe socket path is occupied"));
-+            }
-+            fs::remove_file(&socket).context("stale probe socket unavailable")?;
-+        }
-+        let listener = UnixListener::bind(&socket).context("socket unavailable")?;
-+        fs::set_permissions(&socket, Permissions::from_mode(0o600))
-+            .context("socket permissions unavailable")?;
++        let listener = bind_probe_listener(&directory)?;
 +        Ok((
 +            listener,
 +            ProbeState {
@@ -1469,19 +1453,7 @@ index 0000000..29880e8
 +    .detach();
 +
 +    let (sender, receiver) = async_channel::bounded::<ProbeCommand>(16);
-+    let listener_thread = std::thread::Builder::new()
-+        .name("zedlink-probe".into())
-+        .spawn(move || {
-+            for incoming in listener.incoming() {
-+                let Ok(stream) = incoming else {
-+                    log::warn!("ZedLink local probe listener stopped");
-+                    break;
-+                };
-+                if handle_stream(stream, &sender).is_err() {
-+                    log::debug!("ZedLink local probe request failed");
-+                }
-+            }
-+        });
++    let listener_thread = spawn_probe_listener_thread(listener, sender);
 +    if listener_thread.is_err() {
 +        log::warn!("ZedLink local probe worker could not start");
 +        return;
@@ -2264,6 +2236,171 @@ index 0000000..29880e8
 +    cx.has_global::<ProbeGlobal>()
 +}
 +
++#[cfg(windows)]
++#[derive(serde::Serialize, serde::Deserialize)]
++struct WindowsProbeDescriptor {
++    version: u8,
++    port: u16,
++    token: String,
++}
++
++#[cfg(unix)]
++struct ProbeListener {
++    listener: UnixListener,
++}
++
++#[cfg(windows)]
++struct ProbeListener {
++    listener: TcpListener,
++    token: String,
++}
++
++#[cfg(windows)]
++fn constant_time_eq(left: &[u8], right: &[u8]) -> bool {
++    if left.len() != right.len() {
++        return false;
++    }
++    let mut diff = 0u8;
++    for (&a, &b) in left.iter().zip(right.iter()) {
++        diff |= a ^ b;
++    }
++    diff == 0
++}
++
++fn bind_probe_listener(directory: &Path) -> Result<ProbeListener> {
++    let mut builder = DirBuilder::new();
++    builder.recursive(true);
++    #[cfg(unix)]
++    builder.mode(0o700);
++    match builder.create(directory) {
++        Ok(()) => {}
++        Err(error) if error.kind() == std::io::ErrorKind::AlreadyExists => {
++            let metadata = fs::symlink_metadata(directory)?;
++            #[cfg(unix)]
++            if !metadata.file_type().is_dir() || metadata.permissions().mode() & 0o077 != 0 {
++                return Err(anyhow!("existing probe directory is not private"));
++            }
++            #[cfg(not(unix))]
++            if !metadata.file_type().is_dir() {
++                return Err(anyhow!("existing probe directory is not a directory"));
++            }
++        }
++        Err(error) => return Err(error).context("private socket directory unavailable"),
++    }
++    let socket = directory.join("zedlink.sock");
++
++    #[cfg(unix)]
++    {
++        if let Ok(metadata) = fs::symlink_metadata(&socket) {
++            if !metadata.file_type().is_socket() || UnixStream::connect(&socket).is_ok() {
++                return Err(anyhow!("probe socket path is occupied"));
++            }
++            fs::remove_file(&socket).context("stale probe socket unavailable")?;
++        }
++        let listener = UnixListener::bind(&socket).context("socket unavailable")?;
++        fs::set_permissions(&socket, Permissions::from_mode(0o600))
++            .context("socket permissions unavailable")?;
++        Ok(ProbeListener { listener })
++    }
++
++    #[cfg(windows)]
++    {
++        if let Ok(raw) = fs::read_to_string(&socket) {
++            if let Ok(existing) = serde_json::from_str::<WindowsProbeDescriptor>(&raw) {
++                if TcpStream::connect(("127.0.0.1", existing.port)).is_ok() {
++                    return Err(anyhow!("probe listener is already active"));
++                }
++            }
++            let _ = fs::remove_file(&socket);
++        }
++        let listener = TcpListener::bind(("127.0.0.1", 0)).context("loopback bind unavailable")?;
++        let port = listener.local_addr()?.port();
++        let token = format!(
++            "{}{}",
++            uuid::Uuid::new_v4().simple(),
++            uuid::Uuid::new_v4().simple()
++        );
++        let descriptor = WindowsProbeDescriptor {
++            version: 1,
++            port,
++            token: token.clone(),
++        };
++        let tmp = directory.join(format!("zedlink-probe-{}.tmp", uuid::Uuid::new_v4()));
++        fs::write(&tmp, serde_json::to_vec(&descriptor)?)?;
++        let _ = fs::remove_file(&socket);
++        fs::rename(&tmp, &socket).context("probe descriptor write unavailable")?;
++        Ok(ProbeListener { listener, token })
++    }
++}
++
++fn spawn_probe_listener_thread(
++    listener: ProbeListener,
++    sender: async_channel::Sender<ProbeCommand>,
++) -> std::io::Result<std::thread::JoinHandle<()>> {
++    std::thread::Builder::new()
++        .name("zedlink-probe".into())
++        .spawn(move || {
++            #[cfg(unix)]
++            {
++                for incoming in listener.listener.incoming() {
++                    let Ok(stream) = incoming else {
++                        log::warn!("ZedLink local probe listener stopped");
++                        break;
++                    };
++                    if handle_stream(stream, &sender).is_err() {
++                        log::debug!("ZedLink local probe request failed");
++                    }
++                }
++            }
++            #[cfg(windows)]
++            {
++                for incoming in listener.listener.incoming() {
++                    let Ok(stream) = incoming else {
++                        log::warn!("ZedLink local probe listener stopped");
++                        break;
++                    };
++                    if handle_windows_stream(stream, &listener.token, &sender).is_err() {
++                        log::debug!("ZedLink local probe request failed");
++                    }
++                }
++            }
++        })
++}
++
++fn process_request_bytes(
++    bytes: &[u8],
++    sender: &async_channel::Sender<ProbeCommand>,
++) -> Value {
++    if bytes.len() as u64 > MAX_REQUEST_BYTES {
++        return error("", "PAYLOAD_TOO_LARGE");
++    }
++    match serde_json::from_slice::<ProbeRequest>(bytes) {
++        Ok(request)
++            if request.version == 1
++                && !request.request_id.is_empty()
++                && request.request_id.len() <= 128
++                && request.params.is_object() =>
++        {
++            let request_id = request.request_id.clone();
++            let (response_sender, response_receiver) = mpsc::channel();
++            match sender.try_send(ProbeCommand {
++                request,
++                response: response_sender,
++            }) {
++                Ok(()) => response_receiver
++                    .recv_timeout(Duration::from_secs(5))
++                    .unwrap_or_else(|_| error(&request_id, "INSTANCE_UNAVAILABLE")),
++                Err(async_channel::TrySendError::Full(_)) => error(&request_id, "RATE_LIMITED"),
++                Err(async_channel::TrySendError::Closed(_)) => {
++                    error(&request_id, "INSTANCE_UNAVAILABLE")
++                }
++            }
++        }
++        _ => error("", "INVALID_REQUEST"),
++    }
++}
++
++#[cfg(unix)]
 +fn handle_stream(
 +    mut stream: UnixStream,
 +    sender: &async_channel::Sender<ProbeCommand>,
@@ -2274,34 +2411,42 @@ index 0000000..29880e8
 +    let mut bytes = Vec::new();
 +    let mut reader = BufReader::new((&mut stream).take(MAX_REQUEST_BYTES + 1));
 +    reader.read_until(b'\n', &mut bytes)?;
-+    let response = if bytes.len() as u64 > MAX_REQUEST_BYTES {
-+        error("", "PAYLOAD_TOO_LARGE")
-+    } else {
-+        match serde_json::from_slice::<ProbeRequest>(&bytes) {
-+            Ok(request)
-+                if request.version == 1
-+                    && !request.request_id.is_empty()
-+                    && request.request_id.len() <= 128
-+                    && request.params.is_object() =>
-+            {
-+                let request_id = request.request_id.clone();
-+                let (response_sender, response_receiver) = mpsc::channel();
-+                match sender.try_send(ProbeCommand {
-+                    request,
-+                    response: response_sender,
-+                }) {
-+                    Ok(()) => response_receiver
-+                        .recv_timeout(Duration::from_secs(5))
-+                        .unwrap_or_else(|_| error(&request_id, "INSTANCE_UNAVAILABLE")),
-+                    Err(async_channel::TrySendError::Full(_)) => error(&request_id, "RATE_LIMITED"),
-+                    Err(async_channel::TrySendError::Closed(_)) => {
-+                        error(&request_id, "INSTANCE_UNAVAILABLE")
-+                    }
-+                }
-+            }
-+            _ => error("", "INVALID_REQUEST"),
-+        }
-+    };
++    let response = process_request_bytes(&bytes, sender);
++    serde_json::to_writer(&mut stream, &response)?;
++    stream.write_all(b"\n")?;
++    Ok(())
++}
++
++#[cfg(windows)]
++fn handle_windows_stream(
++    mut stream: TcpStream,
++    expected_token: &str,
++    sender: &async_channel::Sender<ProbeCommand>,
++) -> Result<()> {
++    stream.set_read_timeout(Some(Duration::from_secs(3)))?;
++    stream.set_write_timeout(Some(Duration::from_secs(3)))?;
++
++    let mut reader = BufReader::new(&stream);
++    let mut token_line = Vec::new();
++    (&mut reader)
++        .take(129)
++        .read_until(b'\n', &mut token_line)?;
++    if !token_line.ends_with(b"\n") {
++        return Err(anyhow!("unauthorized local probe connection"));
++    }
++    let provided = std::str::from_utf8(&token_line)
++        .ok()
++        .map(str::trim_end)
++        .unwrap_or("");
++    if !constant_time_eq(provided.as_bytes(), expected_token.as_bytes()) {
++        return Err(anyhow!("unauthorized local probe token"));
++    }
++
++    let mut bytes = Vec::new();
++    (&mut reader)
++        .take(MAX_REQUEST_BYTES + 1)
++        .read_until(b'\n', &mut bytes)?;
++    let response = process_request_bytes(&bytes, sender);
 +    serde_json::to_writer(&mut stream, &response)?;
 +    stream.write_all(b"\n")?;
 +    Ok(())

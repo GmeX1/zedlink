@@ -47,6 +47,44 @@ if [[ -z "${LK_CUSTOM_WEBRTC:-}" ]]; then
   fi
 fi
 
-CARGO_BUILD_JOBS=1 CARGO_INCREMENTAL=0 RUSTUP_TOOLCHAIN="$zed_toolchain" cargo build --manifest-path "$source_root/Cargo.toml" -p zed --locked -j 1
-RUSTUP_TOOLCHAIN=stable cargo build --manifest-path "$project_root/gateway/Cargo.toml"
-printf 'Built patched Zed and ZedLink gateway. Open ZedLink: Configure in Zed.\n'
+PROFILE="release-fast"
+GW_FLAGS=(--release)
+for arg in "$@"; do
+  case "$arg" in
+    --debug)
+      PROFILE="dev"
+      GW_FLAGS=()
+      ;;
+    --release-fast)
+      PROFILE="release-fast"
+      GW_FLAGS=(--release)
+      ;;
+  esac
+done
+
+jobs="${CARGO_BUILD_JOBS:-}"
+if [[ -z "$jobs" ]]; then
+  mem_kb="$(awk '/MemTotal:/ {print $2}' /proc/meminfo 2>/dev/null || echo 0)"
+  if (( mem_kb > 24000000 )); then
+    jobs=8
+  elif (( mem_kb > 16000000 )); then
+    jobs=4
+  else
+    jobs=2
+  fi
+fi
+
+linker_prefix=()
+if command -v mold >/dev/null 2>&1; then
+  linker_prefix=(mold -run)
+fi
+
+if [[ "$PROFILE" == "dev" ]]; then
+  CARGO_BUILD_JOBS="$jobs" CARGO_INCREMENTAL=0 RUSTUP_TOOLCHAIN="$zed_toolchain" \
+    "${linker_prefix[@]}" cargo build --manifest-path "$source_root/Cargo.toml" -p zed --locked
+else
+  CARGO_BUILD_JOBS="$jobs" RUSTUP_TOOLCHAIN="$zed_toolchain" \
+    "${linker_prefix[@]}" cargo build --manifest-path "$source_root/Cargo.toml" --profile "$PROFILE" -p zed --locked
+fi
+RUSTUP_TOOLCHAIN=stable cargo build --manifest-path "$project_root/gateway/Cargo.toml" "${GW_FLAGS[@]}"
+printf 'Built patched Zed (%s) and ZedLink gateway. Run: bash tools/setup_linux.sh\n' "$PROFILE"

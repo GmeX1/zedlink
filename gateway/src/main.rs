@@ -29,22 +29,31 @@ use serde_json::{Value, json};
 use sha2::{Digest, Sha256};
 use std::{
     collections::{HashMap, HashSet},
-    fs::{self, DirBuilder, OpenOptions, Permissions},
+    fs::{self, DirBuilder, OpenOptions},
     io::Write,
     net::{IpAddr, SocketAddr},
-    os::unix::fs::{DirBuilderExt, FileTypeExt, PermissionsExt},
-    os::unix::net::UnixStream as StdUnixStream,
     path::{Path, PathBuf},
     sync::Arc,
     time::{Duration, Instant},
 };
+#[cfg(unix)]
+use std::{
+    fs::Permissions,
+    os::unix::fs::{DirBuilderExt, FileTypeExt, PermissionsExt},
+    os::unix::net::UnixStream as StdUnixStream,
+};
+#[cfg(windows)]
+use std::net::TcpStream as StdTcpStream;
 use subtle::ConstantTimeEq;
 use tokio::{
     io::{AsyncBufReadExt, AsyncReadExt, AsyncWriteExt, BufReader},
-    net::{UnixListener, UnixStream},
     sync::{Mutex, Notify, Semaphore, broadcast},
     task::JoinSet,
 };
+#[cfg(unix)]
+use tokio::net::{UnixListener, UnixStream};
+#[cfg(windows)]
+use tokio::net::{TcpListener, TcpStream};
 use uuid::Uuid;
 use web_push::{
     ContentEncoding, IsahcWebPushClient, SubscriptionInfo, Urgency, VapidSignatureBuilder,
@@ -329,6 +338,115 @@ fn application(state: Gateway) -> Router {
         .with_state(state)
 }
 
+fn is_private_file_metadata(metadata: &fs::Metadata) -> bool {
+    #[cfg(unix)]
+    {
+        metadata.is_file() && metadata.permissions().mode() & 0o077 == 0
+    }
+    #[cfg(not(unix))]
+    {
+        metadata.is_file()
+    }
+}
+
+fn is_private_dir_metadata(metadata: &fs::Metadata) -> bool {
+    #[cfg(unix)]
+    {
+        metadata.is_dir() && metadata.permissions().mode() & 0o077 == 0
+    }
+    #[cfg(not(unix))]
+    {
+        metadata.is_dir()
+    }
+}
+
+fn create_private_dir(path: &Path) -> Result<()> {
+    let mut builder = DirBuilder::new();
+    builder.recursive(true);
+    #[cfg(unix)]
+    builder.mode(0o700);
+    builder.create(path)?;
+    Ok(())
+}
+
+fn set_private_file_permissions(path: &Path) -> Result<()> {
+    #[cfg(unix)]
+    {
+        fs::set_permissions(path, Permissions::from_mode(0o600))?;
+    }
+    #[cfg(not(unix))]
+    {
+        let _ = path;
+    }
+    Ok(())
+}
+
+#[cfg(windows)]
+#[derive(Serialize, Deserialize)]
+struct WindowsLoopbackDescriptor {
+    version: u8,
+    port: u16,
+    token: String,
+}
+
+#[cfg(windows)]
+fn read_windows_descriptor(path: &Path) -> Result<WindowsLoopbackDescriptor> {
+    let raw = fs::read_to_string(path).context("local bridge descriptor unavailable")?;
+    let desc: WindowsLoopbackDescriptor =
+        serde_json::from_str(&raw).context("invalid local bridge descriptor")?;
+    if desc.version != 1 || desc.port == 0 || desc.token.len() < 32 || desc.token.len() > 128 {
+        bail!("invalid local bridge descriptor");
+    }
+    Ok(desc)
+}
+
+#[cfg(windows)]
+fn write_windows_descriptor(path: &Path, desc: &WindowsLoopbackDescriptor) -> Result<()> {
+    let parent = path.parent().context("descriptor parent missing")?;
+    let tmp = parent.join(format!("zedlink-desc-{}.tmp", Uuid::new_v4()));
+    fs::write(&tmp, serde_json::to_vec(desc)?)?;
+    let _ = fs::remove_file(path);
+    fs::rename(&tmp, path)?;
+    Ok(())
+}
+
+fn admin_endpoint_is_active(admin_socket: &Path) -> bool {
+    #[cfg(unix)]
+    {
+        admin_socket.exists() && StdUnixStream::connect(admin_socket).is_ok()
+    }
+    #[cfg(windows)]
+    {
+        read_windows_descriptor(admin_socket)
+            .ok()
+            .is_some_and(|desc| StdTcpStream::connect(("127.0.0.1", desc.port)).is_ok())
+    }
+}
+
+#[cfg(unix)]
+type LocalStream = UnixStream;
+#[cfg(windows)]
+type LocalStream = TcpStream;
+
+async fn connect_local_endpoint(path: &Path) -> Result<LocalStream> {
+    #[cfg(unix)]
+    {
+        Ok(tokio::time::timeout(Duration::from_secs(3), UnixStream::connect(path)).await??)
+    }
+    #[cfg(windows)]
+    {
+        let desc = read_windows_descriptor(path)?;
+        let mut stream = tokio::time::timeout(
+            Duration::from_secs(3),
+            TcpStream::connect(("127.0.0.1", desc.port)),
+        )
+        .await??;
+        stream.write_all(desc.token.as_bytes()).await?;
+        stream.write_all(b"\n").await?;
+        Ok(stream)
+    }
+}
+
 fn validate_listener(listener: &TlsListenerConfig) -> Result<()> {
     if listener.id.trim().is_empty() || listener.id.len() > 64 {
         bail!("listener id must contain 1 to 64 characters");
@@ -371,7 +489,7 @@ fn validate_listener(listener: &TlsListenerConfig) -> Result<()> {
                 listener.id
             );
         }
-        if fs::metadata(key)?.permissions().mode() & 0o077 != 0 {
+        if !is_private_file_metadata(&fs::metadata(key)?) {
             bail!(
                 "listener {} TLS private key must be mode 0600 or stricter",
                 listener.id
@@ -409,7 +527,7 @@ async fn run_gateway(
         bail!("state path must be absolute");
     }
     let admin_socket = directory.join("admin.sock");
-    if admin_socket.exists() && StdUnixStream::connect(&admin_socket).is_ok() {
+    if admin_endpoint_is_active(&admin_socket) {
         bail!("another ZedLink gateway already owns this state directory");
     }
     let mut addresses = HashSet::new();
@@ -568,7 +686,7 @@ async fn main() -> Result<()> {
             if !path.is_absolute() {
                 bail!("listener configuration path must be absolute");
             }
-            if fs::metadata(&path)?.permissions().mode() & 0o077 != 0 {
+            if !is_private_file_metadata(&fs::metadata(&path)?) {
                 bail!("listener configuration must be mode 0600 or stricter");
             }
             let config: ListenerFile = serde_json::from_slice(&fs::read(&path)?)
@@ -594,7 +712,7 @@ async fn main() -> Result<()> {
                 if !path.is_absolute() {
                     bail!("configuration paths must be absolute");
                 }
-                if fs::metadata(path)?.permissions().mode() & 0o077 != 0 {
+                if !is_private_file_metadata(&fs::metadata(path)?) {
                     bail!("configuration files must be mode 0600 or stricter");
                 }
             }
@@ -624,7 +742,8 @@ async fn main() -> Result<()> {
                     "admin STATE_DIR pair-code|pair-short-code|devices|reload-tls|shutdown|revoke DEVICE_ID"
                 ),
             };
-            let mut stream = UnixStream::connect(Path::new(&args[1]).join("admin.sock")).await?;
+            let mut stream =
+                connect_local_endpoint(&Path::new(&args[1]).join("admin.sock")).await?;
             stream
                 .write_all(serde_json::to_string(&command)?.as_bytes())
                 .await?;
@@ -783,7 +902,7 @@ impl ApnsProvider {
             bail!("invalid APNs team or key ID");
         }
         let metadata = fs::metadata(&key_file).context("APNs key file unavailable")?;
-        if !metadata.is_file() || metadata.permissions().mode() & 0o077 != 0 {
+        if !is_private_file_metadata(&metadata) {
             bail!("APNs key file must be private");
         }
         let key_pem = fs::read_to_string(key_file).context("APNs key file unreadable")?;
@@ -887,10 +1006,17 @@ fn save(directory: &Path, state: &Persisted) -> Result<()> {
         .write(true)
         .create_new(true)
         .open(&temporary)?;
-    fs::set_permissions(&temporary, Permissions::from_mode(0o600))?;
+    set_private_file_permissions(&temporary)?;
     file.write_all(&serde_json::to_vec(state)?)?;
     file.sync_all()?;
-    fs::rename(&temporary, directory.join("state.json"))?;
+    drop(file);
+    let destination = directory.join("state.json");
+    #[cfg(windows)]
+    if destination.exists() {
+        let _ = fs::remove_file(&destination);
+    }
+    fs::rename(&temporary, &destination)?;
+    #[cfg(unix)]
     fs::File::open(directory)?.sync_all()?;
     Ok(())
 }
@@ -921,7 +1047,7 @@ impl Gateway {
             }
             let probe_parent =
                 fs::metadata(target.probe.parent().context("probe parent missing")?)?;
-            if !probe_parent.is_dir() || probe_parent.permissions().mode() & 0o077 != 0 {
+            if !is_private_dir_metadata(&probe_parent) {
                 bail!(
                     "native probes must be in private directories with private socket permissions"
                 );
@@ -931,18 +1057,16 @@ impl Gateway {
             }
         }
         if !directory.exists() {
-            let mut builder = DirBuilder::new();
-            builder.mode(0o700);
-            builder.create(&directory)?;
+            create_private_dir(&directory)?;
         }
         let metadata = fs::metadata(&directory)?;
-        if !metadata.is_dir() || metadata.permissions().mode() & 0o077 != 0 {
+        if !is_private_dir_metadata(&metadata) {
             bail!("state directory must be private");
         }
         let file = directory.join("state.json");
         let mut persisted: Persisted = if file.exists() {
             let metadata = fs::metadata(&file)?;
-            if !metadata.is_file() || metadata.permissions().mode() & 0o077 != 0 {
+            if !is_private_file_metadata(&metadata) {
                 bail!("state file must be private");
             }
             serde_json::from_slice(&fs::read(file)?)?
@@ -1030,8 +1154,7 @@ impl Gateway {
         }
         let probe = self.target(target_id)?.probe.clone();
         validate_probe_socket(&probe)?;
-        let mut stream =
-            tokio::time::timeout(Duration::from_secs(3), UnixStream::connect(probe)).await??;
+        let mut stream = connect_local_endpoint(&probe).await?;
         stream.write_all(&encoded).await?;
         stream.write_all(b"\n").await?;
         let mut response = Vec::new();
@@ -1091,20 +1214,71 @@ impl Gateway {
         if path.exists() {
             fs::remove_file(&path)?;
         }
-        let listener = UnixListener::bind(&path)?;
-        fs::set_permissions(&path, Permissions::from_mode(0o600))?;
-        loop {
-            let (stream, _) = listener.accept().await?;
-            let state = self.clone();
-            tokio::spawn(async move {
-                if let Err(error) = state.admin_command(stream).await {
-                    eprintln!("admin command failed: {error:#}");
-                }
-            });
+        #[cfg(unix)]
+        {
+            let listener = UnixListener::bind(&path)?;
+            set_private_file_permissions(&path)?;
+            loop {
+                let (stream, _) = listener.accept().await?;
+                let state = self.clone();
+                tokio::spawn(async move {
+                    if let Err(error) = state.admin_command(stream, None).await {
+                        eprintln!("admin command failed: {error:#}");
+                    }
+                });
+            }
+        }
+        #[cfg(windows)]
+        {
+            let listener = TcpListener::bind(("127.0.0.1", 0)).await?;
+            let port = listener.local_addr()?.port();
+            let token_bytes: [u8; 32] = rand::random();
+            let token = Arc::new(hex::encode(token_bytes));
+            write_windows_descriptor(
+                &path,
+                &WindowsLoopbackDescriptor {
+                    version: 1,
+                    port,
+                    token: (*token).clone(),
+                },
+            )?;
+            loop {
+                let (stream, _) = listener.accept().await?;
+                let state = self.clone();
+                let expected_token = token.clone();
+                tokio::spawn(async move {
+                    if let Err(error) = state.admin_command(stream, Some(expected_token)).await {
+                        eprintln!("admin command failed: {error:#}");
+                    }
+                });
+            }
         }
     }
-    async fn admin_command(&self, stream: UnixStream) -> Result<()> {
+    async fn admin_command(
+        &self,
+        stream: LocalStream,
+        expected_token: Option<Arc<String>>,
+    ) -> Result<()> {
         let mut reader = BufReader::new(stream);
+        if let Some(expected) = expected_token {
+            let mut token_line = Vec::new();
+            (&mut reader)
+                .take(129)
+                .read_until(b'\n', &mut token_line)
+                .await?;
+            if !token_line.ends_with(b"\n") {
+                bail!("unauthorized admin connection");
+            }
+            let provided = std::str::from_utf8(&token_line)
+                .ok()
+                .map(str::trim_end)
+                .unwrap_or("");
+            if provided.as_bytes().len() != expected.as_bytes().len()
+                || !bool::from(provided.as_bytes().ct_eq(expected.as_bytes()))
+            {
+                bail!("unauthorized admin token");
+            }
+        }
         let mut request = Vec::new();
         (&mut reader)
             .take(1025)
@@ -1459,12 +1633,20 @@ impl Gateway {
 fn validate_probe_socket(probe: &Path) -> Result<()> {
     let metadata = fs::metadata(probe).context("native probe socket unavailable")?;
     let parent = fs::metadata(probe.parent().context("probe parent missing")?)?;
+    #[cfg(unix)]
     if !metadata.file_type().is_socket()
         || metadata.permissions().mode() & 0o077 != 0
         || !parent.is_dir()
         || parent.permissions().mode() & 0o077 != 0
     {
         bail!("native probe must be in a private directory with private socket permissions");
+    }
+    #[cfg(windows)]
+    {
+        if !metadata.is_file() || !parent.is_dir() {
+            bail!("native probe descriptor must be a file inside a directory");
+        }
+        let _ = read_windows_descriptor(probe)?;
     }
     Ok(())
 }

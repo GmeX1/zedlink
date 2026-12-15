@@ -3,6 +3,7 @@
 /gateway/web/node_modules
 /zed-source/
 /docs/
+/dist/
 __pycache__/
 *.pyc
 .env
