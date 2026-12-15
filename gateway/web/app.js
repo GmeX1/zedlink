@@ -4481,10 +4481,19 @@ function makeEntry(markdown, index) {
         copyText = lines.filter((line) => line !== null).join("\n").trim();
       }
       if (copyText.trim()) {
+        const actions = document.createElement("div");
+        actions.className = "reply-actions";
         copy.textContent = "Copy reply";
         copy.setAttribute("aria-label", "Copy reply");
         copy.classList.add("reply-copy");
-        article.append(copy);
+        const toUser = document.createElement("button");
+        toUser.type = "button";
+        toUser.className = "message-copy reply-nav";
+        toUser.textContent = "↑ User message";
+        toUser.setAttribute("aria-label", "Scroll to user message");
+        toUser.addEventListener("click", () => scrollToUserMessageBefore(article));
+        actions.append(copy, toUser);
+        article.append(actions);
       }
     }
   }
@@ -5312,9 +5321,9 @@ function renderHistoryList() {
   } else if (!filtered.length) {
     status.textContent = historyEntries.length
       ? "No saved chats match your search."
-      : "No closed chats found in open Zed projects.";
+      : "No closed chats found in allowed Zed projects.";
   } else {
-    status.textContent = `${filtered.length} saved chat${filtered.length === 1 ? "" : "s"} in open projects. Tap to open in Zed.`;
+    status.textContent = `${filtered.length} saved chat${filtered.length === 1 ? "" : "s"} across allowed projects. Tap to open in Zed.`;
   }
   container.replaceChildren();
   for (const entry of filtered) {
@@ -5334,7 +5343,8 @@ function renderHistoryList() {
     const title = document.createElement("strong");
     title.textContent = entry.title || "Untitled Agent thread";
     const age = entry.updated_at_ms ? formatRelativeTime(Number(entry.updated_at_ms)) : "";
-    const metaText = [entry.project_name, age].filter(Boolean).join(" · ");
+    const closedTag = entry.workspace_open === false ? "Closed project" : "";
+    const metaText = [entry.project_name, closedTag, age].filter(Boolean).join(" · ");
     button.append(badge, stateSpan);
     const imgSrc = agentImage(agent);
     if (imgSrc) {
@@ -5538,20 +5548,64 @@ $("quote-selection").addEventListener("click", () => {
   prompt.dispatchEvent(new Event("input", { bubbles: true }));
 });
 
+function scrollToUserMessageBefore(anchorElement = null) {
+  const container = $("messages");
+  const users = [...$("transcript-entries").querySelectorAll(".message.user")];
+  if (!users.length) return;
+  let target = null;
+  if (anchorElement) {
+    const anchorIndex = Number(anchorElement.dataset.entryIndex);
+    for (let i = users.length - 1; i >= 0; i--) {
+      if (Number(users[i].dataset.entryIndex) < anchorIndex) {
+        target = users[i];
+        break;
+      }
+    }
+  } else {
+    const threshold = container.scrollTop - 16;
+    for (let i = users.length - 1; i >= 0; i--) {
+      if (users[i].offsetTop < threshold) {
+        target = users[i];
+        break;
+      }
+    }
+  }
+  if (!target) target = users[0];
+  state.followTranscript = false;
+  container.scrollTo({ top: Math.max(0, target.offsetTop - 12), behavior: "smooth" });
+  updateLatestAction();
+}
+
 function updateLatestAction() {
-  if (!$("messages").clientHeight) return;
-  const latest = atLatestWindow() && nearTranscriptEnd($("messages"));
+  const container = $("messages");
+  if (!container.clientHeight) return;
+  const latest = atLatestWindow() && nearTranscriptEnd(container);
+  const scrollable = container.scrollHeight - container.clientHeight > 160;
+  const awayFromTop = container.scrollTop > 180;
+  const hasUsers = Boolean($("transcript-entries").querySelector(".message.user"));
+  const typing = document.activeElement === $("prompt");
   $("jump-latest").classList.toggle("hidden", !state.renderedEntries.length || latest);
+  $("scroll-top")?.classList.toggle("hidden", typing || !state.renderedEntries.length || !scrollable || !awayFromTop);
+  $("scroll-prev-user")?.classList.toggle("hidden", typing || !hasUsers || !scrollable || !awayFromTop);
   state.followTranscript = latest;
 }
 
 $("messages").addEventListener("scroll", updateLatestAction, { passive: true });
+$("prompt").addEventListener("focus", updateLatestAction);
+$("prompt").addEventListener("blur", updateLatestAction);
+$("scroll-top")?.addEventListener("click", () => {
+  state.followTranscript = false;
+  $("messages").scrollTo({ top: 0, behavior: "smooth" });
+  updateLatestAction();
+});
+$("scroll-prev-user")?.addEventListener("click", () => scrollToUserMessageBefore(null));
 $("jump-latest").addEventListener("click", () => {
   state.followTranscript = true;
   renderTranscript();
   const container = $("messages");
   container.scrollTop = container.scrollHeight;
   $("jump-latest").classList.add("hidden");
+  updateLatestAction();
 });
 $("load-history").addEventListener("click", showEarlierConversation);
 $("show-newer-entries").addEventListener("click", showNewerConversation);

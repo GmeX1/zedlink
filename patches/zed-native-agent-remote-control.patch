@@ -834,10 +834,10 @@ index 1f0d595..dd93c03 100644
      /// Opening slash-command autocomplete must emit
 diff --git a/crates/agent_ui/src/zedlink_probe.rs b/crates/agent_ui/src/zedlink_probe.rs
 new file mode 100644
-index 0000000..0c959e7
+index 0000000..29880e8
 --- /dev/null
 +++ b/crates/agent_ui/src/zedlink_probe.rs
-@@ -0,0 +1,6525 @@
+@@ -0,0 +1,6635 @@
 +use std::{
 +    cell::{Cell, RefCell},
 +    collections::{HashMap, HashSet, VecDeque},
@@ -888,7 +888,7 @@ index 0000000..0c959e7
 +use crate::{Agent, AgentThreadSource};
 +
 +const MAX_REQUEST_BYTES: u64 = 2 * 1024 * 1024;
-+const MAX_HISTORY_LIST: usize = 100;
++const MAX_HISTORY_LIST: usize = 150;
 +const MAX_TRANSCRIPT_PAGE_BYTES: usize = 256 * 1024;
 +const MAX_TRANSCRIPT_PAGE_ENTRIES: usize = 128;
 +const MAX_ACTIVITY_BYTES: usize = 256 * 1024;
@@ -3096,6 +3096,7 @@ index 0000000..0c959e7
 +            .clone()
 +    });
 +
++    let policy = state.workspace_policy.borrow().clone();
 +    let Some(store_entity) = ThreadMetadataStore::try_global(cx) else {
 +        return success(
 +            &request.request_id,
@@ -3115,8 +3116,18 @@ index 0000000..0c959e7
 +            if loaded_exposed_sessions.contains(&session_id) {
 +                return None;
 +            }
-+            let (ws_id, ws_root, _, _) =
-+                match_open_workspace_for_paths(meta.folder_paths().paths(), &open_workspaces)?;
++            let (ws_id, ws_root, workspace_open) = if let Some((ws_id, ws_root, _, _)) =
++                match_open_workspace_for_paths(meta.folder_paths().paths(), &open_workspaces)
++            {
++                (Some(ws_id.clone()), ws_root.clone(), true)
++            } else {
++                let root = meta
++                    .folder_paths()
++                    .paths()
++                    .iter()
++                    .find_map(|path| policy.canonical_worktree_root(path))?;
++                (None, root, false)
++            };
 +            let root_str = ws_root.to_string_lossy();
 +            if let Some(target_root) = filter_project_root {
 +                if root_str.as_ref() != target_root {
@@ -3159,6 +3170,7 @@ index 0000000..0c959e7
 +                    "session_id": session_id,
 +                    "title": title,
 +                    "workspace_id": ws_id,
++                    "workspace_open": workspace_open,
 +                    "project_name": ws_root.file_name().and_then(|name| name.to_str()),
 +                    "project_root": root_str,
 +                    "updated_at_ms": updated_at_ms,
@@ -3255,6 +3267,17 @@ index 0000000..0c959e7
 +        }
 +    }
 +
++    let agent = if meta.agent_id.0.as_ref() == agent::ZED_AGENT_ID.as_ref() {
++        Agent::NativeAgent
++    } else {
++        Agent::Custom {
++            id: meta.agent_id.clone(),
++        }
++    };
++    let folder_paths = meta.folder_paths().clone();
++    let work_dirs = Some(folder_paths.clone());
++    let title = meta.title();
++
 +    let open_workspaces = loaded_project_workspaces(state, cx)
 +        .into_iter()
 +        .filter_map(|(workspace, root)| {
@@ -3263,60 +3286,128 @@ index 0000000..0c959e7
 +            Some((workspace_id, root, workspace, panel))
 +        })
 +        .collect::<Vec<_>>();
-+    let Some((_, _, _, panel)) =
-+        match_open_workspace_for_paths(meta.folder_paths().paths(), &open_workspaces)
-+    else {
-+        return error(&request.request_id, "INSTANCE_UNAVAILABLE");
-+    };
-+    let agent = if meta.agent_id.0.as_ref() == agent::ZED_AGENT_ID.as_ref() {
-+        Agent::NativeAgent
++
++    if let Some((_, _, _, panel)) =
++        match_open_workspace_for_paths(folder_paths.paths(), &open_workspaces)
++    {
++        let conversation = cx.with_window(panel.entity_id(), |window, cx| {
++            panel.update(cx, |panel, cx| {
++                panel.load_agent_thread(
++                    agent,
++                    parsed_thread_id,
++                    work_dirs,
++                    title,
++                    false,
++                    AgentThreadSource::AgentPanel,
++                    window,
++                    cx,
++                );
++                panel
++                    .conversation_view_for_id(&parsed_thread_id, cx)
++                    .cloned()
++            })
++        });
++        let Some(Some(conversation)) = conversation else {
++            return error(&request.request_id, "INSTANCE_UNAVAILABLE");
++        };
++        state.history_opens.borrow_mut().insert(
++            request.request_id.clone(),
++            HistoryOpenRecord {
++                history_id: history_id.to_string(),
++                thread_id: None,
++            },
++        );
++        observe_history_conversation(request.request_id.clone(), state.clone(), conversation, cx);
 +    } else {
-+        Agent::Custom {
-+            id: meta.agent_id.clone(),
++        let policy = state.workspace_policy.borrow().clone();
++        if !folder_paths
++            .paths()
++            .iter()
++            .any(|path| policy.canonical_worktree_root(path).is_some())
++        {
++            return error(&request.request_id, "THREAD_NOT_EXPOSED");
 +        }
-+    };
-+    let work_dirs = Some(meta.folder_paths().clone());
-+    let title = meta.title();
-+    let conversation = cx.with_window(panel.entity_id(), |window, cx| {
-+        panel.update(cx, |panel, cx| {
-+            panel.load_agent_thread(
-+                agent,
-+                parsed_thread_id,
-+                work_dirs,
-+                title,
-+                false,
-+                AgentThreadSource::AgentPanel,
++        let active_window = cx.active_window();
++        let multi_window = active_window
++            .and_then(|window| window.downcast::<workspace::MultiWorkspace>())
++            .or_else(|| {
++                cx.windows()
++                    .into_iter()
++                    .find_map(|window| window.downcast::<workspace::MultiWorkspace>())
++            });
++        let Some(multi_window) = multi_window else {
++            return error(&request.request_id, "INSTANCE_UNAVAILABLE");
++        };
++        state.history_opens.borrow_mut().insert(
++            request.request_id.clone(),
++            HistoryOpenRecord {
++                history_id: history_id.to_string(),
++                thread_id: None,
++            },
++        );
++        let request_id = request.request_id.clone();
++        let probe_state = state.clone();
++        let scheduled = multi_window.update(cx, |multi_workspace, window, cx| {
++            let open_task = multi_workspace.find_or_create_local_workspace(
++                folder_paths.clone(),
++                None,
++                None,
++                workspace::OpenMode::Add,
++                None,
 +                window,
 +                cx,
 +            );
-+            panel
-+                .conversation_view_for_id(&parsed_thread_id, cx)
-+                .cloned()
-+        })
-+    });
-+    let Some(Some(conversation)) = conversation else {
-+        return error(&request.request_id, "INSTANCE_UNAVAILABLE");
-+    };
-+
-+    state.history_opens.borrow_mut().insert(
-+        request.request_id.clone(),
-+        HistoryOpenRecord {
-+            history_id: history_id.to_string(),
-+            thread_id: None,
-+        },
-+    );
-+    let probe_state = state.clone();
-+    if let Some(thread) = conversation.read(cx).root_thread(cx) {
-+        finish_history_open(&request.request_id, &probe_state, &thread, cx);
-+    } else {
-+        let request_id = request.request_id.clone();
-+        cx.observe(&conversation, move |conversation, cx| {
-+            let Some(thread) = conversation.read(cx).root_thread(cx) else {
-+                return;
-+            };
-+            finish_history_open(&request_id, &probe_state, &thread, cx);
-+        })
-+        .detach();
++            window
++                .spawn(cx, async move |cx| {
++                    let Ok(workspace) = open_task.await else {
++                        return;
++                    };
++                    let existing_panel = workspace
++                        .read_with(cx, |workspace, cx| workspace.panel::<AgentPanel>(cx));
++                    let panel = if let Some(panel) = existing_panel {
++                        panel
++                    } else {
++                        let Ok(loaded) = AgentPanel::load(workspace.downgrade(), cx.clone()).await
++                        else {
++                            return;
++                        };
++                        let Ok(panel) = workspace.update_in(cx, |workspace, window, cx| {
++                            workspace.panel::<AgentPanel>(cx).unwrap_or_else(|| {
++                                workspace.add_panel(loaded.clone(), window, cx);
++                                loaded.clone()
++                            })
++                        }) else {
++                            return;
++                        };
++                        panel
++                    };
++                    let Ok(Some(conversation)) = panel.update_in(cx, |panel, window, cx| {
++                        panel.load_agent_thread(
++                            agent,
++                            parsed_thread_id,
++                            work_dirs,
++                            title,
++                            false,
++                            AgentThreadSource::AgentPanel,
++                            window,
++                            cx,
++                        );
++                        panel
++                            .conversation_view_for_id(&parsed_thread_id, cx)
++                            .cloned()
++                    }) else {
++                        return;
++                    };
++                    let _ = cx.update(|_window, cx| {
++                        observe_history_conversation(request_id, probe_state, conversation, cx);
++                    });
++                })
++                .detach();
++        });
++        if scheduled.is_err() {
++            state.history_opens.borrow_mut().remove(&request.request_id);
++            return error(&request.request_id, "INSTANCE_UNAVAILABLE");
++        }
 +    }
 +
 +    let opens = state.history_opens.borrow();
@@ -3326,6 +3417,25 @@ index 0000000..0c959e7
 +            .get(&request.request_id)
 +            .expect("history open record inserted"),
 +    )
++}
++
++fn observe_history_conversation(
++    request_id: String,
++    state: Rc<ProbeState>,
++    conversation: Entity<ConversationView>,
++    cx: &mut App,
++) {
++    if let Some(thread) = conversation.read(cx).root_thread(cx) {
++        finish_history_open(&request_id, &state, &thread, cx);
++    } else {
++        cx.observe(&conversation, move |conversation, cx| {
++            let Some(thread) = conversation.read(cx).root_thread(cx) else {
++                return;
++            };
++            finish_history_open(&request_id, &state, &thread, cx);
++        })
++        .detach();
++    }
 +}
 +
 +fn finish_history_open(

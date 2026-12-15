@@ -1486,8 +1486,15 @@ body[data-reading-code-wrap="true"] .tool-output pre { white-space: pre-wrap; ov
 }
 .composer .action-menu button:focus-visible { outline-offset: -2px; }
 .composer .action-menu button span { font-size: .86rem; }
-.reply-copy { margin-top: 6px; padding-inline: 10px; border-radius: 8px; color: var(--muted); }
-.reply-copy:hover { background: var(--raised); text-decoration: none; }
+.reply-actions { display: flex; flex-wrap: wrap; align-items: center; gap: 8px; margin-top: 10px; }
+.reply-copy, .reply-nav {
+  display: inline-flex; align-items: center; gap: 5px;
+  min-height: 34px; padding: 5px 11px;
+  border: 1px solid #30353b; border-radius: 8px;
+  background: #14171b; color: #c7ced7;
+  font-size: .76rem; font-weight: 500;
+}
+.reply-copy:hover, .reply-nav:hover { background: #1e2329; border-color: #4a525c; color: var(--ink); text-decoration: none; }
 .conversation-search { border-radius: 16px; }
 .message-search-result { border-radius: 8px; }
 .message-search-result span {
@@ -1499,7 +1506,7 @@ body[data-reading-code-wrap="true"] .tool-output pre { white-space: pre-wrap; ov
   display: block; min-height: 44px; overflow: hidden; text-overflow: ellipsis; white-space: nowrap;
 }
 @media (pointer: coarse) {
-  .composer .action-menu button, .reply-copy { min-height: 44px; }
+  .composer .action-menu button, .reply-copy, .reply-nav { min-height: 38px; }
 }
 
 /* Keep reader actions floating above the composer so toggling them never shifts the input box. */
@@ -1565,7 +1572,7 @@ body[data-reading-code-wrap="true"] .tool-output pre { white-space: pre-wrap; ov
   .composer .composer-bottom { order: 3; align-self: flex-end; }
   .composer :is(.command-trigger,.composer-voice,.primary) { flex: none; width: 44px; height: 44px; min-height: 44px; }
   .composer .composer-voice { align-self: flex-end; }
-  .reader-actions button { min-height: 44px; }
+  .reader-actions button { min-height: 36px; padding: 5px 11px; font-size: .78rem; white-space: nowrap; }
 }
 
 .first-message { width: min(100%, 38rem); margin: auto; padding: 1.5rem .5rem; text-align: center; }
@@ -1823,7 +1830,7 @@ body[data-reading-size="large"] #transcript-entries > .message .message-body { f
 #transcript-entries > :is(.user,.assistant,.native) .message-body :not(pre) > code { color: var(--text); background: var(--soft); border-radius: 3px; }
 #transcript-entries > :is(.user,.assistant,.native) .message-body a { color: var(--action); }
 #transcript-entries > :is(.user,.assistant,.native) .message-body blockquote { color: var(--text); background: var(--soft); border-color: var(--secondary); }
-.reply-copy { min-height: 44px; padding: 8px 0; font-size: .75rem; color: var(--secondary); }
+.reply-copy, .reply-nav { min-height: 34px; padding: 5px 11px; font-size: .76rem; color: #c7ced7; }
 #transcript-entries .message.search-target { background: var(--tint); }
 .history-loading, .load-history { color: var(--secondary); }
 .load-history:hover { color: var(--text); background: var(--soft); }
