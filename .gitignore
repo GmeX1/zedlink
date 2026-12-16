@@ -42,3 +42,4 @@ DerivedData/
 /android/.kotlin/
 
 /.local/android-toolchain/
+.wrangler/

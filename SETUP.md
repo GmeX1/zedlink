@@ -125,8 +125,12 @@ When `ZEDLINK_LAN_PORT` is set (enabled by default at `5791` in `zedlink-ctl` / 
 ### Android build flavors (`fcm` vs `foss`)
 
 - **FCM flavor (`assembleFcmDebug` / `assembleFcmRelease`):** native background push via Firebase Cloud Messaging HTTP v1 (zero background service / battery drain).
-  1. Create a Firebase project in Firebase Console and register Android app `dev.zedlink.app`.
-  2. Download `google-services.json` and place it at `android/app/src/fcm/google-services.json` (gitignored), then rebuild the `fcm` APK.
-  3. In Firebase Console → **Project Settings → Service accounts → Generate new private key**, download the JSON and save it on the gateway host as `~/.local/state/zedlink/fcm-service-account.json` (`chmod 600`) or pass its path in `ZEDLINK_FCM_SERVICE_ACCOUNT`, then restart `zedlink-gateway`.
-  4. In the Android app, go to **Settings → Notifications → Enable FCM push**.
+  - **Recommended (Cloudflare Worker Push Relay — zero Firebase setup for end users):**
+    - Deploy the stateless relay in `tools/fcm-relay/` (`bash tools/fcm-relay/deploy.sh ~/.local/state/zedlink/fcm-service-account.json` or paste `tools/fcm-relay/worker.js` in Cloudflare Dashboard and add `FCM_PROJECT_ID`, `FCM_CLIENT_EMAIL`, `FCM_PRIVATE_KEY` as encrypted secrets).
+    - Point `zedlink-gateway` to the relay via `ZEDLINK_FCM_RELAY_URL="https://<your-worker>.workers.dev/v1/push"` (or bake it in at build time via `ZEDLINK_DEFAULT_FCM_RELAY_URL=...`; users can opt out with `ZEDLINK_FCM_RELAY_URL=off`).
+    - The relay only accepts an allowlisted event enum (`approval`, `input`, `completed`, `failed`, ...) — no chat text ever leaves your workstation.
+  - **Direct self-hosted FCM (no relay):**
+    1. Create a Firebase project in Firebase Console and register Android app `dev.zedlink.app`.
+    2. Download `google-services.json` and place it at `android/app/src/fcm/google-services.json` (gitignored), then rebuild the `fcm` APK.
+    3. In Firebase Console → **Project Settings → Service accounts → Generate new private key**, download the JSON and save it on the gateway host as `~/.local/state/zedlink/fcm-service-account.json` (`chmod 600`) or pass its path in `ZEDLINK_FCM_SERVICE_ACCOUNT`, then restart `zedlink-gateway`.
 - **FOSS flavor (`assembleFossDebug` / `assembleFossRelease`):** zero Google / Firebase SDK dependencies.

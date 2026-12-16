@@ -1,0 +1,12 @@
+name = "zedlink-fcm-relay"
+main = "worker.js"
+compatibility_date = "2026-01-01"
+workers_dev = true
+
+# Never put Firebase credentials in this file.
+# Set them as encrypted Cloudflare Worker secrets:
+#   wrangler secret put FCM_PROJECT_ID
+#   wrangler secret put FCM_CLIENT_EMAIL
+#   wrangler secret put FCM_PRIVATE_KEY
+# Optional (for a private relay):
+#   wrangler secret put RELAY_SHARED_SECRET

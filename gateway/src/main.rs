@@ -105,12 +105,24 @@ struct ApnsProvider {
     key_pem: String,
     client: HttpClient,
 }
-struct FcmProvider {
+const DEFAULT_FCM_RELAY_URL: Option<&str> =
+    Some("https://zedlink-fcm-relay.ananimka27.workers.dev/v1/push");
+
+enum FcmProvider {
+    Direct(FcmDirectProvider),
+    Relay(FcmRelayProvider),
+}
+struct FcmDirectProvider {
     project_id: String,
     client_email: String,
     private_key_pem: String,
     token_uri: String,
     cached_token: Mutex<Option<(String, Instant)>>,
+    client: HttpClient,
+}
+struct FcmRelayProvider {
+    url: String,
+    shared_secret: Option<String>,
     client: HttpClient,
 }
 #[derive(Clone)]
@@ -1301,25 +1313,85 @@ fn valid_fcm_token(token: &str) -> bool {
             .all(|b| b.is_ascii_graphic() && !b.is_ascii_whitespace())
 }
 
+fn fcm_event_code(body: &str) -> &'static str {
+    match body {
+        "A Zed Agent session needs your approval." => "approval",
+        "A Zed Agent session needs your input." => "input",
+        "A Zed Agent session completed." => "completed",
+        "A Zed Agent session failed." => "failed",
+        "A Zed Agent session was cancelled." => "cancelled",
+        "A Zed Agent session reached its turn request limit." => "max_turn_requests",
+        "A Zed Agent session reached its output limit." => "max_tokens",
+        "A Zed Agent request was refused." => "refusal",
+        "A Zed Agent session stopped with an error." => "error",
+        "A Zed Agent session stopped. Open it to review the result."
+        | "A Zed Agent session stopped. Open it to review the reason." => "stopped",
+        "Native push is ready for this device." => "test",
+        _ => "status",
+    }
+}
+
+fn parse_fcm_relay_url(raw: &str) -> Result<Option<String>> {
+    let trimmed = raw.trim();
+    if trimmed.is_empty()
+        || trimmed.eq_ignore_ascii_case("off")
+        || trimmed.eq_ignore_ascii_case("none")
+        || trimmed.eq_ignore_ascii_case("disabled")
+    {
+        return Ok(None);
+    }
+    let mut parsed = url::Url::parse(trimmed).context("invalid ZEDLINK_FCM_RELAY_URL")?;
+    if parsed.scheme() != "https"
+        || !parsed.username().is_empty()
+        || parsed.password().is_some()
+        || parsed.host_str().is_none()
+        || parsed.query().is_some()
+        || parsed.fragment().is_some()
+    {
+        bail!("ZEDLINK_FCM_RELAY_URL must be an HTTPS URL without credentials or query");
+    }
+    if parsed.path().is_empty() || parsed.path() == "/" {
+        parsed.set_path("/v1/push");
+    }
+    Ok(Some(parsed.to_string()))
+}
+
 impl FcmProvider {
-    fn from_environment_or_dir(directory: &Path) -> Result<Option<Self>> {
-        let path = match std::env::var("ZEDLINK_FCM_SERVICE_ACCOUNT") {
-            Ok(raw) if !raw.trim().is_empty() => PathBuf::from(raw.trim()),
-            Ok(_) | Err(std::env::VarError::NotPresent) => {
-                let candidate = directory.join("fcm-service-account.json");
-                if !candidate.exists() {
-                    return Ok(None);
-                }
-                candidate
-            }
-            Err(_) => bail!("invalid ZEDLINK_FCM_SERVICE_ACCOUNT path"),
+    fn mode_name(&self) -> &'static str {
+        match self {
+            Self::Direct(_) => "direct",
+            Self::Relay(_) => "relay",
+        }
+    }
+
+    fn build_relay(raw_url: &str) -> Result<Option<Self>> {
+        let Some(url) = parse_fcm_relay_url(raw_url)? else {
+            return Ok(None);
         };
-        let metadata = fs::metadata(&path).context("FCM service account file unavailable")?;
+        let shared_secret = match std::env::var("ZEDLINK_FCM_RELAY_KEY") {
+            Ok(raw) if !raw.trim().is_empty() => Some(raw.trim().to_owned()),
+            Ok(_) | Err(std::env::VarError::NotPresent) => None,
+            Err(_) => bail!("invalid ZEDLINK_FCM_RELAY_KEY"),
+        };
+        let client = HttpClient::builder()
+            .timeout(PUSH_TIMEOUT)
+            .redirect_policy(RedirectPolicy::None)
+            .build()
+            .context("FCM relay HTTP client unavailable")?;
+        Ok(Some(Self::Relay(FcmRelayProvider {
+            url,
+            shared_secret,
+            client,
+        })))
+    }
+
+    fn load_direct(path: &Path) -> Result<Self> {
+        let metadata = fs::metadata(path).context("FCM service account file unavailable")?;
         if !is_private_file_metadata(&metadata) {
             bail!("FCM service account file must be mode 0600 or stricter");
         }
         let parsed: FcmServiceAccountFile =
-            serde_json::from_slice(&fs::read(&path).context("FCM service account file unreadable")?)
+            serde_json::from_slice(&fs::read(path).context("FCM service account file unreadable")?)
                 .context("invalid FCM service account JSON")?;
         if parsed.project_id.trim().is_empty()
             || !parsed
@@ -1340,7 +1412,7 @@ impl FcmProvider {
             .redirect_policy(RedirectPolicy::None)
             .build()
             .context("FCM HTTP client unavailable")?;
-        Ok(Some(Self {
+        Ok(Self::Direct(FcmDirectProvider {
             project_id: parsed.project_id,
             client_email: parsed.client_email,
             private_key_pem: parsed.private_key,
@@ -1350,6 +1422,106 @@ impl FcmProvider {
         }))
     }
 
+    fn from_environment_or_dir(directory: &Path) -> Result<Option<Self>> {
+        match std::env::var("ZEDLINK_FCM_SERVICE_ACCOUNT") {
+            Ok(raw) if !raw.trim().is_empty() => {
+                return Ok(Some(Self::load_direct(Path::new(raw.trim()))?));
+            }
+            Ok(_) | Err(std::env::VarError::NotPresent) => {}
+            Err(_) => bail!("invalid ZEDLINK_FCM_SERVICE_ACCOUNT path"),
+        }
+        match std::env::var("ZEDLINK_FCM_RELAY_URL") {
+            Ok(raw) => return Self::build_relay(&raw),
+            Err(std::env::VarError::NotPresent) => {}
+            Err(_) => bail!("invalid ZEDLINK_FCM_RELAY_URL"),
+        }
+        let candidate = directory.join("fcm-service-account.json");
+        if candidate.exists() {
+            return Ok(Some(Self::load_direct(&candidate)?));
+        }
+        if let Some(default_url) = option_env!("ZEDLINK_DEFAULT_FCM_RELAY_URL").or(DEFAULT_FCM_RELAY_URL) {
+            return Self::build_relay(default_url);
+        }
+        Ok(None)
+    }
+
+    async fn send(
+        &self,
+        registration: &FcmDevice,
+        body: &str,
+        gateway_id: &str,
+        target_id: Option<&str>,
+        thread_id: Option<&str>,
+    ) -> PushOutcome {
+        match self {
+            Self::Direct(direct) => {
+                direct
+                    .send(registration, body, gateway_id, target_id, thread_id)
+                    .await
+            }
+            Self::Relay(relay) => {
+                relay
+                    .send(registration, body, gateway_id, target_id, thread_id)
+                    .await
+            }
+        }
+    }
+}
+
+impl FcmRelayProvider {
+    async fn send(
+        &self,
+        registration: &FcmDevice,
+        body: &str,
+        gateway_id: &str,
+        target_id: Option<&str>,
+        thread_id: Option<&str>,
+    ) -> PushOutcome {
+        if !valid_fcm_token(&registration.token) {
+            return PushOutcome::Failed;
+        }
+        let mut payload = serde_json::Map::new();
+        payload.insert("token".into(), json!(registration.token));
+        payload.insert("event".into(), json!(fcm_event_code(body)));
+        payload.insert("gateway_id".into(), json!(gateway_id));
+        if let Some(target_id) = target_id {
+            payload.insert("target_id".into(), json!(target_id));
+        }
+        if let Some(thread_id) = thread_id {
+            payload.insert("thread_id".into(), json!(thread_id));
+        }
+        let Ok(encoded) = serde_json::to_vec(&Value::Object(payload)) else {
+            return PushOutcome::Failed;
+        };
+        let mut builder = isahc::Request::post(&self.url)
+            .header("content-type", "application/json");
+        if let Some(secret) = &self.shared_secret {
+            builder = builder.header("authorization", format!("Bearer {secret}"));
+        }
+        let Ok(request) = builder.body(encoded) else {
+            return PushOutcome::Failed;
+        };
+        match tokio::time::timeout(PUSH_TIMEOUT, self.client.send_async(request)).await {
+            Ok(Ok(mut response)) => {
+                let status = response.status().as_u16();
+                if (200..300).contains(&status) {
+                    return PushOutcome::Sent;
+                }
+                if status == 410 {
+                    return PushOutcome::Stale;
+                }
+                let text = response.text().await.unwrap_or_default();
+                if text.contains("UNREGISTERED") {
+                    return PushOutcome::Stale;
+                }
+                PushOutcome::Failed
+            }
+            _ => PushOutcome::Failed,
+        }
+    }
+}
+
+impl FcmDirectProvider {
     async fn access_token(&self) -> Result<String> {
         {
             let guard = self.cached_token.lock().await;
@@ -1590,6 +1762,9 @@ impl Gateway {
         VapidSignatureBuilder::from_base64_no_sub(&persisted.vapid_private_key)
             .context("invalid saved Web Push key")?;
         let fcm = FcmProvider::from_environment_or_dir(&directory)?;
+        if let Some(ref provider) = fcm {
+            eprintln!("ZedLink FCM notifications enabled (mode: {})", provider.mode_name());
+        }
         let (pairing_updates, _) = broadcast::channel(16);
         Ok(Self(Arc::new(Inner {
             directory,
@@ -2754,9 +2929,15 @@ async fn fcm_status(State(state): State<Gateway>, headers: HeaderMap) -> impl In
         .fcm_devices
         .iter()
         .any(|record| record.device_id == device_id);
+    let fcm_mode = state
+        .0
+        .fcm
+        .as_ref()
+        .map(FcmProvider::mode_name)
+        .unwrap_or("none");
     (
         StatusCode::OK,
-        Json(json!({"supported": state.0.fcm.is_some(), "enabled": enabled})),
+        Json(json!({"supported": state.0.fcm.is_some(), "enabled": enabled, "mode": fcm_mode})),
     )
 }
 
@@ -3728,5 +3909,30 @@ mod tests {
         assert!(valid_fcm_token("fcm_token_example_0123456789:APA91bExampleToken"));
         assert!(!valid_fcm_token("short"));
         assert!(!valid_fcm_token("contains whitespace token 1234567890"));
+    }
+
+    #[test]
+    fn parses_fcm_relay_urls_and_event_codes() {
+        assert_eq!(parse_fcm_relay_url("off").unwrap(), None);
+        assert_eq!(parse_fcm_relay_url("NONE").unwrap(), None);
+        assert_eq!(parse_fcm_relay_url("  ").unwrap(), None);
+        assert_eq!(
+            parse_fcm_relay_url("https://relay.example.workers.dev").unwrap().as_deref(),
+            Some("https://relay.example.workers.dev/v1/push")
+        );
+        assert_eq!(
+            parse_fcm_relay_url("https://relay.example.workers.dev/v1/push").unwrap().as_deref(),
+            Some("https://relay.example.workers.dev/v1/push")
+        );
+        assert!(parse_fcm_relay_url("http://relay.example.workers.dev/v1/push").is_err());
+        assert!(parse_fcm_relay_url("https://user:pass@relay.example.workers.dev/v1/push").is_err());
+        assert!(parse_fcm_relay_url("https://relay.example.workers.dev/v1/push?foo=bar").is_err());
+
+        assert_eq!(fcm_event_code("A Zed Agent session needs your approval."), "approval");
+        assert_eq!(fcm_event_code("A Zed Agent session needs your input."), "input");
+        assert_eq!(fcm_event_code("A Zed Agent session completed."), "completed");
+        assert_eq!(fcm_event_code("A Zed Agent session failed."), "failed");
+        assert_eq!(fcm_event_code("Native push is ready for this device."), "test");
+        assert_eq!(fcm_event_code("Something unexpected"), "status");
     }
 }
