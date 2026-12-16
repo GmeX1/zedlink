@@ -14,10 +14,14 @@ GW_BIN="${ZEDLINK_GATEWAY_BIN:-$HOME/.local/lib/zedlink/zedlink-gateway}"
 STATE_DIR="${ZEDLINK_STATE_DIR:-${XDG_STATE_HOME:-$HOME/.local/state}/zedlink}"
 PROBE_SOCK="${ZEDLINK_PROBE_SOCK:-$STATE_DIR/probe/zedlink.sock}"
 LISTEN_ADDR="${ZEDLINK_LISTEN_ADDR:-127.0.0.1:5790}"
+LAN_PORT="${ZEDLINK_LAN_PORT:-5791}"
 PUBLIC_URL="${ZEDLINK_PUBLIC_URL:-}"
 EXPOSURE="${ZEDLINK_EXPOSURE:-tailscale-funnel}"
+ZROK_BIN="${ZEDLINK_ZROK_BIN:-$(command -v zrok2 2>/dev/null || command -v zrok 2>/dev/null || printf '%s' "$HOME/.local/bin/zrok2")}"
+ZROK_NAME="${ZEDLINK_ZROK_NAME:-}"
 UNIT_DIR="${XDG_CONFIG_HOME:-$HOME/.config}/systemd/user"
 UNIT_FILE="$UNIT_DIR/zedlink-gateway.service"
+ZROK_UNIT_FILE="$UNIT_DIR/zedlink-zrok.service"
 LOG_FILE="$STATE_DIR/zedlink-ctl.log"
 
 mkdir -p "$STATE_DIR" "$UNIT_DIR"
@@ -39,9 +43,44 @@ After=network-online.target
 
 [Service]
 Type=simple
+Environment=ZEDLINK_LAN_PORT=$LAN_PORT
 ExecStart=$GW_BIN serve-loopback $LISTEN_ADDR $PUBLIC_URL $PROBE_SOCK $STATE_DIR
 Restart=always
 RestartSec=2
+
+[Install]
+WantedBy=default.target
+EOF
+  systemctl --user daemon-reload
+}
+
+ensure_zrok_unit() {
+  if [[ "$EXPOSURE" != "zrok" ]]; then
+    return 0
+  fi
+  if [[ -z "$ZROK_BIN" || ! -x "$ZROK_BIN" ]]; then
+    printf 'ERROR: zrok2 binary not found (%s). Install zrok2 into ~/.local/bin/zrok2.\n' "${ZROK_BIN:-<unset>}" >&2
+    return 1
+  fi
+  if [[ -z "$ZROK_NAME" ]]; then
+    printf 'ERROR: ZEDLINK_ZROK_NAME is not configured in %s.\n' "$RUNTIME_ENV" >&2
+    return 1
+  fi
+  local name_sel="$ZROK_NAME"
+  if [[ "$name_sel" != *:* ]]; then
+    name_sel="public:$name_sel"
+  fi
+  cat > "$ZROK_UNIT_FILE" <<EOF
+[Unit]
+Description=ZedLink zrok2 Public Tunnel ($name_sel)
+After=network-online.target zedlink-gateway.service
+Wants=zedlink-gateway.service
+
+[Service]
+Type=simple
+ExecStart=$ZROK_BIN share public --headless -n $name_sel http://$LISTEN_ADDR
+Restart=always
+RestartSec=3
 
 [Install]
 WantedBy=default.target
@@ -53,9 +92,17 @@ start_gateway() {
   ensure_gateway_unit
   systemctl --user enable --now zedlink-gateway.service
   wait_gateway_up
+  if [[ "$EXPOSURE" == "zrok" ]]; then
+    ensure_zrok_unit
+    systemctl --user enable --now zedlink-zrok.service
+    log "zedlink-zrok.service enabled and started ($PUBLIC_URL)"
+  fi
 }
 
 stop_gateway() {
+  if systemctl --user is-active --quiet zedlink-zrok.service 2>/dev/null; then
+    systemctl --user stop zedlink-zrok.service || true
+  fi
   if systemctl --user is-active --quiet zedlink-gateway.service; then
     systemctl --user stop zedlink-gateway.service || true
   fi
@@ -82,10 +129,17 @@ wait_gateway_up() {
 restart_gateway() {
   log "Restarting zedlink-gateway..."
   ensure_gateway_unit
+  if [[ "$EXPOSURE" == "zrok" ]]; then
+    ensure_zrok_unit
+  fi
   stop_gateway
   sleep 0.2
   systemctl --user enable --now zedlink-gateway.service
   wait_gateway_up
+  if [[ "$EXPOSURE" == "zrok" ]]; then
+    systemctl --user enable --now zedlink-zrok.service
+    log "zedlink-zrok.service is UP ($PUBLIC_URL)"
+  fi
 }
 
 run_zed_restart_worker() {
@@ -173,12 +227,13 @@ url = (sys.argv[2] or "").rstrip("/")
 info = json.loads(sys.argv[3] or "{}")
 code = data.get("code", "")
 gateway_id = info.get("gateway_id") or data.get("gateway_id", "")
-pair_url = f"{url}/#pair={code}&gateway={gateway_id}" if url and code and gateway_id else url
+pair_url = f"{url}/#v=1&gateway={gateway_id}&pair={code}" if url and code and gateway_id else url
 formatted = f"{code[:5]} {code[5:]}" if len(code) == 10 else code
 print("\n=== ZedLink Pair a Device ===")
 print(f"URL:        {url or '(not set)'}")
 print(f"Gateway ID: {gateway_id}")
 print(f"Pair code:  {formatted}  (valid for 5 minutes, single-use)")
+print(f"Pair link:  {pair_url}")
 print("")
 if pair_url and shutil.which("qrencode"):
     subprocess.run(["qrencode", "-t", "ANSIUTF8", "-m", "2", pair_url], check=False)
@@ -231,12 +286,30 @@ show_status() {
     echo ""
     echo "=== Tailscale Funnel ==="
     tailscale funnel status 2>&1 | head -n 12 || true
+  elif [[ "$EXPOSURE" == "zrok" ]]; then
+    echo ""
+    echo "=== zrok2 Tunnel (systemd --user) ==="
+    echo "Zrok binary:  $ZROK_BIN"
+    echo "Zrok name:    ${ZROK_NAME:-<unset>}"
+    systemctl --user is-active zedlink-zrok.service || true
+    if [[ -n "$PUBLIC_URL" ]]; then
+      if curl -fsS --max-time 6 -H 'skip_zrok_interstitial: true' "$PUBLIC_URL/v1/gateway" >/dev/null 2>&1; then
+        echo "Public check: OK ($PUBLIC_URL/v1/gateway)"
+      else
+        echo "Public check: UNREACHABLE ($PUBLIC_URL/v1/gateway)"
+      fi
+    fi
   fi
 }
 
 show_logs() {
   echo "=== zedlink-gateway.service (last 40 lines) ==="
   journalctl --user -u zedlink-gateway.service -n 40 --no-pager || true
+  if [[ "$EXPOSURE" == "zrok" || -f "$ZROK_UNIT_FILE" ]]; then
+    echo ""
+    echo "=== zedlink-zrok.service (last 25 lines) ==="
+    journalctl --user -u zedlink-zrok.service -n 25 --no-pager || true
+  fi
   if [[ -f "$LOG_FILE" ]]; then
     echo ""
     echo "=== $LOG_FILE (last 20 lines) ==="
@@ -245,9 +318,10 @@ show_logs() {
 }
 
 uninstall_linux() {
-  echo "Stopping and disabling zedlink-gateway.service..."
+  echo "Stopping and disabling ZedLink systemd services..."
+  systemctl --user disable --now zedlink-zrok.service 2>/dev/null || true
   systemctl --user disable --now zedlink-gateway.service 2>/dev/null || true
-  rm -f "$UNIT_FILE"
+  rm -f "$ZROK_UNIT_FILE" "$UNIT_FILE"
   systemctl --user daemon-reload 2>/dev/null || true
   rm -f "${XDG_DATA_HOME:-$HOME/.local/share}/applications/zedlink.desktop"
   rm -f "${XDG_DATA_HOME:-$HOME/.local/share}/applications/zedlink-patched-zed.desktop"

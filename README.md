@@ -6,17 +6,18 @@ Continue a desktop Zed Agent conversation from a browser or phone. Expose a thre
 
 ## About this fork (`GmeX1/zedlink`)
 
-This is a maintained fork of [`tjnull/zedlink`](https://github.com/tjnull/zedlink) focused on **Zed `v1.32.0`**, **external ACP agents** (e.g. Google Antigravity, Codex, Claude Code), and a smooth **mobile PWA + Web Push** workflow.
+This is a maintained fork of [`tjnull/zedlink`](https://github.com/tjnull/zedlink) focused on **Zed `v1.32.0`**, **external ACP agents** (e.g. Google Antigravity, Codex, Claude Code), a **native Android app with Direct LAN / Hotspot + FCM**, and a smooth **mobile PWA + Web Push** workflow.
 
 ### Key differences from upstream
 
 - **Zed `v1.32.0` rebase:** bridge patch rebased cleanly onto Zed `v1.32.0` (`53049128656d`) with `MultiWorkspace` active-window ranking.
+- **Native Android app (`foss` & `fcm` flavors):** full feature parity with the fork PWA — Direct LAN / Phone Hotspot over pinned TLS + mDNS (`_zedlink._tcp`, zero manual CA certificate installation) with automatic failover to remote HTTPS, optional **Firebase Cloud Messaging (FCM HTTP v1)** background push (`fcm` flavor) or zero-Google **`foss` flavor**, multi-workspace badges & picker, all-projects history, ACP settings & thinking-level display (`Gemini 4 Neon High`, etc.), two-way draft sync, clickable Markdown links, copyable code blocks, and native Gboard/IME + Back-gesture navigation.
 - **Zero-friction multi-workspace & auto-expose:** optional `zedlink.auto_expose`, `allow_all_workspaces` / `allowed_project_roots`, project badges on sessions, and a project selector when creating new chats.
-- **Full chat history across all projects:** browse and reopen closed Zed conversations from the PWA **History** view — including chats from closed projects, loaded cleanly in the background (`OpenMode::Add`) without stealing desktop focus.
-- **External ACP agent controls:** read and update ACP `config_options` (model, thinking/reasoning effort, mode) and `session_modes` directly from the PWA, with active model display in the header and full question/answer rendering for `ask_question` / elicitations.
-- **Two-way draft sync:** debounced synchronization between desktop Zed's `MessageEditor` and the PWA input box with active-typing conflict protection and automatic clear on send.
+- **Full chat history across all projects:** browse and reopen closed Zed conversations from **History** — including chats from closed projects, loaded cleanly in the background (`OpenMode::Add`) without stealing desktop focus.
+- **External ACP agent controls:** read and update ACP `config_options` (model, thinking/reasoning effort, mode) and `session_modes` directly from mobile, with active model & thinking level display and full question/answer rendering for `ask_question` / elicitations.
+- **Two-way draft sync:** debounced synchronization between desktop Zed's `MessageEditor` and the mobile input box with active-typing conflict protection and automatic clear on send.
 - **Mobile PWA polish:** official Zed SVG icons (`Copy`, `Scroll to User Message`, `Scroll to Top`, `Queue message`, `Stop`), distinct user message bubbles, a dedicated **Queue** button while an agent is running, two-tap **Stop** confirmation, relative last-activity timestamps, dismissible auto-clearing network notices, and smoother mobile scrolling.
-- **Tunnel-agnostic `serve-loopback` & installers:** loopback HTTP listener (`serve-loopback`) for **Tailscale Funnel**, **Cloudflare Tunnel**, or your own VPS reverse proxy (`Caddy` / `Nginx`), plus end-to-end installers for **Linux** (`tools/setup_linux.sh`, `zedlink-ctl`, `ZedLink` app launcher) and **native Windows** (cross-platform loopback+token bridge, `tools/setup_windows.ps1`, `zedlink-ctl.ps1`).
+- **Tunnel-agnostic `serve-loopback` & installers:** loopback HTTP listener (`serve-loopback`) + Direct LAN TLS (`ZEDLINK_LAN_PORT=5791`) for **Tailscale Funnel**, **`zrok2`**, **Cloudflare Tunnel**, or your own VPS reverse proxy (`Caddy` / `Nginx`), plus end-to-end installers for **Linux** (`tools/setup_linux.sh`, `zedlink-ctl`, `ZedLink` app launcher with multi-window CLI support) and **native Windows** (cross-platform loopback+token bridge, `tools/setup_windows.ps1`, `zedlink-ctl.ps1`).
 
 See **[SETUP.md](SETUP.md)** for Linux and Windows installation instructions.
 

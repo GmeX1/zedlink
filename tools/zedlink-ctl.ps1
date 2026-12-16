@@ -13,6 +13,7 @@ $ErrorActionPreference = "Stop"
 $InstallRoot = Join-Path $env:LOCALAPPDATA "ZedLink"
 $RuntimePath = Join-Path $InstallRoot "runtime.json"
 $TaskName = "ZedLinkGateway"
+$ZrokTaskName = "ZedLinkZrok"
 
 function Load-Runtime {
     if (-not (Test-Path $RuntimePath)) {
@@ -22,6 +23,14 @@ function Load-Runtime {
 }
 
 function Stop-GatewayProcess($cfg) {
+    try {
+        if (Get-ScheduledTask -TaskName $ZrokTaskName -ErrorAction SilentlyContinue) {
+            Stop-ScheduledTask -TaskName $ZrokTaskName -ErrorAction SilentlyContinue | Out-Null
+        }
+    } catch {}
+    if ($cfg.exposure -eq "zrok") {
+        Get-Process -Name "zrok2" -ErrorAction SilentlyContinue | Stop-Process -Force -ErrorAction SilentlyContinue
+    }
     try {
         if (Get-ScheduledTask -TaskName $TaskName -ErrorAction SilentlyContinue) {
             Stop-ScheduledTask -TaskName $TaskName -ErrorAction SilentlyContinue | Out-Null
@@ -39,6 +48,8 @@ function Start-GatewayProcess($cfg) {
     if (-not (Test-Path $cfg.gateway_bin)) {
         throw "Gateway binary not found: $($cfg.gateway_bin)"
     }
+    $lanPort = if ($cfg.PSObject.Properties["lan_port"] -and $cfg.lan_port) { "$($cfg.lan_port)" } else { "5791" }
+    $env:ZEDLINK_LAN_PORT = $lanPort
     $task = Get-ScheduledTask -TaskName $TaskName -ErrorAction SilentlyContinue
     if ($task) {
         Start-ScheduledTask -TaskName $TaskName
@@ -58,6 +69,17 @@ function Start-GatewayProcess($cfg) {
             $resp = Invoke-RestMethod -Uri $healthUrl -TimeoutSec 2
             if ($resp.gateway_id) {
                 Write-Host "zedlink-gateway is UP on http://$($cfg.listen_addr) (public: $($cfg.public_url))"
+                if ($cfg.exposure -eq "zrok") {
+                    $zrokBin = if ($cfg.PSObject.Properties["zrok_bin"]) { $cfg.zrok_bin } else { $null }
+                    $zrokName = if ($cfg.PSObject.Properties["zrok_name"]) { $cfg.zrok_name } else { $null }
+                    $zrokTask = Get-ScheduledTask -TaskName $ZrokTaskName -ErrorAction SilentlyContinue
+                    if ($zrokTask) {
+                        Start-ScheduledTask -TaskName $ZrokTaskName
+                    } elseif ($zrokBin -and $zrokName) {
+                        $nameSel = if ($zrokName -match ":") { $zrokName } else { "public:$zrokName" }
+                        Start-Process -FilePath $zrokBin -ArgumentList @("share", "public", "--headless", "-n", $nameSel, "http://$($cfg.listen_addr)") -WindowStyle Hidden
+                    }
+                }
                 return
             }
         } catch {}
@@ -105,6 +127,21 @@ function Show-Status($cfg) {
         Write-Host ""
         Write-Host "=== Tailscale Funnel ==="
         & tailscale funnel status
+    } elseif ($cfg.exposure -eq "zrok") {
+        Write-Host ""
+        Write-Host "=== zrok2 Tunnel ==="
+        $zProc = @(Get-Process -Name "zrok2","zrok" -ErrorAction SilentlyContinue)
+        if ($zProc) {
+            Write-Host "Process: running (PID $($zProc.Id -join ', '))"
+        } else {
+            Write-Host "Process: NOT running"
+        }
+        try {
+            $pub = Invoke-RestMethod -Uri "$($cfg.public_url)/v1/gateway" -Headers @{ "skip_zrok_interstitial" = "true" } -TimeoutSec 6
+            Write-Host "Public:  OK ($($cfg.public_url)/v1/gateway, gateway_id=$($pub.gateway_id))"
+        } catch {
+            Write-Host "Public:  UNREACHABLE ($($cfg.public_url)/v1/gateway)"
+        }
     }
 }
 
@@ -118,13 +155,16 @@ function Invoke-Pair($cfg) {
     } catch {}
     $code = "$($pair.code)"
     $formatted = if ($code.Length -eq 10) { "$($code.Substring(0,5)) $($code.Substring(5,5))" } else { $code }
+    $baseUrl = "$($cfg.public_url)".TrimEnd("/")
+    $pairUrl = if ($baseUrl -and $code -and $gatewayId) { "$baseUrl/#v=1&gateway=$gatewayId&pair=$code" } else { $baseUrl }
     Write-Host ""
     Write-Host "=== ZedLink Pair a Device ==="
     Write-Host "URL:        $($cfg.public_url)"
     Write-Host "Gateway ID: $gatewayId"
     Write-Host "Pair code:  $formatted  (valid for 5 minutes, single-use)"
+    Write-Host "Pair link:  $pairUrl"
     Write-Host ""
-    Write-Host "On your phone: open $($cfg.public_url), install as Home Screen app, and enter the code above."
+    Write-Host "On your phone: paste Pair link in ZedLink Android app or open URL in browser."
 }
 
 function Restart-PatchedZed($cfg, $delaySec) {
@@ -143,6 +183,7 @@ function Uninstall-ZedLink {
     if (Test-Path $RuntimePath) { $cfg = Load-Runtime }
     if ($cfg) { Stop-GatewayProcess $cfg }
     try {
+        Unregister-ScheduledTask -TaskName $ZrokTaskName -Confirm:$false -ErrorAction SilentlyContinue
         Unregister-ScheduledTask -TaskName $TaskName -Confirm:$false -ErrorAction SilentlyContinue
     } catch {}
     $startMenu = Join-Path $env:APPDATA "Microsoft\Windows\Start Menu\Programs\ZedLink.lnk"

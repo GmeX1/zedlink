@@ -7,10 +7,11 @@ param(
     [string]$Release = "latest",
     [string]$Repo = "GmeX1/zedlink",
 
-    [ValidateSet("", "tailscale-funnel", "cloudflare", "custom-proxy")]
+    [ValidateSet("", "tailscale-funnel", "zrok", "cloudflare", "custom-proxy")]
     [string]$Exposure = "",
 
     [string]$PublicUrl = "",
+    [string]$ZrokName = "",
     [string]$ListenAddr = "127.0.0.1:5790",
     [ValidateSet("all", "list")]
     [string]$Workspaces = "all",
@@ -33,6 +34,7 @@ $ProbeDir = Join-Path $StateDir "probe"
 $ProbeSock = Join-Path $ProbeDir "zedlink.sock"
 $RuntimePath = Join-Path $InstallRoot "runtime.json"
 $TaskName = "ZedLinkGateway"
+$ZrokTaskName = "ZedLinkZrok"
 
 function Prompt-Text($Label, $DefaultValue) {
     if ($Yes) { return $DefaultValue }
@@ -93,8 +95,14 @@ function Download-ReleaseZip {
         $sumsFile = Join-Path $tmp "SHA256SUMS"
         Write-Host "Downloading $baseUrl/zedlink-windows-x86_64.zip ..."
         Invoke-WebRequest -Uri "$baseUrl/zedlink-windows-x86_64.zip" -OutFile $zipFile -UseBasicParsing
+        $sumsDownloaded = $false
         try {
             Invoke-WebRequest -Uri "$baseUrl/SHA256SUMS" -OutFile $sumsFile -UseBasicParsing
+            $sumsDownloaded = $true
+        } catch {
+            Write-Warning "Could not download SHA256SUMS ($($_.Exception.Message)); continuing without checksum verification."
+        }
+        if ($sumsDownloaded) {
             $expectedLine = Get-Content $sumsFile | Where-Object { $_ -match "zedlink-windows-x86_64\.zip" } | Select-Object -First 1
             if ($expectedLine) {
                 $expectedHash = ($expectedLine -split "\s+")[0].ToLower()
@@ -104,8 +112,6 @@ function Download-ReleaseZip {
                 }
                 Write-Host "SHA256 verified OK."
             }
-        } catch {
-            Write-Warning "Could not verify SHA256SUMS ($($_.Exception.Message)); continuing."
         }
         Install-FromZip $zipFile
     } finally {
@@ -184,22 +190,25 @@ if (-not $Exposure) {
         $Exposure = "tailscale-funnel"
     } else {
         Write-Host "Select remote access mode for your phone:"
-        Write-Host "  1) tailscale-funnel  — Automatic HTTPS via Tailscale Funnel (recommended)"
-        Write-Host "  2) cloudflare        — Cloudflare Tunnel (cloudflared) in front of loopback"
-        Write-Host "  3) custom-proxy      — Your own VPS / Caddy / Nginx / frp / autossh"
-        $choice = Prompt-Text "Choose exposure mode (1-3)" "1"
+        Write-Host "  1) tailscale-funnel  — Automatic HTTPS via Tailscale Funnel"
+        Write-Host "  2) zrok              — Open-source zrok2 tunnel (free permanent HTTPS, VPN-friendly)"
+        Write-Host "  3) cloudflare        — Cloudflare Tunnel (cloudflared) in front of loopback"
+        Write-Host "  4) custom-proxy      — Your own VPS / Caddy / Nginx / frp / autossh"
+        $choice = Prompt-Text "Choose exposure mode (1-4)" "1"
         $Exposure = switch ($choice) {
-            "2" { "cloudflare" }
-            "3" { "custom-proxy" }
+            "2" { "zrok" }
+            "3" { "cloudflare" }
+            "4" { "custom-proxy" }
             default { "tailscale-funnel" }
         }
     }
 }
 
+$ZrokBin = ""
 if ($Exposure -eq "tailscale-funnel") {
     if (-not $PublicUrl) {
         if (-not (Get-Command tailscale -ErrorAction SilentlyContinue)) {
-            throw "tailscale.exe not found. Install Tailscale for Windows or choose -Exposure cloudflare / custom-proxy."
+            throw "tailscale.exe not found. Install Tailscale for Windows or choose -Exposure zrok / cloudflare / custom-proxy."
         }
         $ts = (& tailscale status --json) | ConvertFrom-Json
         $dns = ($ts.Self.DNSName).TrimEnd(".")
@@ -209,6 +218,30 @@ if ($Exposure -eq "tailscale-funnel") {
     if (-not $NoRestart) {
         Write-Host "Configuring Tailscale Funnel -> http://$ListenAddr ..."
         & tailscale funnel --bg "http://$ListenAddr"
+    }
+} elseif ($Exposure -eq "zrok") {
+    $zrokCmd = Get-Command zrok2 -ErrorAction SilentlyContinue
+    if (-not $zrokCmd) { $zrokCmd = Get-Command zrok -ErrorAction SilentlyContinue }
+    if (-not $zrokCmd) {
+        throw "zrok2.exe not found. Download zrok v2 from https://github.com/openziti/zrok/releases, add it to PATH, and run 'zrok2 enable <TOKEN>'."
+    }
+    $ZrokBin = $zrokCmd.Source
+    $statusText = (& $ZrokBin status 2>&1) -join "`n"
+    if ($statusText -notmatch "Account Token") {
+        throw "zrok2 is not enabled yet. Sign up at https://myzrok.io and run: zrok2 enable <ACCOUNT_TOKEN>"
+    }
+    if (-not $ZrokName) {
+        $rand = -join ((97..122) + (48..57) | Get-Random -Count 8 | ForEach-Object { [char]$_ })
+        $ZrokName = Prompt-Text "Enter reserved zrok2 name (subdomain under .shares.zrok.io)" "zedlink-$rand"
+    }
+    $zrokPlain = ($ZrokName -split ":")[-1]
+    $existingNames = (& $ZrokBin list names 2>&1) -join "`n"
+    if ($existingNames -notmatch [Regex]::Escape($zrokPlain)) {
+        Write-Host "Reserving permanent zrok2 name '$zrokPlain'..."
+        & $ZrokBin create name $zrokPlain
+    }
+    if (-not $PublicUrl) {
+        $PublicUrl = "https://$zrokPlain.shares.zrok.io"
     }
 } else {
     if (-not $PublicUrl) {
@@ -268,7 +301,7 @@ if ($canWriteSettings) {
     $zedlinkCfg["state_directory"] = $StateDir
     if (-not $zedlinkCfg.ContainsKey("auto_expose")) { $zedlinkCfg["auto_expose"] = $true }
     if (-not $zedlinkCfg.ContainsKey("start_gateway_on_launch")) { $zedlinkCfg["start_gateway_on_launch"] = $false }
-    if ($Workspaces -eq "all") {
+    if ($Workspaces -eq "all" -and [string]::IsNullOrWhiteSpace($AllowedRoots)) {
         $zedlinkCfg["allow_all_workspaces"] = $true
     } else {
         $zedlinkCfg["allow_all_workspaces"] = $false
@@ -283,14 +316,18 @@ if ($canWriteSettings) {
 }
 
 # --- Save runtime.json ---
+$LanPort = 5791
 $runtime = @{
     zed_bin = $ZedBin
     gateway_bin = $GwBin
     state_dir = $StateDir
     probe_sock = $ProbeSock
     listen_addr = $ListenAddr
+    lan_port = $LanPort
     public_url = $PublicUrl
     exposure = $Exposure
+    zrok_bin = $ZrokBin
+    zrok_name = $ZrokName
 }
 $runtime | ConvertTo-Json -Depth 4 | Set-Content -Encoding UTF8 -Path $RuntimePath
 
@@ -310,6 +347,7 @@ foreach ($shortcutPath in @(
 }
 
 # --- Register Scheduled Task for zedlink-gateway.exe ---
+[Environment]::SetEnvironmentVariable("ZEDLINK_LAN_PORT", "$LanPort", "User")
 $gwArgs = "serve-loopback $ListenAddr $PublicUrl `"$ProbeSock`" `"$StateDir`""
 $action = New-ScheduledTaskAction -Execute $GwBin -Argument $gwArgs
 $trigger = New-ScheduledTaskTrigger -AtLogOn -User $env:USERNAME
@@ -319,6 +357,18 @@ try {
     Write-Host "Registered Scheduled Task: $TaskName (starts automatically at logon)"
 } catch {
     Write-Warning "Could not register Scheduled Task ($($_.Exception.Message)); gateway can still be started via zedlink-ctl.ps1."
+}
+
+if ($Exposure -eq "zrok" -and $ZrokBin -and $ZrokName) {
+    $nameSel = if ($ZrokName -match ":") { $ZrokName } else { "public:$ZrokName" }
+    $zrokArgs = "share public --headless -n $nameSel http://$ListenAddr"
+    $zrokAction = New-ScheduledTaskAction -Execute $ZrokBin -Argument $zrokArgs
+    try {
+        Register-ScheduledTask -TaskName $ZrokTaskName -Action $zrokAction -Trigger $trigger -Settings $settings -Description "ZedLink zrok2 Tunnel ($nameSel)" -Force | Out-Null
+        Write-Host "Registered Scheduled Task: $ZrokTaskName (starts automatically at logon)"
+    } catch {
+        Write-Warning "Could not register Scheduled Task $ZrokTaskName ($($_.Exception.Message))."
+    }
 }
 
 if (-not $NoRestart) {

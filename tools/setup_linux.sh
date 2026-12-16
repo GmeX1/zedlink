@@ -12,6 +12,8 @@ INSTALL_DIR="${XDG_DATA_HOME:-$HOME/.local/share}/zedlink/bin"
 IN_PLACE=false
 EXPOSURE=""
 PUBLIC_URL=""
+ZROK_NAME=""
+ZROK_BIN=""
 LISTEN_ADDR="127.0.0.1:5790"
 STATE_DIR="${XDG_STATE_HOME:-$HOME/.local/state}/zedlink"
 CONFIG_DIR="${XDG_CONFIG_HOME:-$HOME/.config}/zedlink"
@@ -35,8 +37,9 @@ Binary source:
   --in-place             Point launcher & service directly at repo target/ binaries
 
 Network exposure:
-  --exposure MODE        tailscale-funnel | cloudflare | custom-proxy | direct-tls
+  --exposure MODE        tailscale-funnel | zrok | cloudflare | custom-proxy | direct-tls
   --public-url URL       Public https:// URL (required for cloudflare/custom-proxy)
+  --zrok-name NAME       Reserved zrok2 public name (optional for --exposure zrok)
   --listen HOST:PORT     Loopback listen address (default: 127.0.0.1:5790)
 
 Zed & workflow options:
@@ -58,6 +61,7 @@ while (($#)); do
     --in-place) IN_PLACE=true ;;
     --exposure) shift; EXPOSURE="${1:?--exposure requires a mode}" ;;
     --public-url) shift; PUBLIC_URL="${1:?--public-url requires an https:// URL}" ;;
+    --zrok-name) shift; ZROK_NAME="${1:?--zrok-name requires a name}" ;;
     --listen) shift; LISTEN_ADDR="${1:?--listen requires HOST:PORT}" ;;
     --workspaces) shift; WORKSPACES_MODE="${1:?--workspaces requires all or list}" ;;
     --allowed-roots) shift; ALLOWED_ROOTS="${1:?--allowed-roots requires paths}"; WORKSPACES_MODE="list" ;;
@@ -145,12 +149,12 @@ install_from_archive() {
   local archive="$1"
   local tmp_dir
   tmp_dir="$(mktemp -d)"
-  trap 'rm -rf "$tmp_dir"' RETURN
   tar xzf "$archive" -C "$tmp_dir"
   local extracted_zed extracted_gw
   extracted_zed="$(find "$tmp_dir" -type f -name 'zed' | head -n 1)"
   extracted_gw="$(find "$tmp_dir" -type f -name 'zedlink-gateway' | head -n 1)"
   if [[ -z "$extracted_zed" || -z "$extracted_gw" ]]; then
+    rm -rf "$tmp_dir"
     printf 'ERROR: Archive does not contain both zed and zedlink-gateway binaries.\n' >&2
     exit 1
   fi
@@ -160,34 +164,42 @@ install_from_archive() {
   local extracted_icon
   extracted_icon="$(find "$tmp_dir" -type f \( -name 'zedlink-icon.png' -o -name 'icon-512.png' \) | head -n 1 || true)"
   if [[ -n "$extracted_icon" ]]; then
-    ICON_SOURCE="$extracted_icon"
+    install -m 644 "$extracted_icon" "$INSTALL_DIR/zedlink-icon.png"
+    ICON_SOURCE="$INSTALL_DIR/zedlink-icon.png"
   fi
+  rm -rf "$tmp_dir"
   ZED_BIN="$INSTALL_DIR/zed"
   GW_BIN="$INSTALL_DIR/zedlink-gateway"
 }
 
 download_release_archive() {
   command -v curl >/dev/null || { printf 'ERROR: curl is required to download releases.\n' >&2; exit 1; }
-  local tmp_dir
-  tmp_dir="$(mktemp -d)"
-  trap 'rm -rf "$tmp_dir"' RETURN
+  local dl_dir
+  dl_dir="$(mktemp -d)"
   local base_url
   if [[ "$RELEASE_TAG" == "latest" ]]; then
     base_url="https://github.com/$GITHUB_REPO/releases/latest/download"
   else
     base_url="https://github.com/$GITHUB_REPO/releases/download/$RELEASE_TAG"
   fi
-  local archive_file="$tmp_dir/zedlink-linux-x86_64.tar.gz"
-  local sums_file="$tmp_dir/SHA256SUMS"
+  local archive_file="$dl_dir/zedlink-linux-x86_64.tar.gz"
+  local sums_file="$dl_dir/SHA256SUMS"
   printf 'Downloading %s/zedlink-linux-x86_64.tar.gz ...\n' "$base_url"
-  curl -fL --progress-bar "$base_url/zedlink-linux-x86_64.tar.gz" -o "$archive_file"
+  if ! curl -fL --progress-bar "$base_url/zedlink-linux-x86_64.tar.gz" -o "$archive_file"; then
+    rm -rf "$dl_dir"
+    exit 1
+  fi
   if curl -fsSL "$base_url/SHA256SUMS" -o "$sums_file" 2>/dev/null; then
     printf 'Verifying SHA256 checksum...\n'
-    (cd "$tmp_dir" && grep 'zedlink-linux-x86_64.tar.gz' SHA256SUMS | sha256sum -c -)
+    if ! (cd "$dl_dir" && grep 'zedlink-linux-x86_64.tar.gz' SHA256SUMS | sha256sum -c -); then
+      rm -rf "$dl_dir"
+      exit 1
+    fi
   else
     printf 'Warning: SHA256SUMS not found in release; continuing without checksum verification.\n' >&2
   fi
   install_from_archive "$archive_file"
+  rm -rf "$dl_dir"
 }
 
 printf '\n=== ZedLink Linux Setup ===\n'
@@ -263,16 +275,18 @@ if [[ -z "$EXPOSURE" ]]; then
     EXPOSURE="tailscale-funnel"
   else
     printf 'Select remote access mode for your phone:\n'
-    printf '  1) tailscale-funnel  — Automatic HTTPS via Tailscale Funnel (recommended)\n'
-    printf '  2) cloudflare        — Cloudflare Tunnel (cloudflared) in front of loopback\n'
-    printf '  3) custom-proxy      — Your own VPS / Caddy / Nginx / frp / autossh\n'
-    printf '  4) direct-tls        — Private VPN (Tailnet / WireGuard) with direct TLS\n'
-    choice="$(prompt_line 'Choose exposure mode (1-4)' '1')"
+    printf '  1) tailscale-funnel  — Automatic HTTPS via Tailscale Funnel\n'
+    printf '  2) zrok              — Open-source zrok2 tunnel (free permanent HTTPS, VPN-friendly)\n'
+    printf '  3) cloudflare        — Cloudflare Tunnel (cloudflared) in front of loopback\n'
+    printf '  4) custom-proxy      — Your own VPS / Caddy / Nginx / frp / autossh\n'
+    printf '  5) direct-tls        — Private VPN (Tailnet / WireGuard) with direct TLS\n'
+    choice="$(prompt_line 'Choose exposure mode (1-5)' '1')"
     case "$choice" in
       1|tailscale-funnel) EXPOSURE="tailscale-funnel" ;;
-      2|cloudflare) EXPOSURE="cloudflare" ;;
-      3|custom-proxy) EXPOSURE="custom-proxy" ;;
-      4|direct-tls) EXPOSURE="direct-tls" ;;
+      2|zrok) EXPOSURE="zrok" ;;
+      3|cloudflare) EXPOSURE="cloudflare" ;;
+      4|custom-proxy) EXPOSURE="custom-proxy" ;;
+      5|direct-tls) EXPOSURE="direct-tls" ;;
       *) printf 'ERROR: Invalid exposure choice: %s\n' "$choice" >&2; exit 2 ;;
     esac
   fi
@@ -304,6 +318,31 @@ if [[ "$EXPOSURE" == "tailscale-funnel" ]]; then
     tailscale funnel --bg "http://$LISTEN_ADDR" || {
       printf 'WARNING: tailscale funnel command failed. Make sure Funnel is enabled in Tailscale Admin Console.\n' >&2
     }
+  fi
+elif [[ "$EXPOSURE" == "zrok" ]]; then
+  ZROK_BIN="$(command -v zrok2 2>/dev/null || command -v zrok 2>/dev/null || true)"
+  if [[ -z "$ZROK_BIN" && -x "$HOME/.local/bin/zrok2" ]]; then
+    ZROK_BIN="$HOME/.local/bin/zrok2"
+  fi
+  if [[ -z "$ZROK_BIN" ]]; then
+    printf 'ERROR: zrok2 CLI not found. Install zrok v2 from https://github.com/openziti/zrok/releases into ~/.local/bin/zrok2 and run "zrok2 enable <TOKEN>".\n' >&2
+    exit 1
+  fi
+  if ! "$ZROK_BIN" status 2>&1 | grep -q 'Account Token'; then
+    printf 'ERROR: zrok2 environment is not enabled yet. Sign up at https://myzrok.io and run: %s enable <ACCOUNT_TOKEN>\n' "$ZROK_BIN" >&2
+    exit 1
+  fi
+  if [[ -z "$ZROK_NAME" ]]; then
+    default_zrok_name="zedlink-$(python3 -c 'import secrets,string; print("".join(secrets.choice(string.ascii_lowercase+string.digits) for _ in range(8)))')"
+    ZROK_NAME="$(prompt_line 'Enter reserved zrok2 name (subdomain under .shares.zrok.io)' "$default_zrok_name")"
+  fi
+  zrok_plain="${ZROK_NAME#*:}"
+  if ! "$ZROK_BIN" list names 2>/dev/null | grep -Fq "$zrok_plain"; then
+    printf 'Reserving permanent zrok2 name "%s"...\n' "$zrok_plain"
+    "$ZROK_BIN" create name "$zrok_plain"
+  fi
+  if [[ -z "$PUBLIC_URL" ]]; then
+    PUBLIC_URL="https://${zrok_plain}.shares.zrok.io"
   fi
 else
   if [[ -z "$PUBLIC_URL" ]]; then
@@ -387,8 +426,11 @@ ZEDLINK_GATEWAY_BIN="$GW_BIN"
 ZEDLINK_STATE_DIR="$STATE_DIR"
 ZEDLINK_PROBE_SOCK="$STATE_DIR/probe/zedlink.sock"
 ZEDLINK_LISTEN_ADDR="$LISTEN_ADDR"
+ZEDLINK_LAN_PORT="${ZEDLINK_LAN_PORT:-5791}"
 ZEDLINK_PUBLIC_URL="$PUBLIC_URL"
 ZEDLINK_EXPOSURE="$EXPOSURE"
+ZEDLINK_ZROK_BIN="$ZROK_BIN"
+ZEDLINK_ZROK_NAME="$ZROK_NAME"
 EOF
 chmod 600 "$CONFIG_DIR/runtime.env"
 
@@ -399,7 +441,32 @@ mkdir -p "$LOCAL_BIN"
 cat > "$LOCAL_BIN/zedlink-zed" <<EOF
 #!/usr/bin/env bash
 set -euo pipefail
-exec "$ZED_BIN" "\$@"
+
+ZED_BIN="$ZED_BIN"
+ZED_CLI=""
+
+for candidate in \\
+  "\$(dirname "\$ZED_BIN")/cli" \\
+  "\$(dirname "\$ZED_BIN")/zed-cli" \\
+  "\$(command -v zeditor 2>/dev/null || true)" \\
+  "\$(command -v zed 2>/dev/null || true)"; do
+  if [[ -n "\$candidate" && -x "\$candidate" ]]; then
+    cand_real="\$(readlink -f "\$candidate" 2>/dev/null || printf '%s' "\$candidate")"
+    self_real="\$(readlink -f "\$0" 2>/dev/null || printf '%s' "\$0")"
+    zed_real="\$(readlink -f "\$ZED_BIN" 2>/dev/null || printf '%s' "\$ZED_BIN")"
+    if [[ "\$cand_real" != "\$self_real" && "\$cand_real" != "\$zed_real" ]]; then
+      if "\$candidate" --help 2>&1 | grep -q -- '--zed'; then
+        ZED_CLI="\$candidate"
+        break
+      fi
+    fi
+  fi
+done
+
+if [[ -n "\$ZED_CLI" ]]; then
+  exec "\$ZED_CLI" --zed "\$ZED_BIN" "\$@"
+fi
+exec "\$ZED_BIN" "\$@"
 EOF
 chmod 755 "$LOCAL_BIN/zedlink-zed"
 
