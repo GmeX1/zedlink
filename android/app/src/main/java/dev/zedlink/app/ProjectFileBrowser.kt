@@ -61,12 +61,25 @@ fun ProjectFileBrowser(state: AppState, model: ZedLinkViewModel, close: () -> Un
         }
     }
     fun refreshFolder() { coroutineScope.launch { model.loadProjectContext().join(); model.loadDirectory(directory).join() } }
-    Dialog(onDismissRequest = { if (selectedPath != null) selectedPath = null else close() },
+    fun handleBack() {
+        focus.clearFocus()
+        when {
+            finding -> { finding = false; findQuery = "" }
+            selectedPath != null -> selectedPath = null
+            directory.isNotEmpty() -> {
+                val parent = directory.substringBeforeLast('/', "")
+                directory = parent
+                model.loadDirectory(parent)
+            }
+            else -> close()
+        }
+    }
+    Dialog(onDismissRequest = ::handleBack,
         properties = DialogProperties(usePlatformDefaultWidth = false, decorFitsSystemWindows = false)) {
         Surface(Modifier.fillMaxSize().safeDrawingPadding()) {
             Column(Modifier.fillMaxSize().imePadding()) {
                 Row(Modifier.fillMaxWidth().padding(horizontal = 8.dp)) {
-                    IconButton(onClick = { focus.clearFocus(); if (selectedPath != null) selectedPath = null else close() }) { Icon(Icons.Default.ArrowBack, "Back to files or workspace") }
+                    IconButton(onClick = ::handleBack) { Icon(Icons.Default.ArrowBack, "Back to files or workspace") }
                     Text(selectedPath?.substringAfterLast('/') ?: "Project files", modifier = Modifier.weight(1f).padding(12.dp), maxLines = 2)
                     if (selectedPath != null) {
                         IconButton(onClick = { finding = !finding; if (!finding) { findQuery = ""; focus.clearFocus() } }, enabled = state.previewReadable) { Icon(Icons.Default.Search, "Find in file") }

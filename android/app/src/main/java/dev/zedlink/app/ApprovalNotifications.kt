@@ -68,6 +68,11 @@ class ApprovalNotifications(private val context: Context) {
         scope = ""
         preferences.edit().remove("current").apply()
     }
+    fun cancelFcmThreadNotification(threadId: String?) {
+        if (!threadId.isNullOrBlank()) {
+            manager.cancel("zedlink-fcm-$threadId", 3)
+        }
+    }
     fun consume(intent: Intent): Pair<Map<String, String>, String>? =
         intent.getStringExtra("zedlink_notification_receipt")?.let(receipts::consume)
 

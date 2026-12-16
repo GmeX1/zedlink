@@ -3,7 +3,7 @@ package dev.zedlink.app
 import androidx.activity.compose.LocalActivity
 import androidx.activity.SystemBarStyle
 import androidx.activity.enableEdgeToEdge
-import androidx.compose.runtime.SideEffect
+import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.foundation.isSystemInDarkTheme
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.Typography
@@ -38,7 +38,7 @@ internal val Warning: Color @Composable get() = LocalPalette.current.warning
     val useDark = appearance == "dark" || appearance == "system" && isSystemInDarkTheme()
     val palette = if (useDark) dark else light
     val activity = LocalActivity.current as? MainActivity
-    SideEffect {
+    LaunchedEffect(useDark) {
         val bars = SystemBarStyle.auto(android.graphics.Color.TRANSPARENT, android.graphics.Color.TRANSPARENT) { useDark }
         activity?.enableEdgeToEdge(statusBarStyle = bars, navigationBarStyle = bars)
     }

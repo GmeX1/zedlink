@@ -39,7 +39,12 @@ import androidx.lifecycle.compose.LocalLifecycleOwner
     removing?.let { profile -> ForgetAccessDialog(profile, { removing = null }) { model.forget(profile); removing = null } }
     if (diagnostics) SettingsDetailDialog("Diagnostics", { diagnostics = false }) {
         SettingsValue("Connection", state.status)
-        state.profile?.let { SettingsValue("Gateway identity", it.gatewayId) }
+        SettingsValue("Active route", if (state.live) (if (state.isDirectLan) "Direct LAN (pinned TLS)" else "Remote HTTPS") else "Offline")
+        if (state.activeEndpoint.isNotBlank()) SettingsValue("Active endpoint", state.activeEndpoint)
+        state.profile?.let { profile ->
+            SettingsValue("Gateway identity", profile.gatewayId)
+            SettingsValue("LAN discovery pin", if (profile.lanTlsSha256 != null) "${profile.lanTlsSha256.take(16)}… · port ${profile.lanPort ?: "?"}" else "Not advertised by gateway")
+        }
         SettingsValue("Workspace", state.targets.firstOrNull { it.id == state.targetId }?.label ?: "Not selected")
         val prefix = if (state.live) "" else "Last known · "
         listOf("Files" to "project.files", "Terminal viewing" to "terminal.list", "Terminal input" to "terminal.input",
@@ -88,12 +93,31 @@ import androidx.lifecycle.compose.LocalLifecycleOwner
             SettingsValue("Agent approvals channel", model.approvalNotifications.deliveryStatus().message)
             SettingsValue("Agent activity channel", model.approvalNotifications.activityDeliveryStatus().message)
         }
-        SettingsValue("Native push", "Not configured")
-        SettingsValue("Watch alerts", "Phone mirroring only")
-        Text("Local alerts need incoming app updates. They cannot guarantee delivery while suspended or force-stopped. FCM is not configured; browser push is the available background option.", color = Muted, fontSize = 12.sp, modifier = Modifier.padding(vertical = 8.dp))
-        state.profile?.let { profile ->
-            TextButton(onClick = { context.startActivity(Intent(Intent.ACTION_VIEW, android.net.Uri.parse(profile.endpoint))) }) { Text("Set up browser push") }
+        val fcmAvailableInBuild = FcmBridge.isAvailable(context)
+        SettingsValue(
+            "Native push (FCM)",
+            when {
+                !BuildConfig.FCM_FLAVOR -> "Not included in FOSS build"
+                !fcmAvailableInBuild -> "FCM build missing google-services.json"
+                !state.live -> "Connect to check gateway FCM status"
+                !state.fcmSupported -> "Gateway FCM not configured (place fcm-service-account.json on host)"
+                state.fcmEnabled -> "Enabled (background push active)"
+                else -> "Ready · disabled"
+            },
+        )
+        if (fcmAvailableInBuild && state.live && state.fcmSupported) {
+            Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                if (state.fcmEnabled) {
+                    TextButton(onClick = model::testFcmPush, enabled = !state.fcmBusy) { Text("Test FCM push") }
+                    TextButton(onClick = model::disableFcmPush, enabled = !state.fcmBusy) { Text("Disable FCM") }
+                } else {
+                    TextButton(onClick = { activity?.enableFcmNotifications() ?: model.enableFcmPush() }, enabled = !state.fcmBusy) { Text("Enable FCM push") }
+                }
+            }
         }
+        if (state.fcmMessage.isNotBlank()) Text(state.fcmMessage, color = Muted, fontSize = 12.sp)
+        SettingsValue("Watch alerts", "Phone mirroring only")
+        Text("Direct LAN connects locally over Wi-Fi/hotspot using pinned TLS without manual certificates. FCM wakes the app in the background with zero battery drain.", color = Muted, fontSize = 12.sp, modifier = Modifier.padding(vertical = 8.dp))
         SettingsSection("Connection & access")
         SettingsValue(state.profile?.name ?: "No connection", state.status)
         TextButton(onClick = connections) { Text("Manage connections") }
@@ -130,15 +154,66 @@ import androidx.lifecycle.compose.LocalLifecycleOwner
 @Composable internal fun AgentSettingsDialog(state: AppState, model: ZedLinkViewModel, close: () -> Unit) {
     SettingsDetailDialog("Agent settings", close) {
         val thread = state.threads.firstOrNull { it.id == state.selectedThreadId }
-        if (thread?.isExternalAcp == true) {
-            Text("${thread.agentName} manages its model and configuration in desktop Zed.")
+        val settings = state.threadSettings
+        val external = thread?.isExternalAcp == true || settings?.configurationOwner == "external_agent"
+        val editable = state.live && state.snapshot?.status == "Idle" && !state.updatingModel &&
+            "thread.settings.update" in state.capabilities && (settings?.editable != false)
+        if (external) {
+            val acpOptions = settings?.acpConfigOptions.orEmpty()
+            if (acpOptions.isEmpty()) {
+                Text("${thread?.agentName ?: "This agent"} manages its model and configuration in desktop Zed.")
+                return@SettingsDetailDialog
+            }
+            if (settings?.usedTokens != null && settings.maxTokens != null) {
+                SettingsValue("Context", "${settings.usedTokens} / ${settings.maxTokens} tokens")
+            }
+            acpOptions.forEach { option ->
+                val optEditable = editable && !option.readOnly
+                if (option.kind == "boolean") {
+                    Row(Modifier.fillMaxWidth().padding(vertical = 4.dp), verticalAlignment = androidx.compose.ui.Alignment.CenterVertically) {
+                        Text(option.label, modifier = Modifier.weight(1f))
+                        Switch(
+                            checked = option.currentBool == true,
+                            onCheckedChange = { next -> model.updateAcpConfigOption(option.id, next) },
+                            enabled = optEditable,
+                        )
+                    }
+                } else {
+                    var expanded by remember(option.id) { mutableStateOf(false) }
+                    val currentLabel = option.choices.firstOrNull { it.value == option.currentValue }?.label
+                        ?: option.currentValue ?: "Unavailable"
+                    SettingsValue(option.label, currentLabel)
+                    Box {
+                        TextButton(onClick = { expanded = true }, enabled = optEditable && option.choices.isNotEmpty()) {
+                            Text("Change ${option.label.lowercase()}")
+                        }
+                        DropdownMenu(expanded = expanded, onDismissRequest = { expanded = false }) {
+                            option.choices.forEach { choice ->
+                                val prefix = if (choice.value == option.currentValue) "✓ " else ""
+                                val groupSuffix = choice.group?.let { " · $it" }.orEmpty()
+                                DropdownMenuItem(
+                                    text = { Text("$prefix${choice.label}$groupSuffix") },
+                                    onClick = {
+                                        expanded = false
+                                        if (choice.value != option.currentValue) {
+                                            model.updateAcpConfigOption(option.id, choice.value)
+                                        }
+                                    },
+                                )
+                            }
+                        }
+                    }
+                }
+            }
+            if (settings?.editable == false) Text("${thread?.agentName ?: "This agent"} reports read-only configuration for this session.", color = Muted, fontSize = 12.sp)
+            if (state.snapshot?.status != "Idle") Text("Settings are locked while the Agent turn is running.", color = Muted, fontSize = 12.sp)
+            if (state.updatingModel) Text("Applying in Zed…")
+            if (state.issue.isNotBlank()) Text(state.issue, color = MaterialTheme.colorScheme.error)
             return@SettingsDetailDialog
         }
-        val settings = state.threadSettings
         if (settings == null || settings.models.isEmpty()) Text("This agent does not advertise a remote model selector. Configure it in desktop Zed.")
         settings?.let {
             SettingsValue("Context", if (it.usedTokens != null && it.maxTokens != null) "${it.usedTokens} / ${it.maxTokens} tokens" else "Unavailable")
-            val editable = state.live && state.snapshot?.status == "Idle" && !state.updatingModel && "thread.settings.update" in state.capabilities
             if (it.profiles.isNotEmpty()) {
                 SettingsValue("Agent profile", it.profiles.firstOrNull { profile -> profile.id == it.profileId }?.name ?: "Unavailable")
                 it.profiles.forEach { profile -> TextButton(onClick = { model.updateAgentSettings(profileId = profile.id) }, enabled = editable) { Text((if (profile.id == it.profileId) "✓ " else "") + profile.name) } }
@@ -148,7 +223,7 @@ import androidx.lifecycle.compose.LocalLifecycleOwner
                 if (!it.thinkingCanDisable) Text("This model requires thinking.", color = Muted, fontSize = 12.sp)
             }
             it.models.forEach { option ->
-                TextButton(onClick = { model.selectModel(option) }, enabled = state.live && state.snapshot?.status == "Idle" && !state.updatingModel && "thread.settings.update" in state.capabilities) {
+                TextButton(onClick = { model.selectModel(option) }, enabled = editable) {
                     Text((if (option.modelId == it.modelId && option.providerId == it.providerId) "✓ " else "") + "${option.name} · ${option.providerId}")
                 }
             }

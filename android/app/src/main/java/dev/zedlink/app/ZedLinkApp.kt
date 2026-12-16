@@ -60,6 +60,10 @@ import androidx.compose.ui.text.font.FontFamily
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.text.input.ImeAction
+import androidx.compose.ui.text.input.KeyboardCapitalization
+import androidx.compose.ui.text.input.KeyboardType
+import androidx.compose.ui.text.input.TextFieldValue
+import androidx.compose.ui.text.TextRange
 import androidx.compose.ui.window.Dialog
 import androidx.compose.ui.window.DialogProperties
 import androidx.compose.ui.unit.dp
@@ -83,6 +87,7 @@ import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.ui.draw.clip
 
 private enum class Tab { Sessions, Connections, Settings }
+private val terminalIconsFontFamily = FontFamily(Font(R.font.terminal_icons))
 
 @Composable
 fun ZedLinkApp(model: ZedLinkViewModel) {
@@ -158,12 +163,24 @@ private fun SessionsScreen(state: AppState, model: ZedLinkViewModel, showConnect
     var query by rememberSaveable { mutableStateOf("") }
     var filter by rememberSaveable { mutableStateOf("All") }
     var showingNew by remember { mutableStateOf(false) }
+    var showingHistory by remember { mutableStateOf(false) }
+    var nowMs by remember { mutableLongStateOf(System.currentTimeMillis()) }
+    LaunchedEffect(Unit) {
+        while (true) {
+            delay(30_000)
+            nowMs = System.currentTimeMillis()
+        }
+    }
     val focusManager = LocalFocusManager.current
     val threads = state.threads.filter {
         val activity = SessionActivity.from(it)
-        ("${it.title} ${it.agentName} ${it.id}".contains(query, true)) &&
+        ("${it.title} ${it.projectName.orEmpty()} ${it.projectRoot.orEmpty()} ${it.agentName} ${it.id}".contains(query, true)) &&
             (filter == "All" || filter == "Needs attention" && activity.attention || filter == "Running" && activity.running || filter == "Pinned" && it.id in state.pinnedThreads)
-    }.sortedWith(compareByDescending<NativeThread> { it.id in state.pinnedThreads }.thenBy { it.title.lowercase() })
+    }.sortedWith(
+        compareByDescending<NativeThread> { it.id in state.pinnedThreads }
+            .thenByDescending { it.updatedAtMs ?: 0L }
+            .thenBy { it.title.lowercase() }
+    )
     val recentThreads = if (query.isBlank() && filter == "All") state.recentThreadIds.mapNotNull { id -> threads.firstOrNull { it.id == id } }.take(3) else emptyList()
     val recentIds = recentThreads.map { it.id }.toSet()
     LazyColumn(Modifier.fillMaxSize()) {
@@ -174,7 +191,7 @@ private fun SessionsScreen(state: AppState, model: ZedLinkViewModel, showConnect
             if (state.profile != null) ConnectionStrip(state, model)
             if (state.issue.isNotBlank()) Notice(state.issue)
             OutlinedTextField(query, { query = it }, modifier = Modifier.fillMaxWidth().padding(horizontal = 16.dp, vertical = 8.dp),
-                label = { Text("Search sessions or agents") }, leadingIcon = { Icon(Icons.Default.Search, null) },
+                label = { Text("Search sessions, projects or agents") }, leadingIcon = { Icon(Icons.Default.Search, null) },
                 trailingIcon = {
                     if (query.isNotEmpty()) IconButton(onClick = { query = "" }) { Icon(Icons.Default.Close, "Clear search") }
                 },
@@ -187,16 +204,28 @@ private fun SessionsScreen(state: AppState, model: ZedLinkViewModel, showConnect
                 }
             }
             Spacer(Modifier.height(6.dp))
-            if (state.live && "thread.create" in state.capabilities) {
-                OutlinedButton(onClick = { showingNew = true }, modifier = Modifier.fillMaxWidth().padding(horizontal = 16.dp, vertical = 6.dp)) {
-                    Icon(Icons.Default.Add, null); Spacer(Modifier.width(8.dp)); Text("New Agent session")
+            if (state.live && ("thread.create" in state.capabilities || "thread.history_list" in state.capabilities)) {
+                Row(
+                    Modifier.fillMaxWidth().padding(horizontal = 16.dp, vertical = 6.dp),
+                    horizontalArrangement = Arrangement.spacedBy(8.dp),
+                ) {
+                    if ("thread.create" in state.capabilities) {
+                        OutlinedButton(onClick = { showingNew = true }, modifier = Modifier.weight(1f)) {
+                            Icon(Icons.Default.Add, null, Modifier.size(18.dp)); Spacer(Modifier.width(6.dp)); Text("New session", maxLines = 1)
+                        }
+                    }
+                    if ("thread.history_list" in state.capabilities) {
+                        OutlinedButton(onClick = { showingHistory = true; model.loadHistoryList() }, modifier = Modifier.weight(1f)) {
+                            Icon(Icons.Default.History, null, Modifier.size(18.dp)); Spacer(Modifier.width(6.dp)); Text("History", maxLines = 1)
+                        }
+                    }
                 }
             }
         }
         if (recentThreads.isNotEmpty()) {
             item { SectionHeading("RECENTLY OPENED", recentThreads.size.toString()) }
             items(recentThreads, key = { "recent:${it.id}" }) { thread ->
-                ThreadRow(thread, state.live, thread.id in state.pinnedThreads, thread.id in state.updatedThreads, { model.toggleSessionPin(thread.id) }) {
+                ThreadRow(thread, state.live, thread.id in state.pinnedThreads, thread.id in state.updatedThreads, nowMs, { model.toggleSessionPin(thread.id) }) {
                     focusManager.clearFocus(force = true); model.selectThread(thread.id)
                 }
             }
@@ -226,7 +255,7 @@ private fun SessionsScreen(state: AppState, model: ZedLinkViewModel, showConnect
             if (rows.isNotEmpty()) {
                 item { SectionHeading(group.uppercase(), rows.size.toString()) }
                 items(rows, key = { it.id }) { thread ->
-                    ThreadRow(thread, state.live, thread.id in state.pinnedThreads, thread.id in state.updatedThreads, { model.toggleSessionPin(thread.id) }) {
+                    ThreadRow(thread, state.live, thread.id in state.pinnedThreads, thread.id in state.updatedThreads, nowMs, { model.toggleSessionPin(thread.id) }) {
                         focusManager.clearFocus(force = true); model.selectThread(thread.id)
                     }
                 }
@@ -234,6 +263,72 @@ private fun SessionsScreen(state: AppState, model: ZedLinkViewModel, showConnect
         }
     }
     if (showingNew) NewSessionDialog(state, model) { showingNew = false }
+    if (showingHistory) HistoryDialog(state, model) { showingHistory = false }
+}
+
+@Composable
+private fun HistoryDialog(state: AppState, model: ZedLinkViewModel, dismiss: () -> Unit) {
+    var search by remember { mutableStateOf("") }
+    val filtered = state.historyThreads.filter { entry ->
+        search.isBlank() || "${entry.title} ${entry.projectName.orEmpty()} ${entry.projectRoot.orEmpty()}".contains(search, true)
+    }
+    Dialog(onDismissRequest = dismiss, properties = DialogProperties(usePlatformDefaultWidth = false)) {
+        Surface(Modifier.fillMaxSize().safeDrawingPadding(), color = Black) {
+            Column(Modifier.fillMaxSize()) {
+                Row(Modifier.fillMaxWidth().padding(horizontal = 8.dp, vertical = 8.dp), verticalAlignment = Alignment.CenterVertically) {
+                    IconButton(onClick = dismiss) { Icon(Icons.Default.Close, "Close history", tint = Ink) }
+                    Text("Saved chat history", fontWeight = FontWeight.SemiBold, fontSize = 18.sp, modifier = Modifier.weight(1f))
+                    IconButton(onClick = model::loadHistoryList, enabled = !state.historyLoading) {
+                        Icon(Icons.Default.Refresh, "Refresh history", tint = Ink)
+                    }
+                }
+                HorizontalDivider(color = Line)
+                OutlinedTextField(
+                    search, { search = it },
+                    modifier = Modifier.fillMaxWidth().padding(horizontal = 16.dp, vertical = 8.dp),
+                    label = { Text("Search saved chats or projects") },
+                    leadingIcon = { Icon(Icons.Default.Search, null) },
+                    trailingIcon = { if (search.isNotEmpty()) IconButton(onClick = { search = "" }) { Icon(Icons.Default.Close, "Clear") } },
+                    singleLine = true, shape = RoundedCornerShape(14.dp),
+                )
+                if (state.historyError.isNotBlank()) Notice(state.historyError)
+                if (state.historyLoading || state.historyOpeningId != null) LinearProgressIndicator(Modifier.fillMaxWidth())
+                LazyColumn(Modifier.weight(1f).fillMaxWidth(), contentPadding = PaddingValues(16.dp), verticalArrangement = Arrangement.spacedBy(8.dp)) {
+                    if (!state.historyLoading && filtered.isEmpty()) {
+                        item {
+                            Text(
+                                if (state.historyThreads.isEmpty()) "No saved chats found in allowed Zed projects." else "No saved chats match your search.",
+                                color = Muted,
+                            )
+                        }
+                    }
+                    items(filtered, key = { it.id }) { entry ->
+                        val opening = state.historyOpeningId == entry.id
+                        val age = formatRelativeTime(entry.updatedAtMs)
+                        val meta = listOfNotNull(
+                            entry.projectName,
+                            if (!entry.workspaceOpen) "Closed project" else null,
+                            age,
+                        ).joinToString(" · ")
+                        val shape = RoundedCornerShape(14.dp)
+                        Column(
+                            Modifier.fillMaxWidth().clip(shape).background(Surface).border(1.dp, Line, shape)
+                                .clickable(enabled = state.live && state.historyOpeningId == null && "thread.open_history" in state.capabilities) {
+                                    model.openHistoryThread(entry) { dismiss() }
+                                }.padding(14.dp),
+                            verticalArrangement = Arrangement.spacedBy(4.dp),
+                        ) {
+                            Row(verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                                Text(entry.title, fontWeight = FontWeight.SemiBold, modifier = Modifier.weight(1f), maxLines = 2, overflow = TextOverflow.Ellipsis)
+                                if (opening) CircularProgressIndicator(Modifier.size(16.dp), strokeWidth = 2.dp)
+                            }
+                            if (meta.isNotBlank()) Text(meta, color = Muted, fontSize = 12.sp)
+                        }
+                    }
+                }
+            }
+        }
+    }
 }
 
 @Composable
@@ -241,16 +336,39 @@ private fun NewSessionDialog(state: AppState, model: ZedLinkViewModel, dismiss: 
     var title by remember { mutableStateOf("") }
     var agentId by remember { mutableStateOf("zed-agent") }
     var expanded by remember { mutableStateOf(false) }
+    var selectedWorkspaceId by remember { mutableStateOf<String?>(null) }
+    var workspaceExpanded by remember { mutableStateOf(false) }
     LaunchedEffect(Unit) { model.loadCreateOptions() }
     LaunchedEffect(state.createAgents) {
         if (state.createAgents.none { it.id == agentId }) agentId = state.createAgents.firstOrNull()?.id ?: "zed-agent"
     }
+    LaunchedEffect(state.createWorkspaces) {
+        if (selectedWorkspaceId == null || state.createWorkspaces.none { it.workspaceId == selectedWorkspaceId }) {
+            selectedWorkspaceId = state.createWorkspaces.firstOrNull()?.workspaceId
+        }
+    }
+    val chosenWorkspace = state.createWorkspaces.firstOrNull { it.workspaceId == selectedWorkspaceId }
     AlertDialog(
         onDismissRequest = dismiss,
         title = { Text("New Agent session") },
         text = {
             Column(verticalArrangement = Arrangement.spacedBy(12.dp)) {
                 OutlinedTextField(title, { title = it }, label = { Text("Optional title") }, singleLine = true)
+                if (state.createWorkspaces.isNotEmpty()) {
+                    Box {
+                        OutlinedButton(onClick = { workspaceExpanded = true }, Modifier.fillMaxWidth()) {
+                            Text("Project · ${chosenWorkspace?.projectName ?: "Choose project"}", maxLines = 1, overflow = TextOverflow.Ellipsis)
+                        }
+                        DropdownMenu(expanded = workspaceExpanded, onDismissRequest = { workspaceExpanded = false }) {
+                            state.createWorkspaces.forEach { ws ->
+                                DropdownMenuItem(
+                                    text = { Column { Text(ws.projectName); Text(ws.projectRoot, color = Muted, fontSize = 11.sp, maxLines = 1, overflow = TextOverflow.Ellipsis) } },
+                                    onClick = { selectedWorkspaceId = ws.workspaceId; workspaceExpanded = false },
+                                )
+                            }
+                        }
+                    }
+                }
                 Box {
                     OutlinedButton(onClick = { expanded = true }, Modifier.fillMaxWidth()) {
                         Text(state.createAgents.firstOrNull { it.id == agentId }?.name ?: "Choose agent")
@@ -267,7 +385,7 @@ private fun NewSessionDialog(state: AppState, model: ZedLinkViewModel, dismiss: 
         },
         confirmButton = {
             TextButton(enabled = state.createAgents.isNotEmpty() && !state.creatingThread, onClick = {
-                model.createThread(title, agentId); dismiss()
+                model.createThread(title, agentId, chosenWorkspace); dismiss()
             }) { Text("CREATE") }
         },
         dismissButton = { TextButton(onClick = dismiss) { Text("CANCEL") } },
@@ -291,14 +409,14 @@ private fun ConnectionStrip(state: AppState, model: ZedLinkViewModel) {
         }
         Box(Modifier.size(7.dp).background(if (state.live) Green else Warning, CircleShape))
         Spacer(Modifier.width(6.dp))
-        Text(if (state.live) "Live" else state.status, color = if (state.live) Green else Warning,
-            fontSize = 11.sp, maxLines = 1, overflow = TextOverflow.Ellipsis, modifier = Modifier.widthIn(max = 104.dp))
+        Text(if (state.live) (if (state.isDirectLan) "Direct LAN" else "Remote") else state.status, color = if (state.live) Green else Warning,
+            fontSize = 11.sp, maxLines = 1, overflow = TextOverflow.Ellipsis, modifier = Modifier.widthIn(max = 112.dp))
         Spacer(Modifier.width(8.dp))
     }
 }
 
 @Composable
-internal fun ThreadRow(thread: NativeThread, live: Boolean, pinned: Boolean, updated: Boolean, togglePin: () -> Unit, open: () -> Unit) {
+internal fun ThreadRow(thread: NativeThread, live: Boolean, pinned: Boolean, updated: Boolean, nowMs: Long = System.currentTimeMillis(), togglePin: () -> Unit, open: () -> Unit) {
     val activity = SessionActivity.from(thread)
     val tint = if (activity.attention) Warning else if (activity.running) Blue else Muted
     val shape = RoundedCornerShape(16.dp)
@@ -319,6 +437,8 @@ internal fun ThreadRow(thread: NativeThread, live: Boolean, pinned: Boolean, upd
                 Text("${if (live) "" else "Last known · "}${activity.label}$count", color = tint, fontSize = 11.sp, modifier = Modifier.widthIn(max = 150.dp))
             }
             Text(thread.title, fontWeight = FontWeight.SemiBold, fontSize = 16.sp)
+            val metaLine = listOfNotNull(thread.projectName, formatRelativeTime(thread.updatedAtMs, nowMs)).joinToString(" · ")
+            if (metaLine.isNotBlank()) Text(metaLine, color = Muted, fontSize = 12.sp, maxLines = 1, overflow = TextOverflow.Ellipsis)
             if (updated) Text("New activity", color = Blue, fontSize = 12.sp)
         }
         IconButton(onClick = togglePin) { Icon(Icons.Default.PushPin, if (pinned) "Unpin session" else "Pin session", tint = if (pinned) Blue else Subtle, modifier = Modifier.size(18.dp)) }
@@ -350,26 +470,30 @@ private fun ConversationScreen(state: AppState, model: ZedLinkViewModel) {
     imageToReview?.let { bitmap -> ImageAnnotationDialog(bitmap, { imageToReview = null }) { data ->
         model.addImage(data); imageToReview = null
     } }
-    var showCommands by remember { mutableStateOf(false) }
-    var chosenSlashDraft by remember { mutableStateOf("") }
-    LaunchedEffect(state.draft) {
-        if (state.draft.startsWith("/") && state.draft != chosenSlashDraft && state.draft.none { it.isWhitespace() }) { showCommands = true; model.refreshCommands() }
-    }
+    var showCommands by remember(state.selectedThreadId) { mutableStateOf(false) }
+    var chosenSlashDraft by remember(state.selectedThreadId) { mutableStateOf("") }
     state.localConfirmation?.let { command -> AlertDialog(onDismissRequest = model::dismissLocalCommand, title = { Text("Run desktop action?") },
         text = { Text(command.confirmation ?: "Confirm this desktop action.") },
         confirmButton = { TextButton(onClick = model::confirmLocalCommand) { Text("Run /${command.name}") } },
         dismissButton = { TextButton(onClick = model::dismissLocalCommand) { Text("Cancel") } }) }
-    var showClipboard by remember { mutableStateOf(false) }
+    var showClipboard by remember(state.selectedThreadId) { mutableStateOf(false) }
     if (showClipboard) RemoteClipboardDialog(state, model, model::setDraft, { showClipboard = false }, "prompt")
-    var showActions by remember { mutableStateOf(false) }
+    var showActions by remember(state.selectedThreadId) { mutableStateOf(false) }
     var searchOpen by rememberSaveable(state.selectedThreadId) { mutableStateOf(false) }
-    var showRename by remember { mutableStateOf(false) }
-    var showUnexpose by remember { mutableStateOf(false) }
-    var showContextPage by remember { mutableStateOf<String?>(null) }
-    var showAgentHistory by remember { mutableStateOf(false) }
+    var showRename by remember(state.selectedThreadId) { mutableStateOf(false) }
+    var showUnexpose by remember(state.selectedThreadId) { mutableStateOf(false) }
+    var showContextPage by remember(state.selectedThreadId) { mutableStateOf<String?>(null) }
+    var showAgentHistory by remember(state.selectedThreadId) { mutableStateOf(false) }
     var historyChildId by remember(state.selectedThreadId) { mutableStateOf<String?>(null) }
     var lastKnownTitle by remember(state.selectedThreadId, state.instanceId, state.epoch) { mutableStateOf(state.threads.firstOrNull { it.id == state.selectedThreadId }?.title ?: "Agent thread") }
     LaunchedEffect(snapshot?.title) { if (snapshot?.threadId == state.selectedThreadId) snapshot?.title?.takeIf { it.isNotBlank() }?.let { lastKnownTitle = it } }
+    BackHandler(enabled = showContextPage == null) {
+        when {
+            showCommands -> showCommands = false
+            searchOpen -> searchOpen = false
+            else -> model.closeThread()
+        }
+    }
     if (showAgentHistory) Dialog(onDismissRequest = { showAgentHistory = false }) {
         Column(Modifier.fillMaxWidth().heightIn(max = 600.dp).background(Black)) {
             Row(Modifier.fillMaxWidth().padding(12.dp), verticalAlignment = Alignment.CenterVertically) {
@@ -385,13 +509,10 @@ private fun ConversationScreen(state: AppState, model: ZedLinkViewModel) {
         }
     }
     historyChildId?.let { id -> SubagentReader(id, model) { historyChildId = null } }
-    var showAgentSettings by remember { mutableStateOf(false) }
+    var showAgentSettings by remember(state.selectedThreadId) { mutableStateOf(false) }
     if (showAgentSettings) AgentSettingsDialog(state, model) { showAgentSettings = false }
     var proposedTitle by remember(snapshot?.threadId) { mutableStateOf(snapshot?.title.orEmpty()) }
-    if (showContextPage != null) {
-        ProjectContextScreen(state, model, showContextPage ?: "Terminal") { showContextPage = null }
-        return
-    }
+    Box(Modifier.fillMaxSize()) {
     Column(Modifier.fillMaxSize().navigationBarsPadding().imePadding()) {
         Row(Modifier.fillMaxWidth().padding(horizontal = 4.dp), verticalAlignment = Alignment.CenterVertically) {
             IconButton(onClick = model::closeThread) { Icon(Icons.Default.ArrowBack, "Sessions", tint = Ink) }
@@ -410,7 +531,7 @@ private fun ConversationScreen(state: AppState, model: ZedLinkViewModel) {
                     DropdownMenuItem(text = { Text("Agent history") }, onClick = { showActions = false; showAgentHistory = true })
                     DropdownMenuItem(text = { Text("Agent settings") }, onClick = { showActions = false; showAgentSettings = true })
                     if (state.delivery.startsWith("Delivery unknown") && state.live && !state.sending) {
-                        TextButton(onClick = { model.retryPending() }) { Text("Retry original request") }
+                        DropdownMenuItem(text = { Text("Retry original request") }, onClick = { showActions = false; model.retryPending() })
                     }
                     if (state.delivery.isNotBlank()) {
                         DropdownMenuItem(text = { Text(state.delivery) }, enabled = false, onClick = {})
@@ -457,11 +578,17 @@ private fun ConversationScreen(state: AppState, model: ZedLinkViewModel) {
             model.prepareSubagentTask(); showCommands = false
         }, { showClipboard = true; showCommands = false }, {
             showCommands = false; imagePicker.launch("image/*")
-        }, { showCommands = false; pasteImage() }, { model.refresh(); showCommands = false }) { model.insertCommand(it); chosenSlashDraft = model.state.draft; showCommands = false }
+        }, { showCommands = false; pasteImage() }, { model.refresh(); showCommands = false }) { model.insertCommand(it); chosenSlashDraft = model.draftText; showCommands = false }
         if (state.delivery.isNotBlank() && (!state.live || state.sending || state.delivery.startsWith("Delivery unknown"))) Text(state.delivery, color = Warning, fontSize = 11.sp,
             modifier = Modifier.fillMaxWidth().background(Surface).padding(8.dp))
         Composer(state, model, { showCommands = !showCommands; if (showCommands) model.refreshCommands() },
-            { imagePicker.launch("image/*") }, imageLoading)
+            { imagePicker.launch("image/*") }, imageLoading, chosenSlashDraft,
+            onSlashTriggered = { showCommands = true; model.refreshCommands() },
+            onOpenSettings = { showAgentSettings = true })
+    }
+    if (showContextPage != null) {
+        ProjectContextScreen(state, model, showContextPage ?: "Terminal") { showContextPage = null }
+    }
     }
     if (showRename) AlertDialog(
         onDismissRequest = { showRename = false },
@@ -785,7 +912,23 @@ private fun Messages(snapshot: ThreadSnapshot, model: ZedLinkViewModel, searchOp
             item(key = absoluteIndex) {
                 val question = model.state.elicitations.firstOrNull { it.id == meta?.elicitationId }
                 if (question != null) ElicitationCard(question, model)
-                else Message(NativeEntry.parse(markdown), activeThinking && index == snapshot.entries.lastIndex)
+                else {
+                    val agentLabel = model.state.threads.firstOrNull { it.id == snapshot.threadId }?.agentName ?: "Zed Agent"
+                    val prevUserIdx = (index - 1 downTo 0).firstOrNull {
+                        snapshot.entries[it].startsWith("## User")
+                    }
+                    val parsedEntry = remember(markdown, agentLabel) { NativeEntry.parse(markdown, agentLabel) }
+                    Message(
+                        parsedEntry,
+                        activeThinking && index == snapshot.entries.lastIndex,
+                        onScrollToUser = prevUserIdx?.let { userOffset ->
+                            {
+                                following = false
+                                scrollScope.launch { list.scrollToItem(entryPosition(userOffset)) }
+                            }
+                        },
+                    )
+                }
                 snapshot.rewindPoints.firstOrNull { it.entryIndex == absoluteIndex }?.let { point ->
                     if (!snapshot.isBusy && "thread.rewind" in model.state.capabilities) {
                         TextButton(onClick = { rewindPoint = point }) { Text("REWIND CONVERSATION HERE", color = Warning) }
@@ -811,7 +954,13 @@ private fun Messages(snapshot: ThreadSnapshot, model: ZedLinkViewModel, searchOp
         if (model.state.queuedMessages.isNotEmpty()) item("queue") { QueueCard(model.state.queuedMessages, model) }
         item("transcript-bottom") { Spacer(Modifier.height(1.dp)) }
     }
-    AnimatedVisibility(reviewTargetIndex != null && list.layoutInfo.visibleItemsInfo.none { it.index == reviewTargetIndex },
+    val reviewOffscreen by remember(reviewTargetIndex) {
+        derivedStateOf {
+            reviewTargetIndex != null && list.layoutInfo.visibleItemsInfo.none { it.index == reviewTargetIndex }
+        }
+    }
+    val canScrollUp by remember { derivedStateOf { list.canScrollBackward } }
+    AnimatedVisibility(reviewOffscreen,
         enter = fadeIn(), exit = fadeOut()) {
         TextButton(onClick = {
             reviewTargetIndex?.let { index ->
@@ -824,9 +973,31 @@ private fun Messages(snapshot: ThreadSnapshot, model: ZedLinkViewModel, searchOp
             Text("Review pending action")
         }
     }
-    if (!following) TextButton(onClick = { following = true }, modifier = Modifier.fillMaxWidth()) {
-        val unread = (snapshot.totalEntries - lastReadTotal).coerceAtLeast(0)
-        Text(if (unread > 0) "Latest ↓ · $unread new" else "Latest ↓")
+    val lastUserOffset = remember(snapshot.entries) { snapshot.entries.indices.lastOrNull { snapshot.entries[it].startsWith("## User") } }
+    if (!following || canScrollUp) {
+        Row(
+            Modifier.fillMaxWidth().padding(horizontal = 12.dp, vertical = 2.dp),
+            horizontalArrangement = Arrangement.spacedBy(8.dp, Alignment.End),
+            verticalAlignment = Alignment.CenterVertically,
+        ) {
+            if (canScrollUp) {
+                TextButton(onClick = { following = false; scrollScope.launch { list.scrollToItem(0) } }) {
+                    Icon(Icons.Default.VerticalAlignTop, null, Modifier.size(16.dp)); Spacer(Modifier.width(4.dp)); Text("Top", fontSize = 12.sp)
+                }
+            }
+            if (lastUserOffset != null) {
+                TextButton(onClick = { following = false; scrollScope.launch { list.scrollToItem(entryPosition(lastUserOffset)) } }) {
+                    Icon(Icons.Default.ArrowUpward, null, Modifier.size(16.dp)); Spacer(Modifier.width(4.dp)); Text("User", fontSize = 12.sp)
+                }
+            }
+            if (!following) {
+                val unread = (snapshot.totalEntries - lastReadTotal).coerceAtLeast(0)
+                TextButton(onClick = { following = true }) {
+                    Icon(Icons.Default.ArrowDownward, null, Modifier.size(16.dp)); Spacer(Modifier.width(4.dp))
+                    Text(if (unread > 0) "Latest ($unread)" else "Latest", fontSize = 12.sp)
+                }
+            }
+        }
     }
     }
     selectedChildId?.let { id ->
@@ -941,8 +1112,8 @@ private fun ActivityPanel(snapshot: ThreadSnapshot) {
 }
 
 @Composable
-internal fun Message(entry: NativeEntry, thinkingLive: Boolean = false) {
-    var reasoningExpanded by remember(entry.reasoning, thinkingLive) { mutableStateOf(thinkingLive) }
+internal fun Message(entry: NativeEntry, thinkingLive: Boolean = false, onScrollToUser: (() -> Unit)? = null) {
+    var reasoningExpanded by remember(thinkingLive) { mutableStateOf(thinkingLive) }
     when (entry.kind) {
         EntryKind.TOOL -> ToolCard(entry)
         EntryKind.USER -> Row(Modifier.fillMaxWidth().padding(horizontal = 16.dp, vertical = 8.dp)) {
@@ -970,10 +1141,19 @@ internal fun Message(entry: NativeEntry, thinkingLive: Boolean = false) {
                 val clipboard = LocalClipboardManager.current
                 var copied by remember { mutableStateOf(false) }
                 LaunchedEffect(copied) { if (copied) { delay(2000); copied = false } }
-                TextButton(onClick = { clipboard.setText(AnnotatedString(entry.body)); copied = true }) {
-                    Icon(if (copied) Icons.Default.Check else Icons.Default.ContentCopy, null, Modifier.size(16.dp))
-                    Spacer(Modifier.width(6.dp))
-                    Text(if (copied) "Copied" else "Copy reply")
+                Row(horizontalArrangement = Arrangement.spacedBy(4.dp), verticalAlignment = Alignment.CenterVertically) {
+                    TextButton(onClick = { clipboard.setText(AnnotatedString(entry.body)); copied = true }) {
+                        Icon(if (copied) Icons.Default.Check else Icons.Default.ContentCopy, null, Modifier.size(16.dp))
+                        Spacer(Modifier.width(6.dp))
+                        Text(if (copied) "Copied" else "Copy reply")
+                    }
+                    if (onScrollToUser != null) {
+                        TextButton(onClick = onScrollToUser) {
+                            Icon(Icons.Default.ArrowUpward, null, Modifier.size(16.dp))
+                            Spacer(Modifier.width(4.dp))
+                            Text("User message")
+                        }
+                    }
                 }
             }
         }
@@ -1072,25 +1252,57 @@ private fun CommandList(commands: List<NativeCommand>, delegate: () -> Unit, cli
 }
 
 @Composable
-private fun Composer(state: AppState, model: ZedLinkViewModel, commands: () -> Unit, attachImage: () -> Unit, imageLoading: Boolean) {
+private fun Composer(
+    state: AppState,
+    model: ZedLinkViewModel,
+    commands: () -> Unit,
+    attachImage: () -> Unit,
+    imageLoading: Boolean,
+    chosenSlashDraft: String = "",
+    onSlashTriggered: () -> Unit = {},
+    onOpenSettings: () -> Unit = {},
+) {
+    val draft = model.draftText
+    LaunchedEffect(draft, chosenSlashDraft) {
+        if (draft.startsWith("/") && draft != chosenSlashDraft && draft.none { it.isWhitespace() }) {
+            onSlashTriggered()
+        }
+    }
     val focusManager = LocalFocusManager.current
     val keyboard = LocalSoftwareKeyboardController.current
     val submit = {
-        if (state.live && (state.draft.isNotBlank() || state.attachments.isNotEmpty() || state.contextPaths.isNotEmpty()) && !state.sending) {
+        if (state.live && (model.draftText.isNotBlank() || state.attachments.isNotEmpty() || state.contextPaths.isNotEmpty()) && !state.sending) {
             focusManager.clearFocus(force = true)
             keyboard?.hide()
             model.send()
         }
     }
     val canCancel = state.live && state.snapshot?.currentTurnId != null && "thread.cancel" in state.capabilities
-    val sendEnabled = state.live && (state.draft.isNotBlank() || state.attachments.isNotEmpty() || state.contextPaths.isNotEmpty()) && !state.sending
+    val sendEnabled = state.live && (draft.isNotBlank() || state.attachments.isNotEmpty() || state.contextPaths.isNotEmpty()) && !state.sending
+    var confirmStop by remember(state.selectedThreadId, canCancel) { mutableStateOf(false) }
+    LaunchedEffect(confirmStop) {
+        if (confirmStop) {
+            delay(4000)
+            confirmStop = false
+        }
+    }
     val shape = RoundedCornerShape(22.dp)
     Column(Modifier.fillMaxWidth()) {
     if (state.live) state.threadSettings?.let { settings ->
         val agent = state.threads.firstOrNull { it.id == state.selectedThreadId }?.agentName ?: "Zed Agent"
-        val modelName = settings.models.firstOrNull { it.modelId == settings.modelId && it.providerId == settings.providerId }?.name ?: settings.modelId
-        Text(agent + (modelName?.let { " · $it" } ?: ""), color = Muted, fontSize = 11.sp,
+        val modelName = settings.acpActiveModelLabel
+            ?: settings.models.firstOrNull { it.modelId == settings.modelId && it.providerId == settings.providerId }?.name
+            ?: settings.modelId
+        val effortLabel = settings.acpEffortLabel
+            ?: if (settings.thinkingSupported && settings.thinkingEnabled == true) "Thinking" else null
+        val modelWithEffort = listOfNotNull(modelName, effortLabel).joinToString(" ").ifBlank { null }
+        val routeLabel = if (state.isDirectLan) " · Direct LAN" else ""
+        Text(agent + (modelWithEffort?.let { " · $it" } ?: "") + routeLabel, color = Muted, fontSize = 11.sp,
             maxLines = 1, overflow = TextOverflow.Ellipsis,
+            modifier = Modifier.fillMaxWidth().clickable(onClick = onOpenSettings).padding(horizontal = 22.dp, vertical = 4.dp))
+    }
+    if (confirmStop && canCancel) {
+        Text("Tap Stop again within 4s to cancel this turn", color = Warning, fontSize = 11.sp,
             modifier = Modifier.fillMaxWidth().padding(horizontal = 22.dp, vertical = 2.dp))
     }
     BoxWithConstraints(Modifier.fillMaxWidth().padding(horizontal = 10.dp, vertical = 8.dp)) {
@@ -1103,11 +1315,43 @@ private fun Composer(state: AppState, model: ZedLinkViewModel, commands: () -> U
             }
         }
         val finish: @Composable () -> Unit = {
-            VoiceDraftButton(state.draft, "${state.targetId}.${state.instanceId}.${state.epoch}.${state.selectedThreadId}", model::setDraft)
-            IconButton(onClick = { if (canCancel) model.cancel() else submit() }, enabled = if (canCancel) !state.sending else sendEnabled,
-                modifier = Modifier.size(44.dp).background(if (canCancel || sendEnabled) Ink else Line, CircleShape)) {
-                Icon(if (canCancel) Icons.Default.Stop else Icons.Default.ArrowUpward, if (canCancel) "Stop current turn" else "Send",
-                    tint = if (canCancel || sendEnabled) Black else Subtle)
+            VoiceDraftButton(draft, "${state.targetId}.${state.instanceId}.${state.epoch}.${state.selectedThreadId}", model::setDraft)
+            if (canCancel && sendEnabled) {
+                IconButton(
+                    onClick = { confirmStop = false; submit() },
+                    modifier = Modifier.padding(end = 6.dp).size(44.dp).background(Blue, CircleShape),
+                ) {
+                    Icon(Icons.Default.ArrowUpward, "Queue message", tint = Black)
+                }
+            }
+            IconButton(
+                onClick = {
+                    if (canCancel) {
+                        if (confirmStop) {
+                            confirmStop = false
+                            model.cancel()
+                        } else {
+                            confirmStop = true
+                        }
+                    } else {
+                        submit()
+                    }
+                },
+                enabled = if (canCancel) !state.sending else sendEnabled,
+                modifier = Modifier.size(44.dp).background(
+                    when {
+                        canCancel && confirmStop -> Warning
+                        canCancel || sendEnabled -> Ink
+                        else -> Line
+                    },
+                    CircleShape,
+                ),
+            ) {
+                Icon(
+                    if (canCancel) Icons.Default.Stop else Icons.Default.ArrowUpward,
+                    if (canCancel) (if (confirmStop) "Confirm stop turn" else "Stop current turn") else "Send",
+                    tint = if (canCancel || sendEnabled) Black else Subtle,
+                )
             }
         }
         if (narrow) Column(Modifier.fillMaxWidth().clip(shape).background(Surface).border(1.dp, Line, shape).padding(5.dp)) {
@@ -1129,10 +1373,36 @@ private fun Composer(state: AppState, model: ZedLinkViewModel, commands: () -> U
 
 @Composable
 private fun ComposerDraftField(state: AppState, model: ZedLinkViewModel, modifier: Modifier, submit: () -> Unit) {
-    BasicTextField(state.draft, model::setDraft, modifier.testTag("prompt-field"), textStyle = TextStyle(color = Ink, fontSize = 16.sp),
-        cursorBrush = SolidColor(Ink), keyboardOptions = KeyboardOptions(imeAction = ImeAction.Send),
-        keyboardActions = KeyboardActions(onSend = { submit() }),
-        decorationBox = { inner -> Box { if (state.draft.isEmpty()) Text("Message Zed Agent…", color = Subtle); inner() } })
+    val threadKey = "${state.profile?.gatewayId}.${state.targetId}.${state.selectedThreadId}"
+    val modelDraft = model.draftText
+    var fieldValue by remember(threadKey) {
+        mutableStateOf(TextFieldValue(modelDraft, TextRange(modelDraft.length)))
+    }
+    // Only sync from ViewModel when text changed externally (remote draft sync, clear after send, voice/command insert),
+    // so Gboard's active IME composing/autocorrect/auto-cap state is never disrupted.
+    LaunchedEffect(modelDraft) {
+        if (fieldValue.text != modelDraft) {
+            fieldValue = TextFieldValue(modelDraft, TextRange(modelDraft.length))
+        }
+    }
+    val placeholderAgent = state.threads.firstOrNull { it.id == state.selectedThreadId }?.agentName ?: "Zed Agent"
+    BasicTextField(
+        value = fieldValue,
+        onValueChange = { next ->
+            fieldValue = next
+            if (next.text != model.draftText) model.setDraft(next.text)
+        },
+        modifier = modifier.testTag("prompt-field"),
+        textStyle = TextStyle(color = Ink, fontSize = 16.sp),
+        cursorBrush = SolidColor(Ink),
+        keyboardOptions = KeyboardOptions(
+            capitalization = KeyboardCapitalization.Sentences,
+            autoCorrectEnabled = true,
+            keyboardType = KeyboardType.Text,
+            imeAction = ImeAction.Default,
+        ),
+        decorationBox = { inner -> Box { if (fieldValue.text.isEmpty()) Text("Message $placeholderAgent…", color = Subtle); inner() } },
+    )
 }
 
 @Composable internal fun Header(title: String, subtitle: String, action: @Composable () -> Unit = {}) {
@@ -1382,9 +1652,9 @@ private fun terminalColor(hex: String): Color? = if (Regex("#[0-9a-fA-F]{6}").ma
             while (index < run.text.length) {
                 val code = run.text.codePointAt(index)
                 val size = Character.charCount(code)
-                if (code in 0xe5fa..0xe6b7 || code in 0xe700..0xe8ef || code in 0xf000..0xf2e0 || code in 0xf400..0xf533 || code in 0xf0001..0xf1af0) {
-                    addStyle(SpanStyle(fontFamily = FontFamily(Font(R.font.terminal_icons))), start + index, start + index + size)
-                }
+                    if (code in 0xe5fa..0xe6b7 || code in 0xe700..0xe8ef || code in 0xf000..0xf2e0 || code in 0xf400..0xf533 || code in 0xf0001..0xf1af0) {
+                        addStyle(SpanStyle(fontFamily = terminalIconsFontFamily), start + index, start + index + size)
+                    }
                 index += size
             }
         }
@@ -1423,7 +1693,9 @@ private fun SubagentReader(childId: String, model: ZedLinkViewModel, dismiss: ()
                         TextButton(enabled = !model.loadingChildHistory, onClick = { following = false; model.loadEarlierSubagent(child.id) }) { Text(if (model.loadingChildHistory) "Loading…" else "Load earlier activity") }
                     } else if (child.entriesTruncated) item("truncated") { Text("Earlier activity requires an updated desktop bridge.", color = Muted, modifier = Modifier.padding(16.dp)) }
                     itemsIndexed(child.entries, key = { index, _ -> child.entryStartIndex + index }) { index, markdown ->
-                        Message(NativeEntry.parse(markdown), child.isActive && index == child.entries.lastIndex)
+                        val childAgentLabel = model.state.threads.firstOrNull { it.id == model.state.selectedThreadId }?.agentName ?: "Zed Agent"
+                        val parsed = remember(markdown, childAgentLabel) { NativeEntry.parse(markdown, childAgentLabel) }
+                        Message(parsed, child.isActive && index == child.entries.lastIndex)
                     }
                     items(model.state.snapshot?.approvals?.filter { it.subagentId == childId }.orEmpty(), key = { "approval:${it.subagentId}:${it.turnId}:${it.id}" }) { ApprovalCard(it, model) }
                     if (child.entries.isEmpty()) item("waiting") { Text("Waiting for the first activity…", color = Muted, modifier = Modifier.padding(16.dp)) }

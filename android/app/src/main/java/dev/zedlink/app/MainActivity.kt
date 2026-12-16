@@ -21,6 +21,10 @@ class MainActivity : ComponentActivity() {
     private val notificationPermission = registerForActivityResult(ActivityResultContracts.RequestPermission()) { allowed ->
         model.notificationPermissionResult(allowed)
     }
+    private val fcmNotificationPermission = registerForActivityResult(ActivityResultContracts.RequestPermission()) { allowed ->
+        if (allowed) model.enableFcmPush()
+        else model.reportFcmPermissionDenied()
+    }
     // Unconditional registration keeps the result available after activity/process recreation.
     private val pairingScanner = registerForActivityResult(ScanContract(), ::acceptPairingScanResult)
     internal fun acceptPairingScanResult(result: ScanIntentResult) {
@@ -62,12 +66,27 @@ class MainActivity : ComponentActivity() {
         if (Build.VERSION.SDK_INT >= 33) notificationPermission.launch(Manifest.permission.POST_NOTIFICATIONS)
         else model.notificationPermissionResult(true)
     }
+    fun enableFcmNotifications() {
+        if (Build.VERSION.SDK_INT >= 33 &&
+            ContextCompat.checkSelfPermission(this, Manifest.permission.POST_NOTIFICATIONS) != PackageManager.PERMISSION_GRANTED
+        ) {
+            fcmNotificationPermission.launch(Manifest.permission.POST_NOTIFICATIONS)
+        } else {
+            model.enableFcmPush()
+        }
+    }
     private fun handleNotification(intent: Intent) {
         val receipt = model.approvalNotifications.consume(intent)
         if (receipt == null && intent.hasExtra("zedlink_notification_receipt")) model.expiredNotification()
         receipt?.let { (data, action) ->
             val locked = getSystemService(android.app.KeyguardManager::class.java).isDeviceLocked
             model.handleApprovalNotification(data, if (locked) "review" else action)
+        }
+        val pushThreadId = intent.getStringExtra("zedlink_push_thread_id")
+        val pushGatewayId = intent.getStringExtra("zedlink_push_gateway_id")
+        val pushTargetId = intent.getStringExtra("zedlink_push_target_id")
+        if (!pushThreadId.isNullOrBlank()) {
+            model.openThreadFromPush(pushGatewayId, pushTargetId, pushThreadId)
         }
         val link = when (intent.action) {
             Intent.ACTION_VIEW -> intent.dataString
@@ -80,6 +99,9 @@ class MainActivity : ComponentActivity() {
         intent.clipData = null
         intent.removeExtra(Intent.EXTRA_TEXT)
         intent.removeExtra("zedlink_notification_receipt")
+        intent.removeExtra("zedlink_push_thread_id")
+        intent.removeExtra("zedlink_push_gateway_id")
+        intent.removeExtra("zedlink_push_target_id")
     }
     override fun onNewIntent(intent: Intent) {
         super.onNewIntent(intent)

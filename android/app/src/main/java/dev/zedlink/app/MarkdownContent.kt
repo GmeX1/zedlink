@@ -22,8 +22,12 @@ import androidx.compose.ui.Modifier
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.graphics.asImageBitmap
 import androidx.compose.ui.platform.LocalClipboardManager
+import androidx.compose.ui.platform.LocalUriHandler
 import androidx.compose.ui.text.AnnotatedString
+import androidx.compose.ui.text.LinkAnnotation
+import androidx.compose.ui.text.LinkInteractionListener
 import androidx.compose.ui.text.SpanStyle
+import androidx.compose.ui.text.TextLinkStyles
 import androidx.compose.ui.text.buildAnnotatedString
 import androidx.compose.ui.text.font.FontFamily
 import androidx.compose.ui.text.font.FontStyle
@@ -39,25 +43,96 @@ import kotlinx.coroutines.withContext
 val LocalMermaidRenderer = staticCompositionLocalOf<suspend (String) -> ByteArray?> { { null } }
 val LocalMermaidScope = staticCompositionLocalOf { "" }
 
-private val inlinePattern = Regex("`([^`]+)`|\\*\\*(.+?)\\*\\*|__(.+?)__|\\*([^*]+)\\*|_([^_]+)_|~~(.+?)~~|\\[([^]]+)]\\(([^)]+)\\)")
-fun inlineMarkdown(text: String): AnnotatedString = buildAnnotatedString {
+// Priority order: inline code -> Markdown link (supporting balanced parens) -> bare http(s) URL -> bold -> italic -> strikethrough.
+private val inlinePattern = Regex(
+    "`([^`]+)`" +
+        "|\\[([^]]+)]\\(([^\\s()]+(?:\\([^\\s()]*\\)[^\\s()]*)*)\\)" +
+        "|(https?://[^\\s<>\\]]+)" +
+        "|\\*\\*(.+?)\\*\\*" +
+        "|__(.+?)__" +
+        "|\\*([^*\\n]+)\\*" +
+        "|(?<![\\w])_([^_\\n]+)_(?![\\w])" +
+        "|~~(.+?)~~"
+)
+
+private val defaultLinkColor = Color(0xFF4C9AFF)
+
+private fun isWebUrl(url: String): Boolean {
+    if (!(url.startsWith("https://", ignoreCase = true) || url.startsWith("http://", ignoreCase = true))) return false
+    val uri = runCatching { java.net.URI(url) }.getOrNull() ?: return false
+    return !uri.host.isNullOrBlank()
+}
+
+private fun trimTrailingPunctuation(url: String): Pair<String, String> {
+    var end = url.length
+    while (end > 0 && url[end - 1] in ".,;:!?)") {
+        if (url[end - 1] == ')' && url.substring(0, end).count { it == '(' } >= url.substring(0, end).count { it == ')' }) {
+            break
+        }
+        end--
+    }
+    return url.substring(0, end) to url.substring(end)
+}
+
+fun inlineMarkdown(
+    text: String,
+    linkColor: Color = defaultLinkColor,
+    linkListener: LinkInteractionListener? = null,
+    insideLink: Boolean = false,
+): AnnotatedString = buildAnnotatedString {
+    val linkSpanStyle = SpanStyle(color = linkColor, textDecoration = TextDecoration.Underline)
+    val linkTextStyles = TextLinkStyles(style = linkSpanStyle)
     var offset = 0
     inlinePattern.findAll(text).forEach { match ->
         append(text.substring(offset, match.range.first))
-        val group = (1..8).first { match.groups[it] != null }
-        val value = match.groups[group]!!.value
-        val style = when (group) {
-            1 -> SpanStyle(fontFamily = FontFamily.Monospace)
-            2, 3 -> SpanStyle(fontWeight = FontWeight.Bold)
-            4, 5 -> SpanStyle(fontStyle = FontStyle.Italic)
-            6 -> SpanStyle(textDecoration = TextDecoration.LineThrough)
-            else -> SpanStyle(textDecoration = TextDecoration.Underline)
+        when {
+            match.groups[1] != null -> {
+                pushStyle(SpanStyle(fontFamily = FontFamily.Monospace))
+                append(match.groups[1]!!.value)
+                pop()
+            }
+            match.groups[2] != null && match.groups[3] != null -> {
+                val label = match.groups[2]!!.value
+                val url = match.groups[3]!!.value.trim()
+                if (!insideLink && isWebUrl(url)) {
+                    pushLink(LinkAnnotation.Url(url = url, styles = linkTextStyles, linkInteractionListener = linkListener))
+                    append(inlineMarkdown(label, linkColor, linkListener, insideLink = true))
+                    pop()
+                } else {
+                    pushStyle(linkSpanStyle)
+                    append(inlineMarkdown(label, linkColor, linkListener, insideLink = true))
+                    pop()
+                }
+            }
+            match.groups[4] != null -> {
+                val (cleanUrl, suffix) = trimTrailingPunctuation(match.groups[4]!!.value)
+                if (!insideLink && cleanUrl.isNotEmpty() && isWebUrl(cleanUrl)) {
+                    pushLink(LinkAnnotation.Url(url = cleanUrl, styles = linkTextStyles, linkInteractionListener = linkListener))
+                    append(cleanUrl)
+                    pop()
+                } else {
+                    append(cleanUrl)
+                }
+                if (suffix.isNotEmpty()) append(suffix)
+            }
+            match.groups[5] != null || match.groups[6] != null -> {
+                val content = (match.groups[5] ?: match.groups[6])!!.value
+                pushStyle(SpanStyle(fontWeight = FontWeight.Bold))
+                append(inlineMarkdown(content, linkColor, linkListener, insideLink))
+                pop()
+            }
+            match.groups[7] != null || match.groups[8] != null -> {
+                val content = (match.groups[7] ?: match.groups[8])!!.value
+                pushStyle(SpanStyle(fontStyle = FontStyle.Italic))
+                append(inlineMarkdown(content, linkColor, linkListener, insideLink))
+                pop()
+            }
+            match.groups[9] != null -> {
+                pushStyle(SpanStyle(textDecoration = TextDecoration.LineThrough))
+                append(inlineMarkdown(match.groups[9]!!.value, linkColor, linkListener, insideLink))
+                pop()
+            }
         }
-        pushStyle(style)
-        if (group == 7) pushStringAnnotation("URL", match.groups[8]!!.value)
-        append(if (group == 1) AnnotatedString(value) else inlineMarkdown(value))
-        if (group == 7) pop()
-        pop()
         offset = match.range.last + 1
     }
     append(text.substring(offset))
@@ -66,26 +141,52 @@ fun inlineMarkdown(text: String): AnnotatedString = buildAnnotatedString {
 @Composable
 fun NativeMarkdown(text: String, modifier: Modifier, ink: Color, muted: Color, line: Color, surface: Color) {
     val blocks = remember(text) { MarkdownDocument.parse(text) }
+    val linkColor = Blue
+    val uriHandler = LocalUriHandler.current
+    val clipboard = LocalClipboardManager.current
+    val safeLinkListener = remember(uriHandler) {
+        LinkInteractionListener { link ->
+            val url = (link as? LinkAnnotation.Url)?.url ?: return@LinkInteractionListener
+            runCatching { uriHandler.openUri(url) }
+        }
+    }
     Column(modifier, verticalArrangement = Arrangement.spacedBy(10.dp)) {
         blocks.forEach { block ->
             when (block) {
-                is MarkdownBlock.Paragraph -> Text(inlineMarkdown(block.text), color = ink, fontSize = 15.sp, lineHeight = 23.sp)
-                is MarkdownBlock.Heading -> Text(inlineMarkdown(block.text), color = ink, fontWeight = FontWeight.Bold, fontSize = if (block.level <= 2) 20.sp else 17.sp)
-                is MarkdownBlock.Item -> Row(Modifier.padding(start = (block.indent.coerceAtMost(16) * 6).dp), verticalAlignment = Alignment.Top) {
-                    Text(block.marker, color = ink, modifier = Modifier.widthIn(min = 18.dp).padding(end = 8.dp))
-                    Text(inlineMarkdown(block.text), color = ink, fontSize = 15.sp, lineHeight = 23.sp, modifier = Modifier.weight(1f))
+                is MarkdownBlock.Paragraph -> {
+                    val styled = remember(block.text, linkColor, safeLinkListener) { inlineMarkdown(block.text, linkColor, safeLinkListener) }
+                    Text(styled, color = ink, fontSize = 15.sp, lineHeight = 23.sp)
                 }
-                is MarkdownBlock.Quote -> Text(inlineMarkdown(block.text), color = muted, modifier = Modifier.border(1.dp, line).padding(10.dp))
+                is MarkdownBlock.Heading -> {
+                    val styled = remember(block.text, linkColor, safeLinkListener) { inlineMarkdown(block.text, linkColor, safeLinkListener) }
+                    Text(styled, color = ink, fontWeight = FontWeight.Bold, fontSize = if (block.level <= 2) 20.sp else 17.sp)
+                }
+                is MarkdownBlock.Item -> Row(Modifier.padding(start = (block.indent.coerceAtMost(16) * 6).dp), verticalAlignment = Alignment.Top) {
+                    val styled = remember(block.text, linkColor, safeLinkListener) { inlineMarkdown(block.text, linkColor, safeLinkListener) }
+                    Text(block.marker, color = ink, modifier = Modifier.widthIn(min = 18.dp).padding(end = 8.dp))
+                    Text(styled, color = ink, fontSize = 15.sp, lineHeight = 23.sp, modifier = Modifier.weight(1f))
+                }
+                is MarkdownBlock.Quote -> {
+                    val styled = remember(block.text, linkColor, safeLinkListener) { inlineMarkdown(block.text, linkColor, safeLinkListener) }
+                    Text(styled, color = muted, modifier = Modifier.border(1.dp, line).padding(10.dp))
+                }
                 is MarkdownBlock.Code -> if (block.language.split(' ').firstOrNull().equals("mermaid", ignoreCase = true)) {
                     MermaidDiagram(block.text, ink, muted, line, surface)
                 } else Column(Modifier.fillMaxWidth().background(surface).border(1.dp, line).padding(10.dp)) {
-                    if (block.language.isNotEmpty()) Text(block.language, color = muted, fontSize = 11.sp)
+                    var copied by remember(block.text) { mutableStateOf(false) }
+                    LaunchedEffect(copied) { if (copied) { delay(1800); copied = false } }
+                    Row(Modifier.fillMaxWidth(), verticalAlignment = Alignment.CenterVertically) {
+                        Text(block.language.ifEmpty { "code" }, color = muted, fontSize = 11.sp, modifier = Modifier.weight(1f))
+                        TextButton(onClick = { clipboard.setText(AnnotatedString(block.text)); copied = true }, contentPadding = PaddingValues(horizontal = 8.dp, vertical = 2.dp)) {
+                            Text(if (copied) "Copied" else "Copy", fontSize = 11.sp)
+                        }
+                    }
                     Text(block.text, color = ink, fontFamily = FontFamily.Monospace, fontSize = 12.sp, softWrap = true)
                 }
                 MarkdownBlock.Rule -> Box(Modifier.fillMaxWidth().height(1.dp).background(line))
                 is MarkdownBlock.Table -> Column(Modifier.horizontalScroll(rememberScrollState()).border(1.dp, line)) {
-                    MarkdownTableRow(block.headers, block.alignments, true, ink, line, surface)
-                    block.rows.forEach { MarkdownTableRow(it, block.alignments, false, ink, line, surface) }
+                    MarkdownTableRow(block.headers, block.alignments, true, ink, line, surface, safeLinkListener)
+                    block.rows.forEach { MarkdownTableRow(it, block.alignments, false, ink, line, surface, safeLinkListener) }
                 }
             }
         }
@@ -126,11 +227,21 @@ private fun MermaidDiagram(source: String, ink: Color, muted: Color, line: Color
 }
 
 @Composable
-private fun MarkdownTableRow(cells: List<String>, alignments: List<ColumnAlignment>, header: Boolean, ink: Color, line: Color, surface: Color) {
+private fun MarkdownTableRow(
+    cells: List<String>,
+    alignments: List<ColumnAlignment>,
+    header: Boolean,
+    ink: Color,
+    line: Color,
+    surface: Color,
+    linkListener: LinkInteractionListener,
+) {
+    val linkColor = Blue
     Column {
         Row(Modifier.background(if (header) surface else Color.Transparent), verticalAlignment = Alignment.Top) {
             cells.forEachIndexed { index, text ->
-                Text(inlineMarkdown(text), color = ink, fontSize = 14.sp,
+                val styled = remember(text, linkColor, linkListener) { inlineMarkdown(text, linkColor, linkListener) }
+                Text(styled, color = ink, fontSize = 14.sp,
                     fontWeight = if (header) FontWeight.Bold else FontWeight.Normal,
                     textAlign = when (alignments[index]) { ColumnAlignment.LEADING -> TextAlign.Start; ColumnAlignment.CENTER -> TextAlign.Center; ColumnAlignment.TRAILING -> TextAlign.End },
                     modifier = Modifier.width(156.dp).padding(10.dp))

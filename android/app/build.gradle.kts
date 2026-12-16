@@ -4,6 +4,18 @@ plugins {
     id("org.jetbrains.kotlin.plugin.compose")
 }
 
+val hasGoogleServicesJson =
+    file("google-services.json").exists() || file("src/fcm/google-services.json").exists()
+if (hasGoogleServicesJson) {
+    apply(plugin = "com.google.gms.google-services")
+}
+
+tasks.configureEach {
+    if (name.contains("Foss", ignoreCase = true) && name.contains("GoogleServices", ignoreCase = true)) {
+        enabled = false
+    }
+}
+
 android {
     namespace = "dev.zedlink.app"
     compileSdk = 35
@@ -12,10 +24,23 @@ android {
         applicationId = "dev.zedlink.app"
         minSdk = 26
         targetSdk = 35
-        versionCode = 21
-        versionName = "0.2.19"
-        buildConfigField("String", "UI_REVISION", "\"2026.11.30.2\"")
+        versionCode = 27
+        versionName = "0.3.5"
+        buildConfigField("String", "UI_REVISION", "\"2026.12.16.6\"")
         testInstrumentationRunner = "androidx.test.runner.AndroidJUnitRunner"
+    }
+    flavorDimensions += "push"
+    productFlavors {
+        create("fcm") {
+            dimension = "push"
+            versionNameSuffix = "-fcm"
+            buildConfigField("boolean", "FCM_FLAVOR", "true")
+        }
+        create("foss") {
+            dimension = "push"
+            versionNameSuffix = "-foss"
+            buildConfigField("boolean", "FCM_FLAVOR", "false")
+        }
     }
     buildTypes {
         release {
@@ -46,6 +71,9 @@ dependencies {
     implementation("org.jetbrains.kotlinx:kotlinx-coroutines-android:1.9.0")
     implementation("com.squareup.okhttp3:okhttp:4.12.0")
     implementation("com.journeyapps:zxing-android-embedded:4.3.0")
+    "fcmImplementation"(platform("com.google.firebase:firebase-bom:33.9.0"))
+    "fcmImplementation"("com.google.firebase:firebase-messaging-ktx")
+    "fcmImplementation"("org.jetbrains.kotlinx:kotlinx-coroutines-play-services:1.9.0")
     testImplementation("junit:junit:4.13.2")
     androidTestImplementation("androidx.test.ext:junit:1.2.1")
     androidTestImplementation("androidx.test.espresso:espresso-core:3.6.1")

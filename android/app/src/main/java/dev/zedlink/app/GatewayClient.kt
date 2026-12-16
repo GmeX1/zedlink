@@ -1,39 +1,76 @@
 package dev.zedlink.app
 
 import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.suspendCancellableCoroutine
 import kotlinx.coroutines.withContext
+import okhttp3.*
+import okhttp3.MediaType.Companion.toMediaType
+import okhttp3.RequestBody.Companion.toRequestBody
 import org.json.JSONObject
 import java.io.IOException
-import java.net.HttpURLConnection
 import java.net.URI
-import java.net.URL
 import java.util.UUID
-import java.io.ByteArrayOutputStream
-import okhttp3.*
+import kotlin.coroutines.resume
+import kotlin.coroutines.resumeWithException
 
 class GatewayException(message: String, val code: String? = null) : IOException(message)
 
-class GatewayClient(private val profile: ConnectionProfile, private val token: String?, private val targetId: String? = null) {
+class GatewayClient(
+    private val profile: ConnectionProfile,
+    private val token: String?,
+    private val targetId: String? = null,
+    val tlsPinSha256: String? = null,
+    connectTimeoutMs: Long = 10_000L,
+    readTimeoutMs: Long = 20_000L,
+) {
     private val origin = profile.endpoint.trimEnd('/')
+    val endpointOrigin: String get() = origin
+    val isDirectLan: Boolean get() = tlsPinSha256 != null
 
-    suspend fun gatewayId(): String = request("/v1/gateway").getString("gateway_id")
-
-    suspend fun verifyIdentity() {
-        if (!gatewayId().equals(profile.gatewayId, ignoreCase = true)) throw GatewayException("Gateway identity changed. Pair this address again.")
+    private val httpClient: OkHttpClient = if (tlsPinSha256 != null) {
+        PinnedTls.pinnedLanClient(tlsPinSha256, connectTimeoutMs, readTimeoutMs)
+    } else {
+        PinnedTls.standardClient(connectTimeoutMs, readTimeoutMs)
     }
 
-    suspend fun pair(code: String, deviceName: String): Pair<String, String> {
-        verifyIdentity()
+    suspend fun discover(): GatewayDiscovery {
+        val result = request("/v1/gateway")
+        val gatewayId = result.getString("gateway_id")
+        val lanObj = result.optJSONObject("lan")
+        val lan = if (lanObj != null) {
+            val port = lanObj.optInt("port", -1)
+            val fp = PinnedTls.normalizePin(lanObj.optString("tls_sha256", ""))
+            val mdnsHost = lanObj.optString("mdns_host", "").takeIf { it.isNotBlank() && it != "null" }
+            if (port in 1..65535 && fp != null) LanRouteHint(port, fp, mdnsHost) else null
+        } else null
+        return GatewayDiscovery(gatewayId, lan)
+    }
+
+    suspend fun gatewayId(): String = discover().gatewayId
+
+    suspend fun verifyIdentity(): GatewayDiscovery {
+        val info = discover()
+        if (!info.gatewayId.equals(profile.gatewayId, ignoreCase = true)) {
+            throw GatewayException("Gateway identity changed. Pair this address again.")
+        }
+        return info
+    }
+
+    suspend fun pair(code: String, deviceName: String): Triple<String, String, LanRouteHint?> {
+        val info = verifyIdentity()
         val body = JSONObject().put("code", code).put("device_name", deviceName)
         val result = request("/v1/pair", body)
-        if (!result.optString("gateway_id").equals(profile.gatewayId, ignoreCase = true)) throw GatewayException("Pairing identity did not match.")
+        if (!result.optString("gateway_id").equals(profile.gatewayId, ignoreCase = true)) {
+            throw GatewayException("Pairing identity did not match.")
+        }
         val nextToken = result.optString("token")
-        if (!nextToken.matches(Regex("[0-9a-f]{64}"))) throw GatewayException("Gateway returned an invalid credential.")
-        return result.getString("device_id") to nextToken
+        if (!nextToken.matches(Regex("[0-9a-f]{64}"))) {
+            throw GatewayException("Gateway returned an invalid credential.")
+        }
+        return Triple(result.getString("device_id"), nextToken, info.lan)
     }
 
     suspend fun rpc(method: String, params: JSONObject = JSONObject(), requestId: String = UUID.randomUUID().toString()): JSONObject {
-        verifyIdentity()
         val body = JSONObject()
             .put("version", 1)
             .put("request_id", requestId)
@@ -48,15 +85,39 @@ class GatewayClient(private val profile: ConnectionProfile, private val token: S
         return envelope.optJSONObject("result") ?: throw GatewayException("Gateway response was incomplete.")
     }
 
+    suspend fun fcmStatus(): Pair<Boolean, Boolean> {
+        val result = request("/v1/notifications/fcm", authorized = true)
+        return result.optBoolean("supported") to result.optBoolean("enabled")
+    }
+
+    suspend fun registerFcm(fcmToken: String): Boolean {
+        val result = request("/v1/notifications/fcm", JSONObject().put("token", fcmToken), authorized = true)
+        return result.optBoolean("enabled")
+    }
+
+    suspend fun unregisterFcm(): Boolean {
+        val result = request("/v1/notifications/fcm", methodOverride = "DELETE", authorized = true)
+        return !result.optBoolean("enabled", true)
+    }
+
+    suspend fun testFcm(): Boolean {
+        val result = request("/v1/notifications/fcm/test", JSONObject(), authorized = true)
+        return result.optBoolean("delivered")
+    }
+
     fun eventStream(threadId: String, afterSequence: Int, onEvent: (JSONObject) -> Unit, onFailure: (Throwable) -> Unit): WebSocket {
         val credential = token ?: throw GatewayException("Pair this device first.")
         val base = URI(origin)
         val target = targetId?.let { "&target_id=${java.net.URLEncoder.encode(it, "UTF-8")}" }.orEmpty()
         val url = "wss://${base.rawAuthority}/v1/events?thread_id=${java.net.URLEncoder.encode(threadId, "UTF-8")}&after_sequence=$afterSequence$target"
-        val request = Request.Builder().url(url).header("Sec-WebSocket-Protocol", "zedlink-v1, zedlink-token-$credential").build()
+        val request = Request.Builder()
+            .url(url)
+            .header("skip_zrok_interstitial", "true")
+            .header("Sec-WebSocket-Protocol", "zedlink-v1, zedlink-token-$credential")
+            .build()
         val completed = java.util.concurrent.atomic.AtomicBoolean(false)
         fun failed(error: Throwable) { if (completed.compareAndSet(false, true)) onFailure(error) }
-        return socketClient.newWebSocket(request, object : WebSocketListener() {
+        return httpClient.newWebSocket(request, object : WebSocketListener() {
             override fun onMessage(webSocket: WebSocket, text: String) {
                 runCatching {
                     val envelope = JSONObject(text)
@@ -70,65 +131,83 @@ class GatewayClient(private val profile: ConnectionProfile, private val token: S
         })
     }
 
-    private suspend fun request(path: String, body: JSONObject? = null, authorized: Boolean = false): JSONObject = withContext(Dispatchers.IO) {
-        ConnectionLinks.endpoint(origin)
-        val url = URL(origin + path)
-        if (url.protocol != "https") throw GatewayException("ZedLink requires a trusted HTTPS address.")
-        val connection = (url.openConnection() as HttpURLConnection).apply {
-            instanceFollowRedirects = false
-            connectTimeout = 10_000
-            readTimeout = 20_000
-            requestMethod = if (body == null) "GET" else "POST"
-            setRequestProperty("Accept", "application/json")
-            if (body != null) setRequestProperty("Content-Type", "application/json")
-            if (authorized) {
-                val credential = token ?: throw GatewayException("Pair this device first.")
-                setRequestProperty("Authorization", "Bearer $credential")
-            }
-            doOutput = body != null
+    private suspend fun request(
+        path: String,
+        body: JSONObject? = null,
+        authorized: Boolean = false,
+        methodOverride: String? = null,
+    ): JSONObject = withContext(Dispatchers.IO) {
+        val uri = ConnectionLinks.endpoint(origin)
+        if (tlsPinSha256 != null && !PinnedTls.isPrivateIpLiteral(uri.host.orEmpty())) {
+            throw GatewayException("Pinned TLS is restricted to private LAN addresses.")
         }
-        var phase = "connect"
-        var submissionStarted = false
+        val method = methodOverride ?: if (body == null) "GET" else "POST"
+        val reqBuilder = Request.Builder()
+            .url(origin + path)
+            .header("Accept", "application/json")
+            .header("skip_zrok_interstitial", "true")
+        if (authorized) {
+            val credential = token ?: throw GatewayException("Pair this device first.")
+            reqBuilder.header("Authorization", "Bearer $credential")
+        }
+        when (method) {
+            "GET" -> reqBuilder.get()
+            "DELETE" -> reqBuilder.delete()
+            else -> reqBuilder.method(method, (body?.toString() ?: "{}").toRequestBody(jsonMediaType))
+        }
+        val phase = if (body != null) "send" else "connect"
+        val submissionStarted = body != null
+        val call = httpClient.newCall(reqBuilder.build())
         try {
-            // Keep connect/write inside the cleanup boundary, including timeouts.
-            connection.connect()
-            if (body != null) {
-                phase = "send"
-                connection.outputStream.use {
-                    submissionStarted = true
-                    it.write(body.toString().toByteArray(Charsets.UTF_8))
-                }
+            suspendCancellableCoroutine<JSONObject> { cont ->
+                cont.invokeOnCancellation { runCatching { call.cancel() } }
+                call.enqueue(object : Callback {
+                    override fun onFailure(call: Call, e: IOException) {
+                        if (!cont.isActive) return
+                        if (e is java.net.SocketTimeoutException) {
+                            val operation = when (path) { "/v1/gateway" -> "discovery"; "/v1/pair" -> "pairing"; else -> "request" }
+                            cont.resumeWithException(GatewayTimeoutException(operation, phase, submissionStarted).apply { initCause(e) })
+                        } else {
+                            cont.resumeWithException(e)
+                        }
+                    }
+
+                    override fun onResponse(call: Call, response: Response) {
+                        try {
+                            response.use { res ->
+                                val status = res.code
+                                if (status in 300..399) throw GatewayException("Gateway redirects are not allowed.")
+                                val bytes = res.body?.use { responseBody ->
+                                    val source = responseBody.source()
+                                    source.request(1_048_577L)
+                                    if (source.buffer.size > 1_048_576L) {
+                                        throw GatewayException("Gateway response was too large.")
+                                    }
+                                    source.buffer.clone().readByteArray()
+                                } ?: ByteArray(0)
+                                val objectValue = runCatching { JSONObject(bytes.toString(Charsets.UTF_8)) }
+                                    .getOrElse { throw GatewayException("Gateway returned an invalid response.") }
+                                if (status !in 200..299) {
+                                    val code = objectValue.optJSONObject("error")?.optString("code") ?: objectValue.optString("error", "HTTP $status")
+                                    throw GatewayException(apiMessage(code), code)
+                                }
+                                if (cont.isActive) cont.resume(objectValue)
+                            }
+                        } catch (t: Throwable) {
+                            if (cont.isActive) cont.resumeWithException(t)
+                        }
+                    }
+                })
             }
-            phase = "response"
-            val status = connection.responseCode
-            if (status in 300..399) throw GatewayException("Gateway redirects are not allowed.")
-            val stream = if (status in 200..299) connection.inputStream else connection.errorStream
-            val bytes = stream?.use { input ->
-                val output = ByteArrayOutputStream()
-                val buffer = ByteArray(8192)
-                while (output.size() <= 1_048_576) {
-                    val count = input.read(buffer)
-                    if (count < 0) break
-                    output.write(buffer, 0, count)
-                }
-                output.toByteArray()
-            } ?: ByteArray(0)
-            if (bytes.size > 1_048_576) throw GatewayException("Gateway response was too large.")
-            val objectValue = runCatching { JSONObject(bytes.toString(Charsets.UTF_8)) }
-                .getOrElse { throw GatewayException("Gateway returned an invalid response.") }
-            if (status !in 200..299) {
-                val code = objectValue.optJSONObject("error")?.optString("code") ?: objectValue.optString("error", "HTTP $status")
-                throw GatewayException(apiMessage(code), code)
-            }
-            objectValue
         } catch (error: java.net.SocketTimeoutException) {
+            if (error is GatewayTimeoutException) throw error
             val operation = when (path) { "/v1/gateway" -> "discovery"; "/v1/pair" -> "pairing"; else -> "request" }
             throw GatewayTimeoutException(operation, phase, submissionStarted).apply { initCause(error) }
-        } finally { connection.disconnect() }
+        }
     }
 
     companion object {
-        private val socketClient = OkHttpClient()
+        private val jsonMediaType = "application/json; charset=utf-8".toMediaType()
 
         fun profileFromPairingLink(text: String): Pair<ConnectionProfile, String?> = ConnectionLinks.parse(text)
 
@@ -141,6 +220,10 @@ class GatewayClient(private val profile: ConnectionProfile, private val token: S
             "UNSUPPORTED_FILE" -> "This file is binary or is not UTF-8 text. Open it in desktop Zed."
             "FILE_UNAVAILABLE" -> "This file is missing or excluded from remote project access."
             "FILE_TOO_LARGE" -> "This file exceeds the supported size limit."
+            "FCM_NOT_CONFIGURED" -> "FCM is not configured on this gateway."
+            "NOTIFICATIONS_DISABLED" -> "FCM push is not registered for this device yet."
+            "SUBSCRIPTION_EXPIRED" -> "FCM registration expired. Enable FCM push again."
+            "PUSH_FAILED" -> "Gateway could not deliver push to Firebase."
             else -> code.ifBlank { "Gateway request failed." }
         }
     }

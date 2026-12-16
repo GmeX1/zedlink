@@ -6,10 +6,33 @@ data class ConnectionProfile(
     val gatewayId: String,
     val id: String = java.util.UUID.randomUUID().toString(),
     val route: String = "Private HTTPS",
+    val lanTlsSha256: String? = null,
+    val lanPort: Int? = null,
+    val lanMdnsHost: String? = null,
+)
+
+data class LanRouteHint(
+    val port: Int,
+    val tlsSha256: String,
+    val mdnsHost: String?,
+)
+
+data class GatewayDiscovery(
+    val gatewayId: String,
+    val lan: LanRouteHint? = null,
 )
 
 data class ZedTarget(val id: String, val label: String, val available: Boolean)
 data class AgentOption(val id: String, val name: String, val kind: String)
+data class WorkspaceOption(val workspaceId: String, val projectName: String, val projectRoot: String)
+data class HistoryThread(
+    val id: String,
+    val title: String,
+    val updatedAtMs: Long?,
+    val projectName: String?,
+    val projectRoot: String?,
+    val workspaceOpen: Boolean,
+)
 
 data class NativeThread(
     val id: String,
@@ -19,7 +42,23 @@ data class NativeThread(
     val agentName: String = "Zed Agent", val retrying: Boolean = false, val failed: Boolean = false,
     val approvalCount: Int? = null, val inputCount: Int? = null,
     val isExternalAcp: Boolean = false,
+    val projectName: String? = null,
+    val projectRoot: String? = null,
+    val workspaceId: String? = null,
+    val updatedAtMs: Long? = null,
 )
+
+fun formatRelativeTime(timestampMs: Long?, nowMs: Long = System.currentTimeMillis()): String? {
+    if (timestampMs == null || timestampMs <= 0L) return null
+    val diffSec = ((nowMs - timestampMs) / 1000L).coerceAtLeast(0L)
+    return when {
+        diffSec < 60L -> "just now"
+        diffSec < 3600L -> "${diffSec / 60L}m ago"
+        diffSec < 86400L -> "${diffSec / 3600L}h ago"
+        diffSec < 86400L * 30L -> "${diffSec / 86400L}d ago"
+        else -> "${diffSec / (86400L * 30L)}mo ago"
+    }
+}
 
 enum class SessionActivity(val label: String) {
     APPROVAL("Approval needed"), INPUT("Input needed"), FAILED("Request failed"),
@@ -93,11 +132,26 @@ data class NativeEditReview(
 }
 data class NativeModelOption(val id: String, val modelId: String, val providerId: String, val name: String)
 data class NativeAgentProfile(val id: String, val name: String)
+data class AcpConfigChoice(val value: String, val label: String, val group: String? = null)
+data class AcpConfigOption(
+    val id: String,
+    val label: String,
+    val kind: String, // "select", "boolean", "mode"
+    val currentValue: String? = null,
+    val currentBool: Boolean? = null,
+    val readOnly: Boolean = false,
+    val choices: List<AcpConfigChoice> = emptyList(),
+)
 data class NativeThreadSettings(
     val modelId: String?, val providerId: String?, val models: List<NativeModelOption>,
     val usedTokens: Int?, val maxTokens: Int?,
     val profileId: String? = null, val profiles: List<NativeAgentProfile> = emptyList(),
     val thinkingEnabled: Boolean? = null, val thinkingSupported: Boolean = false, val thinkingCanDisable: Boolean = false,
+    val configurationOwner: String = "native",
+    val editable: Boolean = true,
+    val acpConfigOptions: List<AcpConfigOption> = emptyList(),
+    val acpActiveModelLabel: String? = null,
+    val acpEffortLabel: String? = null,
 )
 data class NativeRewindPoint(val id: String, val entryIndex: Int, val entriesRemoved: Int)
 data class NativeSubagent(val id: String, val title: String, val status: String, val currentTurnId: Int?, val entries: List<String>,
@@ -156,6 +210,9 @@ data class ThreadSnapshot(
     val agentError: NativeAgentError? = null,
     val entryMeta: List<NativeEntryMeta?> = emptyList(),
     val activityPhase: String? = null,
+    val draftText: String? = null,
+    val draftRevision: Long? = null,
+    val draftHasMentions: Boolean = false,
 ) {
     val isBusy: Boolean get() = status == "Generating" || currentTurnId != null
     fun waitingForUser(inputs: List<NativeElicitation>) =
@@ -204,18 +261,24 @@ data class NativeEntry(
             Triple("## Context Compaction", EntryKind.CONTEXT, "Context"),
         )
 
-        fun parse(markdown: String): NativeEntry {
+        fun parse(markdown: String, assistantLabel: String = "Zed Agent"): NativeEntry {
             val match = prefixes.firstOrNull { markdown.startsWith(it.first) }
             if (match != null) {
                 val payload = markdown.drop(match.first.length)
-                return NativeEntry(match.second, match.third, removeReasoning(payload).trim(), extractReasoning(payload))
+                val label = if (match.second == EntryKind.ASSISTANT) assistantLabel else match.third
+                return NativeEntry(match.second, label, removeReasoning(payload).trim(), extractReasoning(payload))
             }
             val reasoning = extractReasoning(markdown)
             val cleaned = removeReasoning(markdown).trim()
             if (cleaned.startsWith("**Tool Call: ")) {
+                val closeMarker = cleaned.indexOf("**\n", startIndex = 13)
                 val first = cleaned.lineSequence().firstOrNull().orEmpty()
-                val name = first.removePrefix("**Tool Call: ").removeSuffix("**")
-                val status = cleaned.lineSequence().drop(1).firstOrNull()?.takeIf { it.startsWith("Status: ") }?.removePrefix("Status: ")
+                val (name, rest) = if (closeMarker > 13) {
+                    cleaned.substring(13, closeMarker).replace('\n', ' ').trim() to cleaned.substring(closeMarker + 3)
+                } else {
+                    first.removePrefix("**Tool Call: ").removeSuffix("**").trim() to cleaned.substringAfter('\n', "")
+                }
+                val status = rest.lineSequence().firstOrNull()?.takeIf { it.startsWith("Status: ") }?.removePrefix("Status: ")?.trim()
                 return NativeEntry(EntryKind.TOOL, "Zed tool", cleaned, reasoning, name, status)
             }
             return NativeEntry(EntryKind.OTHER, "Native entry", cleaned, reasoning)
