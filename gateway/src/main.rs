@@ -5,10 +5,12 @@ use axum::{
     Json, Router,
     body::{Body, Bytes},
     extract::{
-        DefaultBodyLimit, Path as AxumPath, Query, State, WebSocketUpgrade,
+        ConnectInfo, DefaultBodyLimit, Path as AxumPath, Query, Request as AxumRequest, State,
+        WebSocketUpgrade,
         ws::{Message, WebSocket},
     },
     http::{HeaderMap, HeaderName, HeaderValue, StatusCode, header},
+    middleware::{self, Next},
     response::{IntoResponse, Response},
     routing::{get, post},
 };
@@ -39,7 +41,7 @@ use std::{
 #[cfg(unix)]
 use std::{
     fs::Permissions,
-    os::unix::fs::{DirBuilderExt, FileTypeExt, PermissionsExt},
+    os::unix::fs::{DirBuilderExt, FileTypeExt, OpenOptionsExt, PermissionsExt},
     os::unix::net::UnixStream as StdUnixStream,
 };
 #[cfg(windows)]
@@ -87,11 +89,28 @@ struct Inner {
     shutdown: Arc<Notify>,
     push_client: IsahcWebPushClient,
     apns: Option<ApnsProvider>,
+    fcm: Option<FcmProvider>,
+    lan_info: Option<LanInfo>,
+}
+#[derive(Clone, Serialize)]
+struct LanInfo {
+    port: u16,
+    tls_sha256: String,
+    mdns_host: String,
+    mdns_service: &'static str,
 }
 struct ApnsProvider {
     team_id: String,
     key_id: String,
     key_pem: String,
+    client: HttpClient,
+}
+struct FcmProvider {
+    project_id: String,
+    client_email: String,
+    private_key_pem: String,
+    token_uri: String,
+    cached_token: Mutex<Option<(String, Instant)>>,
     client: HttpClient,
 }
 #[derive(Clone)]
@@ -111,12 +130,24 @@ struct Persisted {
     push_subscriptions: Vec<PushSubscription>,
     #[serde(default)]
     apns_devices: Vec<ApnsDevice>,
+    #[serde(default)]
+    fcm_devices: Vec<FcmDevice>,
 }
 #[derive(Clone, Serialize, Deserialize, PartialEq, Eq)]
 struct ApnsDevice {
     device_id: Uuid,
     token: String,
     environment: String,
+}
+#[derive(Clone, Serialize, Deserialize, PartialEq, Eq)]
+struct FcmDevice {
+    device_id: Uuid,
+    token: String,
+}
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct FcmRegistrationRequest {
+    token: String,
 }
 #[derive(Clone, Serialize, Deserialize)]
 struct Device {
@@ -334,8 +365,201 @@ fn application(state: Gateway) -> Router {
             get(apns_status).post(apns_register).delete(apns_unregister),
         )
         .route("/v1/notifications/apns/test", post(apns_test))
+        .route(
+            "/v1/notifications/fcm",
+            get(fcm_status).post(fcm_register).delete(fcm_unregister),
+        )
+        .route("/v1/notifications/fcm/test", post(fcm_test))
         .layer(DefaultBodyLimit::max(MAX_RPC))
         .with_state(state)
+}
+
+async fn require_private_peer(
+    ConnectInfo(peer): ConnectInfo<SocketAddr>,
+    request: AxumRequest,
+    next: Next,
+) -> Response {
+    if !private_ip(peer.ip()) {
+        return (
+            StatusCode::FORBIDDEN,
+            Json(json!({"error": "PRIVATE_NETWORK_REQUIRED"})),
+        )
+            .into_response();
+    }
+    next.run(request).await
+}
+
+fn local_mdns_hostname() -> String {
+    let raw = fs::read_to_string("/etc/hostname")
+        .ok()
+        .or_else(|| std::env::var("HOSTNAME").ok())
+        .or_else(|| std::env::var("COMPUTERNAME").ok())
+        .unwrap_or_else(|| "zedlink".to_owned());
+    let first_label = raw.trim().split('.').next().unwrap_or("zedlink");
+    let sanitized: String = first_label
+        .chars()
+        .map(|c| {
+            if c.is_ascii_alphanumeric() || c == '-' {
+                c.to_ascii_lowercase()
+            } else {
+                '-'
+            }
+        })
+        .take(63)
+        .collect();
+    let trimmed = sanitized.trim_matches('-');
+    let host = if trimmed.is_empty() {
+        "zedlink"
+    } else {
+        trimmed
+    };
+    format!("{host}.local")
+}
+
+fn pem_cert_sha256_hex(cert_pem: &str) -> Result<String> {
+    let mut b64 = String::new();
+    let mut inside = false;
+    for line in cert_pem.lines() {
+        let trimmed = line.trim();
+        if trimmed == "-----BEGIN CERTIFICATE-----" {
+            inside = true;
+            continue;
+        }
+        if trimmed == "-----END CERTIFICATE-----" {
+            break;
+        }
+        if inside {
+            b64.push_str(trimmed);
+        }
+    }
+    if b64.is_empty() {
+        bail!("LAN TLS certificate PEM contains no certificate block");
+    }
+    let der = STANDARD
+        .decode(b64.as_bytes())
+        .context("invalid LAN TLS certificate base64")?;
+    Ok(hex::encode(Sha256::digest(&der)))
+}
+
+fn ensure_lan_tls_identity(directory: &Path, mdns_host: &str) -> Result<(PathBuf, PathBuf, String)> {
+    if !directory.exists() {
+        create_private_dir(directory)?;
+    }
+    if !is_private_dir_metadata(&fs::metadata(directory)?) {
+        bail!("state directory must be private before generating LAN TLS key");
+    }
+    let cert_path = directory.join("lan-cert.pem");
+    let key_path = directory.join("lan-key.pem");
+    if cert_path.exists() && key_path.exists() {
+        if is_private_file_metadata(&fs::metadata(&key_path)?) {
+            if let Ok(cert_pem) = fs::read_to_string(&cert_path) {
+                if let Ok(fp) = pem_cert_sha256_hex(&cert_pem) {
+                    return Ok((cert_path, key_path, fp));
+                }
+            }
+        }
+    }
+    let mut params = rcgen::CertificateParams::new(vec![
+        mdns_host.to_owned(),
+        "zedlink.local".to_owned(),
+        "localhost".to_owned(),
+        "127.0.0.1".to_owned(),
+    ])
+    .context("create LAN TLS certificate params")?;
+    params.distinguished_name.push(
+        rcgen::DnType::CommonName,
+        format!("ZedLink Local ({mdns_host})"),
+    );
+    let key_pair = rcgen::KeyPair::generate_for(&rcgen::PKCS_ECDSA_P256_SHA256)
+        .context("generate LAN TLS key pair")?;
+    let cert = params
+        .self_signed(&key_pair)
+        .context("self-sign LAN TLS certificate")?;
+    let cert_pem = cert.pem();
+    let key_pem = key_pair.serialize_pem();
+    let fp = hex::encode(Sha256::digest(cert.der().as_ref()));
+
+    let tmp_key = directory.join(format!("lan-key-{}.tmp", Uuid::new_v4()));
+    {
+        let mut opts = OpenOptions::new();
+        opts.write(true).create_new(true);
+        #[cfg(unix)]
+        opts.mode(0o600);
+        let mut f = opts.open(&tmp_key)?;
+        set_private_file_permissions(&tmp_key)?;
+        f.write_all(key_pem.as_bytes())?;
+        f.sync_all()?;
+    }
+    #[cfg(windows)]
+    if key_path.exists() {
+        let _ = fs::remove_file(&key_path);
+    }
+    fs::rename(&tmp_key, &key_path)?;
+
+    let tmp_cert = directory.join(format!("lan-cert-{}.tmp", Uuid::new_v4()));
+    {
+        let mut opts = OpenOptions::new();
+        opts.write(true).create_new(true);
+        #[cfg(unix)]
+        opts.mode(0o600);
+        let mut f = opts.open(&tmp_cert)?;
+        set_private_file_permissions(&tmp_cert)?;
+        f.write_all(cert_pem.as_bytes())?;
+        f.sync_all()?;
+    }
+    #[cfg(windows)]
+    if cert_path.exists() {
+        let _ = fs::remove_file(&cert_path);
+    }
+    fs::rename(&tmp_cert, &cert_path)?;
+    Ok((cert_path, key_path, fp))
+}
+
+fn configured_lan_port() -> Result<Option<u16>> {
+    match std::env::var("ZEDLINK_LAN_PORT") {
+        Ok(raw) => {
+            let trimmed = raw.trim();
+            if trimmed.is_empty() || trimmed == "0" {
+                return Ok(None);
+            }
+            let port: u16 = trimmed.parse().context("invalid ZEDLINK_LAN_PORT")?;
+            Ok((port > 0).then_some(port))
+        }
+        Err(std::env::VarError::NotPresent) => Ok(None),
+        Err(_) => bail!("invalid ZEDLINK_LAN_PORT"),
+    }
+}
+
+fn start_mdns_advertiser(gateway_id: Uuid, lan_info: &LanInfo) -> Result<mdns_sd::ServiceDaemon> {
+    let daemon = mdns_sd::ServiceDaemon::new().context("start mDNS daemon")?;
+    // LAN TLS listener binds IPv4 0.0.0.0:<port>; keep mDNS IPv4-only so Android NsdManager
+    // never resolves an unreachable IPv6 address.
+    let _ = daemon.disable_interface(mdns_sd::IfKind::IPv6);
+    let service_type = "_zedlink._tcp.local.";
+    let short_id = &gateway_id.to_string()[..8];
+    let instance_name = format!("zedlink-{short_id}");
+    let host_fqdn = format!("{}.", lan_info.mdns_host.trim_end_matches('.'));
+    let gateway_str = gateway_id.to_string();
+    let properties = [
+        ("v", "1"),
+        ("gw", gateway_str.as_str()),
+        ("fp", lan_info.tls_sha256.as_str()),
+        ("host", lan_info.mdns_host.as_str()),
+    ];
+    let service_info = mdns_sd::ServiceInfo::new(
+        service_type,
+        &instance_name,
+        &host_fqdn,
+        (),
+        lan_info.port,
+        &properties[..],
+    )
+    .context("build mDNS service info")?
+    .enable_addr_auto();
+    daemon
+        .register(service_info)
+        .context("register _zedlink._tcp mDNS service")?;
+    Ok(daemon)
 }
 
 fn is_private_file_metadata(metadata: &fs::Metadata) -> bool {
@@ -570,7 +794,56 @@ async fn run_gateway(
             servers_to_start.push((listener, ListenerTransport::Tls(tls)));
         }
     }
-    let state = Gateway::load(directory, targets, route_origins, tls_identities)?;
+    let lan_server = if let Some(lan_port) = configured_lan_port()? {
+        if addresses.iter().any(|addr| addr.port() == lan_port) {
+            eprintln!("WARNING: ZEDLINK_LAN_PORT {lan_port} collides with a configured listener; disabling Direct LAN listener");
+            None
+        } else {
+            let mdns_host = local_mdns_hostname();
+            let (cert, key, tls_sha256) = ensure_lan_tls_identity(&directory, &mdns_host)?;
+            let tls = RustlsConfig::from_pem_file(&cert, &key)
+                .await
+                .context("load auto-generated LAN TLS identity")?;
+            let lan_info = LanInfo {
+                port: lan_port,
+                tls_sha256,
+                mdns_host,
+                mdns_service: "_zedlink._tcp",
+            };
+            Some((lan_port, tls, lan_info))
+        }
+    } else {
+        None
+    };
+
+    let lan_info_for_state = lan_server.as_ref().map(|(_, _, info)| info.clone());
+    let state = Gateway::load(
+        directory,
+        targets,
+        route_origins,
+        tls_identities,
+        lan_info_for_state,
+    )?;
+    let mdns_daemon = if let Some((_, _, ref lan_info)) = lan_server {
+        let gateway_id = state.0.persisted.lock().await.gateway_id;
+        match start_mdns_advertiser(gateway_id, lan_info) {
+            Ok(daemon) => {
+                eprintln!(
+                    "ZedLink mDNS advertising _zedlink._tcp on {}:{} (pin {}…)",
+                    lan_info.mdns_host,
+                    lan_info.port,
+                    &lan_info.tls_sha256[..12]
+                );
+                Some(daemon)
+            }
+            Err(error) => {
+                eprintln!("ZedLink mDNS advertisement unavailable: {error:#}");
+                None
+            }
+        }
+    } else {
+        None
+    };
     let admin = state.clone();
     tokio::spawn(async move {
         if let Err(error) = admin.admin_server().await {
@@ -581,6 +854,23 @@ async fn run_gateway(
     tokio::spawn(async move { notifications.notification_monitor().await });
 
     let mut servers = JoinSet::new();
+    if let Some((lan_port, tls, _)) = lan_server {
+        let lan_bind: SocketAddr = ([0, 0, 0, 0], lan_port).into();
+        let lan_app = application(state.clone()).layer(middleware::from_fn(require_private_peer));
+        eprintln!(
+            "ZedLink route lan listening on https://0.0.0.0:{} (private/LAN peers only)",
+            lan_port
+        );
+        // Isolate LAN TLS listener so a bind conflict cannot terminate the primary gateway listener.
+        tokio::spawn(async move {
+            if let Err(error) = axum_server::bind_rustls(lan_bind, tls)
+                .serve(lan_app.into_make_service_with_connect_info::<SocketAddr>())
+                .await
+            {
+                eprintln!("ZedLink LAN listener stopped: {error:#}");
+            }
+        });
+    }
     for (listener, transport) in servers_to_start {
         let app = application(state.clone());
         match transport {
@@ -623,11 +913,21 @@ async fn run_gateway(
         }
     }
     tokio::select! {
-        result = servers.join_next() => match result {
-            Some(result) => result.context("gateway listener task failed")??,
-            None => bail!("no gateway listener started"),
-        },
-        _ = state.0.shutdown.notified() => return Ok(()),
+        result = servers.join_next() => {
+            if let Some(daemon) = mdns_daemon {
+                let _ = daemon.shutdown();
+            }
+            match result {
+                Some(result) => result.context("gateway listener task failed")??,
+                None => bail!("no gateway listener started"),
+            }
+        }
+        _ = state.0.shutdown.notified() => {
+            if let Some(daemon) = mdns_daemon {
+                let _ = daemon.shutdown();
+            }
+            return Ok(());
+        }
     }
     bail!("gateway listener stopped unexpectedly")
 }
@@ -857,9 +1157,17 @@ fn private_ip(ip: IpAddr) -> bool {
         IpAddr::V4(ip) => {
             ip.is_loopback()
                 || ip.is_private()
+                || ip.is_link_local()
                 || (ip.octets()[0] == 100 && (64..=127).contains(&ip.octets()[1]))
         }
-        IpAddr::V6(ip) => ip.is_loopback() || (ip.segments()[0] & 0xfe00 == 0xfc00),
+        IpAddr::V6(ip) => {
+            if let Some(v4) = ip.to_ipv4_mapped() {
+                return private_ip(IpAddr::V4(v4));
+            }
+            ip.is_loopback()
+                || (ip.segments()[0] & 0xfe00 == 0xfc00)
+                || (ip.segments()[0] & 0xffc0 == 0xfe80)
+        }
     }
 }
 fn digest(bytes: &[u8]) -> [u8; 32] {
@@ -972,6 +1280,198 @@ impl ApnsProvider {
     }
 }
 
+#[derive(Deserialize)]
+struct FcmServiceAccountFile {
+    project_id: String,
+    client_email: String,
+    private_key: String,
+    #[serde(default)]
+    token_uri: Option<String>,
+}
+
+#[derive(Serialize, Deserialize)]
+struct FcmOAuthClaims {
+    scope: String,
+}
+
+fn valid_fcm_token(token: &str) -> bool {
+    (20..=4096).contains(&token.len())
+        && token
+            .bytes()
+            .all(|b| b.is_ascii_graphic() && !b.is_ascii_whitespace())
+}
+
+impl FcmProvider {
+    fn from_environment_or_dir(directory: &Path) -> Result<Option<Self>> {
+        let path = match std::env::var("ZEDLINK_FCM_SERVICE_ACCOUNT") {
+            Ok(raw) if !raw.trim().is_empty() => PathBuf::from(raw.trim()),
+            Ok(_) | Err(std::env::VarError::NotPresent) => {
+                let candidate = directory.join("fcm-service-account.json");
+                if !candidate.exists() {
+                    return Ok(None);
+                }
+                candidate
+            }
+            Err(_) => bail!("invalid ZEDLINK_FCM_SERVICE_ACCOUNT path"),
+        };
+        let metadata = fs::metadata(&path).context("FCM service account file unavailable")?;
+        if !is_private_file_metadata(&metadata) {
+            bail!("FCM service account file must be mode 0600 or stricter");
+        }
+        let parsed: FcmServiceAccountFile =
+            serde_json::from_slice(&fs::read(&path).context("FCM service account file unreadable")?)
+                .context("invalid FCM service account JSON")?;
+        if parsed.project_id.trim().is_empty()
+            || !parsed
+                .project_id
+                .bytes()
+                .all(|b| b.is_ascii_alphanumeric() || b == b'-')
+            || !parsed.client_email.contains('@')
+        {
+            bail!("invalid FCM service account project_id or client_email");
+        }
+        RS256KeyPair::from_pem(&parsed.private_key).context("invalid FCM service account key")?;
+        let token_uri = parsed
+            .token_uri
+            .filter(|u| u.starts_with("https://"))
+            .unwrap_or_else(|| "https://oauth2.googleapis.com/token".to_owned());
+        let client = HttpClient::builder()
+            .timeout(PUSH_TIMEOUT)
+            .redirect_policy(RedirectPolicy::None)
+            .build()
+            .context("FCM HTTP client unavailable")?;
+        Ok(Some(Self {
+            project_id: parsed.project_id,
+            client_email: parsed.client_email,
+            private_key_pem: parsed.private_key,
+            token_uri,
+            cached_token: Mutex::new(None),
+            client,
+        }))
+    }
+
+    async fn access_token(&self) -> Result<String> {
+        {
+            let guard = self.cached_token.lock().await;
+            if let Some((token, expires_at)) = guard.as_ref() {
+                if Instant::now() < *expires_at {
+                    return Ok(token.clone());
+                }
+            }
+        }
+        let key = RS256KeyPair::from_pem(&self.private_key_pem)?;
+        let claims = Claims::with_custom_claims(
+            FcmOAuthClaims {
+                scope: "https://www.googleapis.com/auth/firebase.messaging".to_owned(),
+            },
+            jwt_simple::prelude::Duration::from_mins(55),
+        )
+        .with_issuer(&self.client_email)
+        .with_subject(&self.client_email)
+        .with_audience(&self.token_uri);
+        let assertion = key.sign(claims)?;
+        let form = format!(
+            "grant_type=urn%3Aietf%3Aparams%3Aoauth%3Agrant-type%3Ajwt-bearer&assertion={assertion}"
+        );
+        let request = isahc::Request::post(&self.token_uri)
+            .header("content-type", "application/x-www-form-urlencoded")
+            .body(form)?;
+        let mut response = tokio::time::timeout(PUSH_TIMEOUT, self.client.send_async(request))
+            .await
+            .context("FCM OAuth2 token request timed out")??;
+        if !response.status().is_success() {
+            bail!("FCM OAuth2 token exchange failed: HTTP {}", response.status());
+        }
+        let body: Value = serde_json::from_str(&response.text().await?)?;
+        let token = body["access_token"]
+            .as_str()
+            .context("FCM OAuth2 response missing access_token")?
+            .to_owned();
+        let ttl = body["expires_in"].as_u64().unwrap_or(3600).saturating_sub(300).max(60);
+        *self.cached_token.lock().await = Some((token.clone(), Instant::now() + Duration::from_secs(ttl)));
+        Ok(token)
+    }
+
+    async fn send(
+        &self,
+        registration: &FcmDevice,
+        body: &str,
+        gateway_id: &str,
+        target_id: Option<&str>,
+        thread_id: Option<&str>,
+    ) -> PushOutcome {
+        if !valid_fcm_token(&registration.token) {
+            return PushOutcome::Failed;
+        }
+        let kind = if body == "A Zed Agent session needs your approval." {
+            "approval"
+        } else if body == "A Zed Agent session needs your input." {
+            "input"
+        } else {
+            "status"
+        };
+        let mut data = serde_json::Map::new();
+        data.insert("title".into(), json!("ZedLink"));
+        data.insert("body".into(), json!(body));
+        data.insert("kind".into(), json!(kind));
+        data.insert("gateway_id".into(), json!(gateway_id));
+        if let Some(target_id) = target_id {
+            data.insert("target_id".into(), json!(target_id));
+        }
+        if let Some(thread_id) = thread_id {
+            data.insert("thread_id".into(), json!(thread_id));
+        }
+        let payload = json!({
+            "message": {
+                "token": registration.token,
+                "android": {
+                    "priority": "high",
+                    "ttl": "300s"
+                },
+                "data": Value::Object(data)
+            }
+        });
+        let Ok(encoded) = serde_json::to_vec(&payload) else {
+            return PushOutcome::Failed;
+        };
+        let url = format!(
+            "https://fcm.googleapis.com/v1/projects/{}/messages:send",
+            self.project_id
+        );
+        for attempt in 0..2 {
+            let Ok(access_token) = self.access_token().await else {
+                return PushOutcome::Failed;
+            };
+            let Ok(request) = isahc::Request::post(&url)
+                .header("authorization", format!("Bearer {access_token}"))
+                .header("content-type", "application/json")
+                .body(encoded.clone())
+            else {
+                return PushOutcome::Failed;
+            };
+            match tokio::time::timeout(PUSH_TIMEOUT, self.client.send_async(request)).await {
+                Ok(Ok(mut response)) => {
+                    let status = response.status().as_u16();
+                    if (200..300).contains(&status) {
+                        return PushOutcome::Sent;
+                    }
+                    let text = response.text().await.unwrap_or_default();
+                    if text.contains("UNREGISTERED") {
+                        return PushOutcome::Stale;
+                    }
+                    if status == 401 && attempt == 0 {
+                        *self.cached_token.lock().await = None;
+                        continue;
+                    }
+                    return PushOutcome::Failed;
+                }
+                _ => return PushOutcome::Failed,
+            }
+        }
+        PushOutcome::Failed
+    }
+}
+
 fn valid_subscription(subscription: &SubscriptionInfo) -> bool {
     let public_key = URL_SAFE_NO_PAD.decode(subscription.keys.p256dh.as_bytes());
     let auth = URL_SAFE_NO_PAD.decode(subscription.keys.auth.as_bytes());
@@ -1026,6 +1526,7 @@ impl Gateway {
         targets: Vec<ProbeTarget>,
         route_origins: Vec<String>,
         tls_identities: Vec<TlsIdentity>,
+        lan_info: Option<LanInfo>,
     ) -> Result<Self> {
         if targets.is_empty() || targets.len() > 16 {
             bail!("configure between 1 and 16 Zed targets");
@@ -1077,6 +1578,7 @@ impl Gateway {
                 vapid_private_key: new_vapid_private_key(),
                 push_subscriptions: vec![],
                 apns_devices: vec![],
+                fcm_devices: vec![],
             };
             save(&directory, &initial)?;
             initial
@@ -1087,6 +1589,7 @@ impl Gateway {
         }
         VapidSignatureBuilder::from_base64_no_sub(&persisted.vapid_private_key)
             .context("invalid saved Web Push key")?;
+        let fcm = FcmProvider::from_environment_or_dir(&directory)?;
         let (pairing_updates, _) = broadcast::channel(16);
         Ok(Self(Arc::new(Inner {
             directory,
@@ -1102,6 +1605,8 @@ impl Gateway {
             shutdown: Arc::new(Notify::new()),
             push_client: IsahcWebPushClient::new().context("Web Push client unavailable")?,
             apns: ApnsProvider::from_environment()?,
+            fcm,
+            lan_info,
         })))
     }
     async fn authorize(&self, headers: &HeaderMap) -> Option<Uuid> {
@@ -1344,6 +1849,7 @@ impl Gateway {
                         "name":device.name,
                         "notifications":persisted.push_subscriptions.iter().any(|subscription| subscription.device_id == device.id)
                             || persisted.apns_devices.iter().any(|registration| registration.device_id == device.id)
+                            || persisted.fcm_devices.iter().any(|registration| registration.device_id == device.id)
                     })).collect::<Vec<_>>()})
             }
             Some("shutdown") => json!({"stopping":true}),
@@ -1374,6 +1880,8 @@ impl Gateway {
                 next.push_subscriptions
                     .retain(|subscription| subscription.device_id != id);
                 next.apns_devices
+                    .retain(|registration| registration.device_id != id);
+                next.fcm_devices
                     .retain(|registration| registration.device_id != id);
                 if next.devices.len() != before {
                     save(&self.0.directory, &next)?;
@@ -1451,6 +1959,7 @@ impl Gateway {
         let persisted = self.0.persisted.lock().await;
         let subscriptions = persisted.push_subscriptions.clone();
         let apns_devices = persisted.apns_devices.clone();
+        let fcm_devices = persisted.fcm_devices.clone();
         let gateway_id = persisted.gateway_id.to_string();
         drop(persisted);
         let mut stale = HashSet::new();
@@ -1500,6 +2009,34 @@ impl Gateway {
                 }
             }
         }
+        if let Some(provider) = &self.0.fcm {
+            let mut expired = HashSet::new();
+            for registration in fcm_devices {
+                if matches!(
+                    provider
+                        .send(
+                            &registration,
+                            body,
+                            &gateway_id,
+                            Some(target_id),
+                            Some(thread_id)
+                        )
+                        .await,
+                    PushOutcome::Stale
+                ) {
+                    expired.insert(registration.token);
+                }
+            }
+            if !expired.is_empty() {
+                let mut persisted = self.0.persisted.lock().await;
+                let mut next = persisted.clone();
+                next.fcm_devices
+                    .retain(|registration| !expired.contains(&registration.token));
+                if save(&self.0.directory, &next).is_ok() {
+                    *persisted = next;
+                }
+            }
+        }
     }
 
     async fn notification_monitor(&self) {
@@ -1509,7 +2046,8 @@ impl Gateway {
             interval.tick().await;
             let persisted = self.0.persisted.lock().await;
             let no_subscribers = persisted.push_subscriptions.is_empty()
-                && (self.0.apns.is_none() || persisted.apns_devices.is_empty());
+                && (self.0.apns.is_none() || persisted.apns_devices.is_empty())
+                && (self.0.fcm.is_none() || persisted.fcm_devices.is_empty());
             drop(persisted);
             if no_subscribers {
                 prior.clear();
@@ -1544,7 +2082,7 @@ impl Gateway {
                         "version": 1,
                         "request_id": Uuid::new_v4().to_string(),
                         "method": "thread.snapshot",
-                        "params": {"thread_id": thread_id},
+                        "params": {"thread_id": thread_id, "tail_entry_count": 1},
                     });
                     let key = format!("{}:{instance}:{epoch}:{thread_id}", target.id);
                     let (approvals, last_sequence, status, had_error) =
@@ -1614,7 +2152,10 @@ impl Gateway {
                     } else {
                         None
                     };
-                    let initial = ThreadObservation::default();
+                    let initial = ThreadObservation {
+                        had_error: observation.had_error,
+                        ..ThreadObservation::default()
+                    };
                     if let Some(body) = thread_notification(
                         prior.get(&key).unwrap_or(&initial),
                         &observation,
@@ -1651,11 +2192,15 @@ fn validate_probe_socket(probe: &Path) -> Result<()> {
     Ok(())
 }
 async fn info(State(state): State<Gateway>) -> Json<Value> {
-    Json(json!({
+    let mut payload = json!({
         "version": 1,
         "gateway_id": state.0.persisted.lock().await.gateway_id,
         "route_origins": state.0.route_origins,
-    }))
+    });
+    if let Some(lan) = &state.0.lan_info {
+        payload["lan"] = json!(lan);
+    }
+    Json(payload)
 }
 async fn pair(State(state): State<Gateway>, Json(request): Json<PairRequest>) -> impl IntoResponse {
     if request.device_name.trim().is_empty() || request.device_name.len() > 64 {
@@ -2174,10 +2719,162 @@ async fn apns_test(State(state): State<Gateway>, headers: HeaderMap) -> impl Int
         .await
     {
         PushOutcome::Sent => (StatusCode::OK, Json(json!({"delivered":true}))),
-        PushOutcome::Stale => (
-            StatusCode::GONE,
-            Json(json!({"error":"SUBSCRIPTION_EXPIRED"})),
+        PushOutcome::Stale => {
+            let mut persisted = state.0.persisted.lock().await;
+            let mut next = persisted.clone();
+            next.fcm_devices
+                .retain(|record| record.token != registration.token);
+            if save(&state.0.directory, &next).is_ok() {
+                *persisted = next;
+            }
+            (
+                StatusCode::GONE,
+                Json(json!({"error":"SUBSCRIPTION_EXPIRED"})),
+            )
+        }
+        PushOutcome::Failed => (
+            StatusCode::BAD_GATEWAY,
+            Json(json!({"error":"PUSH_FAILED"})),
         ),
+    }
+}
+
+async fn fcm_status(State(state): State<Gateway>, headers: HeaderMap) -> impl IntoResponse {
+    let Some(device_id) = state.authorize(&headers).await else {
+        return (
+            StatusCode::UNAUTHORIZED,
+            Json(json!({"error":"UNAUTHENTICATED"})),
+        );
+    };
+    let enabled = state
+        .0
+        .persisted
+        .lock()
+        .await
+        .fcm_devices
+        .iter()
+        .any(|record| record.device_id == device_id);
+    (
+        StatusCode::OK,
+        Json(json!({"supported": state.0.fcm.is_some(), "enabled": enabled})),
+    )
+}
+
+async fn fcm_register(
+    State(state): State<Gateway>,
+    headers: HeaderMap,
+    Json(request): Json<FcmRegistrationRequest>,
+) -> impl IntoResponse {
+    let Some(device_id) = state.authorize(&headers).await else {
+        return (
+            StatusCode::UNAUTHORIZED,
+            Json(json!({"error":"UNAUTHENTICATED"})),
+        );
+    };
+    if state.0.fcm.is_none() {
+        return (
+            StatusCode::SERVICE_UNAVAILABLE,
+            Json(json!({"error":"FCM_NOT_CONFIGURED"})),
+        );
+    }
+    if !valid_fcm_token(&request.token) {
+        return (
+            StatusCode::BAD_REQUEST,
+            Json(json!({"error":"INVALID_REQUEST"})),
+        );
+    }
+    let mut persisted = state.0.persisted.lock().await;
+    let mut next = persisted.clone();
+    next.fcm_devices
+        .retain(|record| record.device_id != device_id && record.token != request.token);
+    next.fcm_devices.push(FcmDevice {
+        device_id,
+        token: request.token,
+    });
+    if save(&state.0.directory, &next).is_err() {
+        return (
+            StatusCode::INTERNAL_SERVER_ERROR,
+            Json(json!({"error":"INTERNAL_ERROR"})),
+        );
+    }
+    *persisted = next;
+    (StatusCode::OK, Json(json!({"enabled":true})))
+}
+
+async fn fcm_unregister(State(state): State<Gateway>, headers: HeaderMap) -> impl IntoResponse {
+    let Some(device_id) = state.authorize(&headers).await else {
+        return (
+            StatusCode::UNAUTHORIZED,
+            Json(json!({"error":"UNAUTHENTICATED"})),
+        );
+    };
+    let mut persisted = state.0.persisted.lock().await;
+    let mut next = persisted.clone();
+    next.fcm_devices
+        .retain(|record| record.device_id != device_id);
+    if save(&state.0.directory, &next).is_err() {
+        return (
+            StatusCode::INTERNAL_SERVER_ERROR,
+            Json(json!({"error":"INTERNAL_ERROR"})),
+        );
+    }
+    *persisted = next;
+    (StatusCode::OK, Json(json!({"enabled":false})))
+}
+
+async fn fcm_test(State(state): State<Gateway>, headers: HeaderMap) -> impl IntoResponse {
+    let Some(device_id) = state.authorize(&headers).await else {
+        return (
+            StatusCode::UNAUTHORIZED,
+            Json(json!({"error":"UNAUTHENTICATED"})),
+        );
+    };
+    let Some(provider) = &state.0.fcm else {
+        return (
+            StatusCode::SERVICE_UNAVAILABLE,
+            Json(json!({"error":"FCM_NOT_CONFIGURED"})),
+        );
+    };
+    let registration = state
+        .0
+        .persisted
+        .lock()
+        .await
+        .fcm_devices
+        .iter()
+        .find(|record| record.device_id == device_id)
+        .cloned();
+    let Some(registration) = registration else {
+        return (
+            StatusCode::CONFLICT,
+            Json(json!({"error":"NOTIFICATIONS_DISABLED"})),
+        );
+    };
+    let gateway_id = state.0.persisted.lock().await.gateway_id.to_string();
+    match provider
+        .send(
+            &registration,
+            "Native push is ready for this device.",
+            &gateway_id,
+            None,
+            None,
+        )
+        .await
+    {
+        PushOutcome::Sent => (StatusCode::OK, Json(json!({"delivered":true}))),
+        PushOutcome::Stale => {
+            let mut persisted = state.0.persisted.lock().await;
+            let mut next = persisted.clone();
+            next.fcm_devices
+                .retain(|record| record.token != registration.token);
+            if save(&state.0.directory, &next).is_ok() {
+                *persisted = next;
+            }
+            (
+                StatusCode::GONE,
+                Json(json!({"error":"SUBSCRIPTION_EXPIRED"})),
+            )
+        }
         PushOutcome::Failed => (
             StatusCode::BAD_GATEWAY,
             Json(json!({"error":"PUSH_FAILED"})),
@@ -2238,6 +2935,7 @@ async fn rpc(State(state): State<Gateway>, headers: HeaderMap, body: Bytes) -> i
             | "elicitation.respond"
             | "thread.queue"
             | "thread.queue.clear"
+            | "thread.queue.remove"
             | "thread.edit_review"
             | "thread.edit_review.respond"
             | "terminal.list"
@@ -2525,7 +3223,10 @@ async fn rpc(State(state): State<Gateway>, headers: HeaderMap, body: Bytes) -> i
         "thread.send"
             | "thread.create"
             | "thread.open_history"
+            | "thread.rewind"
             | "thread.rewind_image"
+            | "thread.edit_review.respond"
+            | "clipboard.write"
             | "terminal.input"
             | "terminal.create"
             | "terminal.resize"
@@ -2537,7 +3238,7 @@ async fn rpc(State(state): State<Gateway>, headers: HeaderMap, body: Bytes) -> i
             | "changes.unstage"
     ) {
         request["request_id"] = json!(format!("{device_id}:{original_request_id}"));
-    } else if method == "request.status" {
+    } else if matches!(method.as_str(), "request.status" | "thread.queue.remove") {
         let Some(original_send_id) = request["params"]["original_request_id"]
             .as_str()
             .filter(|id| !id.is_empty() && id.len() <= 80)
@@ -2985,5 +3686,47 @@ mod tests {
             ..valid_v4
         };
         assert!(validate_listener(&tls_without_paths).is_err());
+    }
+
+    #[test]
+    fn private_ip_accepts_lan_and_rejects_public() {
+        for allowed in [
+            "127.0.0.1",
+            "10.250.184.24",
+            "192.168.1.42",
+            "172.16.0.5",
+            "100.101.23.36",
+            "169.254.1.2",
+            "::1",
+            "::ffff:192.168.1.5",
+            "fe80::1",
+        ] {
+            let ip: IpAddr = allowed.parse().unwrap();
+            assert!(private_ip(ip), "expected private IP: {allowed}");
+        }
+        for denied in ["8.8.8.8", "1.1.1.1", "203.0.113.10", "2606:4700::1111"] {
+            let ip: IpAddr = denied.parse().unwrap();
+            assert!(!private_ip(ip), "expected public IP rejected: {denied}");
+        }
+    }
+
+    #[test]
+    fn generates_and_reloads_lan_tls_identity_deterministically() {
+        let dir = std::env::temp_dir().join(format!("zedlink-lan-test-{}", Uuid::new_v4()));
+        let (cert1, key1, fp1) = ensure_lan_tls_identity(&dir, "test-host.local").unwrap();
+        assert_eq!(fp1.len(), 64);
+        assert!(fp1.bytes().all(|b| b.is_ascii_hexdigit()));
+        let (cert2, key2, fp2) = ensure_lan_tls_identity(&dir, "test-host.local").unwrap();
+        assert_eq!(cert1, cert2);
+        assert_eq!(key1, key2);
+        assert_eq!(fp1, fp2);
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn validates_fcm_tokens() {
+        assert!(valid_fcm_token("fcm_token_example_0123456789:APA91bExampleToken"));
+        assert!(!valid_fcm_token("short"));
+        assert!(!valid_fcm_token("contains whitespace token 1234567890"));
     }
 }

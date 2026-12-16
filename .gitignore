@@ -22,7 +22,9 @@ __pycache__/
 wg*.conf
 credentials*.json
 service-account*.json
+fcm-service-account*.json
 google-services.json
+*.apk
 GoogleService-Info.plist
 .secrets/
 /secrets/
