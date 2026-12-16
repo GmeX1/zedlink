@@ -24,9 +24,9 @@ android {
         applicationId = "dev.zedlink.app"
         minSdk = 26
         targetSdk = 35
-        versionCode = 27
-        versionName = "0.3.5"
-        buildConfigField("String", "UI_REVISION", "\"2026.12.16.6\"")
+        versionCode = 28
+        versionName = "0.3.6"
+        buildConfigField("String", "UI_REVISION", "\"2026.12.16.7\"")
         testInstrumentationRunner = "androidx.test.runner.AndroidJUnitRunner"
     }
     flavorDimensions += "push"
@@ -42,10 +42,26 @@ android {
             buildConfigField("boolean", "FCM_FLAVOR", "false")
         }
     }
+    val releaseStorePath = System.getenv("ZEDLINK_RELEASE_STORE_FILE")?.takeIf { it.isNotBlank() }
+    val releaseStorePassword = System.getenv("ZEDLINK_RELEASE_STORE_PASSWORD")
+    val releaseKeyAlias = System.getenv("ZEDLINK_RELEASE_KEY_ALIAS") ?: "zedlink"
+    val releaseKeyPassword = System.getenv("ZEDLINK_RELEASE_KEY_PASSWORD") ?: releaseStorePassword
+    signingConfigs {
+        if (releaseStorePath != null && !releaseStorePassword.isNullOrEmpty() && !releaseKeyPassword.isNullOrEmpty()) {
+            create("release") {
+                storeFile = file(releaseStorePath)
+                storePassword = releaseStorePassword
+                keyAlias = releaseKeyAlias
+                keyPassword = releaseKeyPassword
+            }
+        }
+    }
     buildTypes {
         release {
             isMinifyEnabled = true
+            isShrinkResources = true
             proguardFiles(getDefaultProguardFile("proguard-android-optimize.txt"), "proguard-rules.pro")
+            signingConfigs.findByName("release")?.let { signingConfig = it }
         }
     }
     compileOptions {

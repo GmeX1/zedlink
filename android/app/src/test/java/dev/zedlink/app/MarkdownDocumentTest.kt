@@ -29,4 +29,16 @@ class MarkdownDocumentTest {
         assertTrue(MarkdownDocument.parse("a | b\n-- | nope").single() is MarkdownBlock.Paragraph)
         assertEquals(listOf(MarkdownBlock.Item("•", 0, "long\ncontinued"), MarkdownBlock.Item("•", 0, "next")), MarkdownDocument.parse("- long\n  continued\n- next"))
     }
+    @Test fun splitsIndentedFencedCodeInsideListItemsAndDedentsCode() {
+        val md = "1. Deploy Worker:\n   ```bash\n   npx wrangler login\n   bash tools/fcm-relay/deploy.sh\n   ```\n   *(Or paste `worker.js`)*\n2. Next step"
+        assertEquals(
+            listOf(
+                MarkdownBlock.Item("1.", 0, "Deploy Worker:"),
+                MarkdownBlock.Code("bash", "npx wrangler login\nbash tools/fcm-relay/deploy.sh"),
+                MarkdownBlock.Paragraph("   *(Or paste `worker.js`)*"),
+                MarkdownBlock.Item("2.", 0, "Next step"),
+            ),
+            MarkdownDocument.parse(md),
+        )
+    }
 }

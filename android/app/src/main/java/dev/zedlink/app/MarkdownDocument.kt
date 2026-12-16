@@ -66,6 +66,7 @@ object MarkdownDocument {
             if (text.isEmpty()) { flush(); index++; continue }
             if (text.startsWith("```") || text.startsWith("~~~")) {
                 flush()
+                val fenceIndent = line.replace("\t", "    ").takeWhile { it == ' ' }.length
                 val character = text.first()
                 val count = text.takeWhile { it == character }.length
                 val language = text.drop(count).trim()
@@ -73,7 +74,9 @@ object MarkdownDocument {
                 while (index < lines.size) {
                     val closing = lines[index].trim()
                     if (closing.takeWhile { it == character }.length >= count && closing.all { it == character }) break
-                    code.add(lines[index]); index++
+                    val expanded = lines[index].replace("\t", "    ")
+                    val stripCount = expanded.takeWhile { it == ' ' }.length.coerceAtMost(fenceIndent)
+                    code.add(expanded.drop(stripCount)); index++
                 }
                 blocks.add(MarkdownBlock.Code(language, code.joinToString("\n"))); index++; continue
             }
@@ -94,7 +97,9 @@ object MarkdownDocument {
             if (listItem != null) {
                 flush(); var content = listItem.text; index++
                 while (index < lines.size && item(lines[index]) == null && lines[index].isNotBlank() && lines[index].takeWhile { it == ' ' }.length > listItem.indent) {
-                    content += "\n" + lines[index].trim(); index++
+                    val nextTrim = lines[index].trim()
+                    if (nextTrim.startsWith("```") || nextTrim.startsWith("~~~") || nextTrim.startsWith('>') || rulePattern.matches(nextTrim)) break
+                    content += "\n" + nextTrim; index++
                 }
                 blocks.add(listItem.copy(text = content)); continue
             }
