@@ -78,9 +78,15 @@ Wants=zedlink-gateway.service
 
 [Service]
 Type=simple
+ExecStartPre=-$ZROK_BIN delete share $name_sel
 ExecStart=$ZROK_BIN share public --headless -n $name_sel http://$LISTEN_ADDR
-Restart=always
-RestartSec=3
+KillSignal=SIGINT
+TimeoutStopSec=10
+Restart=on-failure
+RestartSec=10
+RestartSteps=5
+RestartMaxDelaySec=120
+RestartPreventExitStatus=2
 
 [Install]
 WantedBy=default.target

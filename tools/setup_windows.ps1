@@ -361,11 +361,13 @@ try {
 
 if ($Exposure -eq "zrok" -and $ZrokBin -and $ZrokName) {
     $nameSel = if ($ZrokName -match ":") { $ZrokName } else { "public:$ZrokName" }
-    $zrokArgs = "share public --headless -n $nameSel http://$ListenAddr"
-    $zrokAction = New-ScheduledTaskAction -Execute $ZrokBin -Argument $zrokArgs
+    $ctlPath = Join-Path $InstallRoot "zedlink-ctl.ps1"
+    $zrokArgs = "-NoProfile -WindowStyle Hidden -ExecutionPolicy Bypass -File `"$ctlPath`" run-zrok"
+    $zrokAction = New-ScheduledTaskAction -Execute "powershell.exe" -Argument $zrokArgs
+    $zrokSettings = New-ScheduledTaskSettingsSet -AllowStartIfOnBatteries -DontStopIfGoingOnBatteries -RestartCount 3 -RestartInterval (New-TimeSpan -Minutes 5) -ExecutionTimeLimit (New-TimeSpan -Days 3650)
     try {
-        Register-ScheduledTask -TaskName $ZrokTaskName -Action $zrokAction -Trigger $trigger -Settings $settings -Description "ZedLink zrok2 Tunnel ($nameSel)" -Force | Out-Null
-        Write-Host "Registered Scheduled Task: $ZrokTaskName (starts automatically at logon)"
+        Register-ScheduledTask -TaskName $ZrokTaskName -Action $zrokAction -Trigger $trigger -Settings $zrokSettings -Description "ZedLink zrok2 Tunnel ($nameSel)" -Force | Out-Null
+        Write-Host "Registered Scheduled Task: $ZrokTaskName (starts automatically at logon with stale-share cleanup and backoff)"
     } catch {
         Write-Warning "Could not register Scheduled Task $ZrokTaskName ($($_.Exception.Message))."
     }

@@ -1,7 +1,7 @@
 ﻿[CmdletBinding()]
 param(
     [Parameter(Position = 0)]
-    [ValidateSet("status", "pair", "start-gateway", "stop-gateway", "restart-gateway", "restart-zed", "restart-all", "logs", "uninstall", "help")]
+    [ValidateSet("status", "pair", "start-gateway", "stop-gateway", "restart-gateway", "restart-zed", "restart-all", "logs", "run-zrok", "uninstall", "help")]
     [string]$Command = "status",
 
     [int]$Delay = 3
@@ -29,7 +29,20 @@ function Stop-GatewayProcess($cfg) {
         }
     } catch {}
     if ($cfg.exposure -eq "zrok") {
+        try {
+            Get-CimInstance Win32_Process -Filter "Name='powershell.exe' OR Name='pwsh.exe'" -ErrorAction SilentlyContinue |
+                Where-Object { $_.ProcessId -ne $PID -and $_.CommandLine -match "zedlink-ctl\.ps1.*run-zrok" } |
+                ForEach-Object { Stop-Process -Id $_.ProcessId -Force -ErrorAction SilentlyContinue }
+        } catch {}
         Get-Process -Name "zrok2" -ErrorAction SilentlyContinue | Stop-Process -Force -ErrorAction SilentlyContinue
+        $zrokBin = if ($cfg.PSObject.Properties["zrok_bin"]) { $cfg.zrok_bin } else { $null }
+        $zrokName = if ($cfg.PSObject.Properties["zrok_name"]) { $cfg.zrok_name } else { $null }
+        if ($zrokBin -and $zrokName -and (Test-Path $zrokBin)) {
+            $nameSel = if ($zrokName -match ":") { $zrokName } else { "public:$zrokName" }
+            $prevEap = $ErrorActionPreference
+            $ErrorActionPreference = "Continue"
+            try { & $zrokBin delete share $nameSel 2>&1 | Out-Null } catch {} finally { $ErrorActionPreference = $prevEap }
+        }
     }
     try {
         if (Get-ScheduledTask -TaskName $TaskName -ErrorAction SilentlyContinue) {
@@ -76,8 +89,7 @@ function Start-GatewayProcess($cfg) {
                     if ($zrokTask) {
                         Start-ScheduledTask -TaskName $ZrokTaskName
                     } elseif ($zrokBin -and $zrokName) {
-                        $nameSel = if ($zrokName -match ":") { $zrokName } else { "public:$zrokName" }
-                        Start-Process -FilePath $zrokBin -ArgumentList @("share", "public", "--headless", "-n", $nameSel, "http://$($cfg.listen_addr)") -WindowStyle Hidden
+                        Start-Process -FilePath "powershell.exe" -ArgumentList @("-NoProfile", "-WindowStyle", "Hidden", "-ExecutionPolicy", "Bypass", "-File", $PSCommandPath, "run-zrok") -WindowStyle Hidden
                     }
                 }
                 return
@@ -178,6 +190,52 @@ function Restart-PatchedZed($cfg, $delaySec) {
     Write-Host "Launched patched Zed: $($cfg.zed_bin)"
 }
 
+function Invoke-RunZrok($cfg) {
+    $zrokBin = if ($cfg.PSObject.Properties["zrok_bin"]) { $cfg.zrok_bin } else { $null }
+    $zrokName = if ($cfg.PSObject.Properties["zrok_name"]) { $cfg.zrok_name } else { $null }
+    if (-not $zrokBin -or -not (Test-Path $zrokBin)) {
+        throw "zrok2 binary not found ($zrokBin)."
+    }
+    if (-not $zrokName) {
+        throw "zrok_name is not configured in $RuntimePath."
+    }
+    $nameSel = if ($zrokName -match ":") { $zrokName } else { "public:$zrokName" }
+    $logFile = Join-Path $cfg.state_dir "zrok.log"
+    $delaySec = 15
+    $maxDelaySec = 180
+
+    while ($true) {
+        $prevEap = $ErrorActionPreference
+        $ErrorActionPreference = "Continue"
+        $exitCode = 1
+        $startedAt = Get-Date
+        try {
+            $ts = Get-Date -Format "yyyy-MM-dd HH:mm:ss"
+            Add-Content -Path $logFile -Value "[$ts] Releasing any stale share on $nameSel and starting zrok2..."
+            & $zrokBin delete share $nameSel 2>&1 | Out-Null
+            & $zrokBin share public --headless -n $nameSel "http://$($cfg.listen_addr)" *>> $logFile
+            $exitCode = $LASTEXITCODE
+        } finally {
+            $ErrorActionPreference = $prevEap
+        }
+
+        if ($exitCode -eq 0) {
+            break
+        }
+        $ts = Get-Date -Format "yyyy-MM-dd HH:mm:ss"
+        if ($exitCode -eq 2) {
+            Add-Content -Path $logFile -Value "[$ts] zrok2 exited with permanent error (exit 2); stopping retries to prevent HTTP 429."
+            exit 2
+        }
+        if (((Get-Date) - $startedAt).TotalSeconds -ge 60) {
+            $delaySec = 15
+        }
+        Add-Content -Path $logFile -Value "[$ts] zrok2 exited with code $exitCode; retrying in ${delaySec}s..."
+        Start-Sleep -Seconds $delaySec
+        $delaySec = [Math]::Min($delaySec * 2, $maxDelaySec)
+    }
+}
+
 function Uninstall-ZedLink {
     $cfg = $null
     if (Test-Path $RuntimePath) { $cfg = Load-Runtime }
@@ -214,5 +272,15 @@ switch ($Command) {
     "restart-gateway" { Stop-GatewayProcess $cfg; Start-GatewayProcess $cfg }
     "restart-zed"     { Restart-PatchedZed $cfg $Delay }
     "restart-all"     { Stop-GatewayProcess $cfg; Start-GatewayProcess $cfg; Restart-PatchedZed $cfg $Delay }
-    "logs"            { Write-Host "State directory: $($cfg.state_dir)"; Get-ChildItem $cfg.state_dir }
+    "run-zrok"        { Invoke-RunZrok $cfg }
+    "logs"            {
+        Write-Host "State directory: $($cfg.state_dir)"
+        Get-ChildItem $cfg.state_dir
+        $zrokLog = Join-Path $cfg.state_dir "zrok.log"
+        if (Test-Path $zrokLog) {
+            Write-Host ""
+            Write-Host "=== zrok.log (last 30 lines) ==="
+            Get-Content -Path $zrokLog -Tail 30
+        }
+    }
 }
