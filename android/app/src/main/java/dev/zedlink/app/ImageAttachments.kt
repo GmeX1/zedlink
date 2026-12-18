@@ -5,8 +5,12 @@ import android.graphics.Bitmap
 import android.graphics.BitmapFactory
 import android.graphics.Canvas as AndroidCanvas
 import android.graphics.Color as AndroidColor
+import android.graphics.ImageDecoder
+import android.graphics.Matrix
 import android.graphics.Paint
+import android.media.ExifInterface
 import android.net.Uri
+import android.os.Build
 import androidx.compose.foundation.Canvas
 import androidx.compose.foundation.Image
 import androidx.compose.foundation.background
@@ -23,13 +27,92 @@ import androidx.compose.ui.layout.ContentScale
 import androidx.compose.ui.unit.dp
 import java.io.ByteArrayOutputStream
 import kotlin.math.max
+import kotlin.math.roundToInt
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.withContext
 
+internal data class ExifTransform(val degrees: Float, val scaleX: Float = 1f, val scaleY: Float = 1f) {
+    val isIdentity: Boolean get() = degrees == 0f && scaleX == 1f && scaleY == 1f
+}
+
+internal fun exifTransformFor(orientation: Int): ExifTransform = when (orientation) {
+    ExifInterface.ORIENTATION_ROTATE_90 -> ExifTransform(90f)
+    ExifInterface.ORIENTATION_ROTATE_180 -> ExifTransform(180f)
+    ExifInterface.ORIENTATION_ROTATE_270 -> ExifTransform(270f)
+    ExifInterface.ORIENTATION_FLIP_HORIZONTAL -> ExifTransform(0f, scaleX = -1f, scaleY = 1f)
+    ExifInterface.ORIENTATION_FLIP_VERTICAL -> ExifTransform(0f, scaleX = 1f, scaleY = -1f)
+    ExifInterface.ORIENTATION_TRANSPOSE -> ExifTransform(270f, scaleX = -1f, scaleY = 1f)
+    ExifInterface.ORIENTATION_TRANSVERSE -> ExifTransform(90f, scaleX = -1f, scaleY = 1f)
+    else -> ExifTransform(0f)
+}
+
+internal fun scaledDimensions(width: Int, height: Int, maxEdge: Int = 1600): Pair<Int, Int> {
+    val longest = max(width, height).coerceAtLeast(1)
+    if (longest <= maxEdge) return width.coerceAtLeast(1) to height.coerceAtLeast(1)
+    val scale = maxEdge.toFloat() / longest
+    return (width * scale).roundToInt().coerceAtLeast(1) to (height * scale).roundToInt().coerceAtLeast(1)
+}
+
+private fun decodeWithExifFallback(context: Context, uri: Uri, maxEdge: Int = 1600): Bitmap? {
+    val orientation = runCatching {
+        context.contentResolver.openInputStream(uri)?.use { stream ->
+            ExifInterface(stream).getAttributeInt(
+                ExifInterface.TAG_ORIENTATION,
+                ExifInterface.ORIENTATION_NORMAL,
+            )
+        }
+    }.getOrNull() ?: ExifInterface.ORIENTATION_NORMAL
+
+    val bounds = BitmapFactory.Options().apply { inJustDecodeBounds = true }
+    context.contentResolver.openInputStream(uri)?.use { BitmapFactory.decodeStream(it, null, bounds) }
+    var sampleSize = 1
+    val rawMax = max(bounds.outWidth, bounds.outHeight)
+    while (rawMax > 0 && rawMax / (sampleSize * 2) >= maxEdge) {
+        sampleSize *= 2
+    }
+
+    val decoded = context.contentResolver.openInputStream(uri)?.use { stream ->
+        BitmapFactory.decodeStream(stream, null, BitmapFactory.Options().apply { inSampleSize = sampleSize })
+    } ?: return null
+
+    val transform = exifTransformFor(orientation)
+    val oriented = if (transform.isIdentity) {
+        decoded
+    } else {
+        val matrix = Matrix().apply {
+            if (transform.scaleX != 1f || transform.scaleY != 1f) postScale(transform.scaleX, transform.scaleY)
+            if (transform.degrees != 0f) postRotate(transform.degrees)
+        }
+        Bitmap.createBitmap(decoded, 0, 0, decoded.width, decoded.height, matrix, true).also {
+            if (it !== decoded) decoded.recycle()
+        }
+    }
+
+    val (targetW, targetH) = scaledDimensions(oriented.width, oriented.height, maxEdge)
+    return if (targetW == oriented.width && targetH == oriented.height) {
+        oriented
+    } else {
+        Bitmap.createScaledBitmap(oriented, targetW, targetH, true).also {
+            if (it !== oriented) oriented.recycle()
+        }
+    }
+}
+
 internal suspend fun loadPromptBitmap(context: Context, uri: Uri): Bitmap? = withContext(Dispatchers.IO) {
-    val decoded = context.contentResolver.openInputStream(uri)?.use(BitmapFactory::decodeStream) ?: return@withContext null
-    val scale = minOf(1f, 1600f / max(decoded.width, decoded.height).coerceAtLeast(1))
-    if (scale >= 1f) decoded else Bitmap.createScaledBitmap(decoded, (decoded.width * scale).toInt(), (decoded.height * scale).toInt(), true)
+    if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.P) {
+        val decoded = runCatching {
+            val source = ImageDecoder.createSource(context.contentResolver, uri)
+            ImageDecoder.decodeBitmap(source) { decoder, info, _ ->
+                decoder.allocator = ImageDecoder.ALLOCATOR_SOFTWARE
+                val (targetW, targetH) = scaledDimensions(info.size.width, info.size.height, 1600)
+                if (targetW != info.size.width || targetH != info.size.height) {
+                    decoder.setTargetSize(targetW, targetH)
+                }
+            }
+        }.getOrNull()
+        if (decoded != null) return@withContext decoded
+    }
+    decodeWithExifFallback(context, uri, 1600)
 }
 
 internal fun promptJpeg(bitmap: Bitmap, strokes: List<List<Offset>> = emptyList()): ByteArray? {
