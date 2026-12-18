@@ -104,6 +104,16 @@ class ApprovalNotifications(private val context: Context) {
         return general
     }
 
+    private fun resolveSessionTitle(state: AppState, threadId: String): String? {
+        val fromSnapshot = state.snapshot?.takeIf { it.threadId == threadId }?.title
+        val fromList = state.threads.firstOrNull { it.id == threadId }?.title
+        val fromCache = SessionTitleCache.get(context, state.profile?.gatewayId, threadId)
+        return listOf(fromSnapshot, fromList, fromCache)
+            .mapNotNull { SessionTitleCache.sanitizeTitle(it) }
+            .firstOrNull { !SessionTitleCache.isGenericTitle(it) }
+            ?: listOf(fromSnapshot, fromList, fromCache).mapNotNull { SessionTitleCache.sanitizeTitle(it) }.firstOrNull()
+    }
+
     private fun activity(state: AppState, threadId: String, token: String, type: String, title: String, body: String) {
         if (!enabled || !activityDeliveryStatus().allowed) return
         val fields = routing(state, threadId) ?: return
@@ -118,35 +128,50 @@ class ApprovalNotifications(private val context: Context) {
         preferences.edit().putStringSet("activity-alerts", prior).apply()
         manager.notify(key, 1, Notification.Builder(context, "zedlink-activity")
             .setSmallIcon(R.drawable.ic_notification).setContentTitle(title).setContentText(body)
+            .setStyle(Notification.BigTextStyle().bigText(body))
             .setContentIntent(pending("review", fields + ("type" to type))).setAutoCancel(true).setOnlyAlertOnce(true)
             .setVisibility(Notification.VISIBILITY_PRIVATE).build())
     }
 
     fun notifyTurnEvents(state: AppState, threadId: String, events: List<JSONObject>) {
+        val sessionTitle = resolveSessionTitle(state, threadId)
         events.filter { it.optString("kind") == "turn.stopped" }.forEach { event ->
             val sequence = event.optLong("sequence", 0L)
             if (sequence <= 0) return@forEach
             val reason = event.optString("stop_reason")
             val message = when (reason) {
                 "completed" -> "Session completed" to "The Zed Agent finished its turn. Open the session to review the result."
-                "cancelled" -> "Session stopped" to "The Zed Agent turn was cancelled. Open the session to review its current state."
-                "max_turn_requests" -> "Session stopped" to "The Agent reached its turn request limit. Open the session to review its current state."
+                "cancelled" -> "Session cancelled" to "The Zed Agent turn was cancelled. Open the session to review its current state."
+                "max_turn_requests" -> "Turn limit reached" to "The Agent reached its turn request limit. Open the session to review its current state."
                 else -> return@forEach // Failures are handled by the authoritative snapshot error.
             }
-            activity(state, threadId, "turn:$sequence", "turn_status", "ZedLink · ${message.first}", message.second)
+            val (notifTitle, notifBody) = SessionTitleCache.formatLocalNotification(message.first, message.second, sessionTitle)
+            activity(state, threadId, "turn:$sequence", "turn_status", notifTitle, notifBody)
         }
     }
 
     fun notifyInputs(state: AppState, threadId: String, inputIds: List<String>) {
+        val sessionTitle = resolveSessionTitle(state, threadId)
+        val (notifTitle, notifBody) = SessionTitleCache.formatLocalNotification(
+            "Input needed",
+            "The Zed Agent is waiting for your response. Open the session to review the request.",
+            sessionTitle,
+        )
         inputIds.filter { it.isNotBlank() && it.length <= 256 }.forEach { id ->
-            activity(state, threadId, "input:$id", "input_needed", "ZedLink · Input needed",
-                "The Zed Agent is waiting for your response. Open the session to review the request.")
+            activity(state, threadId, "input:$id", "input_needed", notifTitle, notifBody)
         }
     }
 
     fun notifyCompaction(state: AppState, threadId: String, turnId: Int?, phase: String) {
-        if (phase == "compacting" && turnId != null) activity(state, threadId, "compaction:$turnId", "compaction",
-            "ZedLink · Compacting context", "Zed is summarizing earlier conversation history before continuing.")
+        if (phase == "compacting" && turnId != null) {
+            val sessionTitle = resolveSessionTitle(state, threadId)
+            val (notifTitle, notifBody) = SessionTitleCache.formatLocalNotification(
+                "Compacting context",
+                "Zed is summarizing earlier conversation history before continuing.",
+                sessionTitle,
+            )
+            activity(state, threadId, "compaction:$turnId", "compaction", notifTitle, notifBody)
+        }
     }
 
     fun update(state: AppState) {
@@ -160,6 +185,12 @@ class ApprovalNotifications(private val context: Context) {
         if (scope != nextScope) { clear(); scope = nextScope }
         manager.createNotificationChannel(NotificationChannel("zedlink-approvals", "Agent approvals", NotificationManager.IMPORTANCE_HIGH))
         val next = mutableSetOf<String>()
+        val sessionTitle = resolveSessionTitle(state, snapshot.threadId)
+        val (approvalTitle, approvalBody) = SessionTitleCache.formatLocalNotification(
+            "Approval needed",
+            "A Zed Agent is waiting. Review the request before allowing it.",
+            sessionTitle,
+        )
         snapshot.approvals.forEach { approval ->
             val turn = approval.turnId ?: return@forEach
             val info = data + mapOf("turn" to turn.toString(), "approval" to approval.id, "child" to approval.subagentId.orEmpty())
@@ -169,8 +200,9 @@ class ApprovalNotifications(private val context: Context) {
             val review = pending("review", info)
             val builder = Notification.Builder(context, "zedlink-approvals")
                 .setSmallIcon(R.drawable.ic_notification)
-                .setContentTitle("ZedLink · Approval needed")
-                .setContentText("A Zed Agent is waiting. Review the request before allowing it.")
+                .setContentTitle(approvalTitle)
+                .setContentText(approvalBody)
+                .setStyle(Notification.BigTextStyle().bigText(approvalBody))
                 .setContentIntent(review).setAutoCancel(true).setOnlyAlertOnce(true)
                 .setVisibility(Notification.VISIBILITY_PRIVATE)
             fun action(label: String, kind: String, fields: Map<String, String>) {
@@ -203,9 +235,11 @@ class ApprovalNotifications(private val context: Context) {
                     "permission_denied" -> "Request denied" to "The model provider denied the request. Open the session to review it."
                     else -> "Agent request failed" to "Open the session to review the error reported by desktop Zed."
                 }
+                val (errorTitle, errorBody) = SessionTitleCache.formatLocalNotification(text.first, text.second, sessionTitle)
                 manager.notify(key, 1, Notification.Builder(context, "zedlink-approvals")
-                    .setSmallIcon(R.drawable.ic_notification).setContentTitle("ZedLink · ${text.first}")
-                    .setContentText(text.second)
+                    .setSmallIcon(R.drawable.ic_notification).setContentTitle(errorTitle)
+                    .setContentText(errorBody)
+                    .setStyle(Notification.BigTextStyle().bigText(errorBody))
                     .setContentIntent(review).setAutoCancel(true).setOnlyAlertOnce(true)
                     .setVisibility(Notification.VISIBILITY_PRIVATE).build())
             }

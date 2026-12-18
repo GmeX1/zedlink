@@ -19,9 +19,15 @@ PUBLIC_URL="${ZEDLINK_PUBLIC_URL:-}"
 EXPOSURE="${ZEDLINK_EXPOSURE:-tailscale-funnel}"
 ZROK_BIN="${ZEDLINK_ZROK_BIN:-$(command -v zrok2 2>/dev/null || command -v zrok 2>/dev/null || printf '%s' "$HOME/.local/bin/zrok2")}"
 ZROK_NAME="${ZEDLINK_ZROK_NAME:-}"
+GITHUB_REPO="${ZEDLINK_GITHUB_REPO:-GmeX1/zedlink}"
+VERSION_FILE="$STATE_DIR/release-version"
+UPDATE_CACHE_FILE="$STATE_DIR/last-update-check"
+UPDATE_NOTIFIED_FILE="$STATE_DIR/last-update-notified"
 UNIT_DIR="${XDG_CONFIG_HOME:-$HOME/.config}/systemd/user"
 UNIT_FILE="$UNIT_DIR/zedlink-gateway.service"
 ZROK_UNIT_FILE="$UNIT_DIR/zedlink-zrok.service"
+UPDATE_SERVICE_FILE="$UNIT_DIR/zedlink-update-check.service"
+UPDATE_TIMER_FILE="$UNIT_DIR/zedlink-update-check.timer"
 LOG_FILE="$STATE_DIR/zedlink-ctl.log"
 
 mkdir -p "$STATE_DIR" "$UNIT_DIR"
@@ -148,11 +154,7 @@ restart_gateway() {
   fi
 }
 
-run_zed_restart_worker() {
-  local delay="${1:-2}"
-  log "Detached Zed restart scheduled (delay=${delay}s)..."
-  sleep "$delay"
-
+load_gui_env() {
   while IFS='=' read -r k v; do
     case "$k" in
       WAYLAND_DISPLAY|DISPLAY|XDG_RUNTIME_DIR|DBUS_SESSION_BUS_ADDRESS|XDG_SESSION_TYPE|XDG_CURRENT_DESKTOP|HYPRLAND_INSTANCE_SIGNATURE|SWAYSOCK)
@@ -166,6 +168,13 @@ run_zed_restart_worker() {
   export WAYLAND_DISPLAY="${WAYLAND_DISPLAY:-wayland-1}"
   export DISPLAY="${DISPLAY:-:0}"
   export XDG_SESSION_TYPE="${XDG_SESSION_TYPE:-wayland}"
+}
+
+run_zed_restart_worker() {
+  local delay="${1:-2}"
+  log "Detached Zed restart scheduled (delay=${delay}s)..."
+  sleep "$delay"
+  load_gui_env
 
   log "Stopping existing Zed processes (patched and system)..."
   pkill -TERM -f "$ZED_BIN" 2>/dev/null || true
@@ -257,8 +266,284 @@ print("\nOn your phone: open the URL, tap 'Install' / 'Add to Home Screen', then
 PY
 }
 
+installed_version() {
+  if [[ -f "$VERSION_FILE" ]]; then
+    tr -d '[:space:]' < "$VERSION_FILE"
+  fi
+}
+
+fetch_latest_release_tag() {
+  local timeout="${1:-6}"
+  local tag=""
+  tag="$(curl -fsSI --max-time "$timeout" "https://github.com/$GITHUB_REPO/releases/latest" 2>/dev/null \
+    | awk -F'/tag/' 'tolower($0) ~ /^location:/ { gsub(/\r/, "", $2); print $2; exit }' || true)"
+  if [[ -z "$tag" ]]; then
+    tag="$(curl -fsS --max-time "$timeout" -H 'Accept: application/vnd.github+json' \
+      "https://api.github.com/repos/$GITHUB_REPO/releases/latest" 2>/dev/null \
+      | python3 -c 'import json,sys; print(json.load(sys.stdin).get("tag_name",""))' 2>/dev/null || true)"
+  fi
+  printf '%s' "$tag"
+}
+
+check_update_cached() {
+  local now cached_ts cached_tag latest
+  now="$(date +%s)"
+  if [[ -f "$UPDATE_CACHE_FILE" ]]; then
+    read -r cached_ts cached_tag < "$UPDATE_CACHE_FILE" || true
+    if [[ -n "${cached_ts:-}" && -n "${cached_tag:-}" && $((now - cached_ts)) -lt 21600 ]]; then
+      printf '%s' "$cached_tag"
+      return 0
+    fi
+  fi
+  latest="$(fetch_latest_release_tag 2)"
+  if [[ -n "$latest" ]]; then
+    printf '%s %s\n' "$now" "$latest" > "$UPDATE_CACHE_FILE" 2>/dev/null || true
+    printf '%s' "$latest"
+  fi
+}
+
+check_update() {
+  local current latest
+  current="$(installed_version)"
+  latest="$(fetch_latest_release_tag 8)"
+  if [[ -z "$latest" ]]; then
+    printf 'ERROR: Could not query latest release from GitHub (%s).\n' "$GITHUB_REPO" >&2
+    return 1
+  fi
+  printf '%s %s\n' "$(date +%s)" "$latest" > "$UPDATE_CACHE_FILE" 2>/dev/null || true
+  printf 'Repository: %s\n' "$GITHUB_REPO"
+  printf 'Installed:  %s\n' "${current:-unknown}"
+  printf 'Latest:     %s\n' "$latest"
+  printf 'Release:    https://github.com/%s/releases/tag/%s\n' "$GITHUB_REPO" "$latest"
+  if [[ -n "$current" && "$current" == "$latest" ]]; then
+    printf 'Status:     Up to date.\n'
+    return 0
+  fi
+  printf 'Status:     Update available! Run: zedlink-ctl update\n'
+  return 0
+}
+
+perform_update() {
+  local force=false
+  local no_restart=false
+  while (($#)); do
+    case "$1" in
+      --force) force=true ;;
+      --no-restart) no_restart=true ;;
+      --yes|-y) ;;
+      *) printf 'Unknown update option: %s\n' "$1" >&2; return 2 ;;
+    esac
+    shift
+  done
+
+  command -v curl >/dev/null || { printf 'ERROR: curl is required.\n' >&2; return 1; }
+  local current latest
+  current="$(installed_version)"
+  latest="$(fetch_latest_release_tag 10)"
+  if [[ -z "$latest" ]]; then
+    printf 'ERROR: Could not query latest release from GitHub (%s).\n' "$GITHUB_REPO" >&2
+    return 1
+  fi
+  if ! $force && [[ -n "$current" && "$current" == "$latest" ]]; then
+    printf 'ZedLink is already up to date (%s). Use --force to reinstall.\n' "$current"
+    return 0
+  fi
+
+  local base_url="https://github.com/$GITHUB_REPO/releases/download/$latest"
+  local dl_dir
+  dl_dir="$(mktemp -d)"
+  trap 'rm -rf "$dl_dir"' RETURN
+
+  local archive="$dl_dir/zedlink-linux-x86_64.tar.gz"
+  local sums="$dl_dir/SHA256SUMS"
+  printf 'Downloading %s (%s)...\n' "$latest" "$base_url/zedlink-linux-x86_64.tar.gz"
+  curl -fL --progress-bar "$base_url/zedlink-linux-x86_64.tar.gz" -o "$archive"
+  if curl -fsSL "$base_url/SHA256SUMS" -o "$sums" 2>/dev/null; then
+    printf 'Verifying SHA256 checksum...\n'
+    (cd "$dl_dir" && grep 'zedlink-linux-x86_64.tar.gz' SHA256SUMS | sha256sum -c -)
+  else
+    printf 'Warning: SHA256SUMS not found in release; continuing without checksum verification.\n' >&2
+  fi
+
+  local extract_dir="$dl_dir/extract"
+  mkdir -p "$extract_dir"
+  tar xzf "$archive" -C "$extract_dir"
+  local new_zed new_gw new_ctl
+  new_zed="$(find "$extract_dir" -type f -name 'zed' | head -n 1)"
+  new_gw="$(find "$extract_dir" -type f -name 'zedlink-gateway' | head -n 1)"
+  new_ctl="$(find "$extract_dir" -type f -name 'zedlink-ctl' | head -n 1 || true)"
+  if [[ -z "$new_zed" || -z "$new_gw" ]]; then
+    printf 'ERROR: Release archive is missing zed or zedlink-gateway.\n' >&2
+    return 1
+  fi
+
+  local was_gw_active=false
+  if systemctl --user is-active --quiet zedlink-gateway.service 2>/dev/null; then
+    was_gw_active=true
+  fi
+  stop_gateway
+
+  mkdir -p "$(dirname "$ZED_BIN")" "$(dirname "$GW_BIN")"
+  install -m 755 "$new_zed" "$ZED_BIN"
+  install -m 755 "$new_gw" "$GW_BIN"
+  if [[ -n "$new_ctl" && -d "$HOME/.local/bin" ]]; then
+    install -m 755 "$new_ctl" "$HOME/.local/bin/zedlink-ctl"
+  fi
+  printf '%s\n' "$latest" > "$VERSION_FILE"
+  printf '%s %s\n' "$(date +%s)" "$latest" > "$UPDATE_CACHE_FILE" 2>/dev/null || true
+
+  if ! $no_restart && $was_gw_active; then
+    start_gateway
+  fi
+
+  printf '\nUpdated ZedLink binaries to %s.\n' "$latest"
+  printf '  Zed binary:  %s\n' "$ZED_BIN"
+  printf '  Gateway bin: %s\n' "$GW_BIN"
+  if pgrep -f "$ZED_BIN" >/dev/null 2>&1; then
+    printf 'Patched Zed is still running the previous binary. Restart when ready:\n'
+    printf '  zedlink-ctl restart-zed\n'
+  fi
+}
+
+confirm_gui_update() {
+  local current="$1"
+  local latest="$2"
+  local prompt="A new ZedLink release is available:\n\n  ${current:-installed}  →  $latest\n\nDownload, verify SHA-256, update binaries, and restart gateway & Zed now?"
+  if command -v kdialog >/dev/null 2>&1; then
+    kdialog --title "ZedLink Update" --yesno "$(printf '%b' "$prompt")"
+    return $?
+  elif command -v zenity >/dev/null 2>&1; then
+    zenity --question --title="ZedLink Update" --text="$(printf '%b' "$prompt")" --ok-label="Update & Restart" --cancel-label="Later"
+    return $?
+  fi
+  return 2
+}
+
+notify_update() {
+  local force=false
+  while (($#)); do
+    case "$1" in
+      --force) force=true ;;
+      *) shift ;;
+    esac
+    shift || true
+  done
+
+  local lock_file="$STATE_DIR/notify-update.lock"
+  exec 9>"$lock_file"
+  if command -v flock >/dev/null 2>&1 && ! flock -n 9; then
+    return 0
+  fi
+
+  local current latest
+  current="$(installed_version)"
+  latest="$(fetch_latest_release_tag 8)"
+  if [[ -z "$latest" ]]; then
+    return 0
+  fi
+  printf '%s %s\n' "$(date +%s)" "$latest" > "$UPDATE_CACHE_FILE" 2>/dev/null || true
+
+  if ! $force && [[ -n "$current" && "$current" == "$latest" ]]; then
+    return 0
+  fi
+
+  local now notified_ts notified_tag
+  now="$(date +%s)"
+  if ! $force && [[ -f "$UPDATE_NOTIFIED_FILE" ]]; then
+    read -r notified_ts notified_tag < "$UPDATE_NOTIFIED_FILE" || true
+    if [[ "${notified_tag:-}" == "$latest" && -n "${notified_ts:-}" && $((now - notified_ts)) -lt 86400 ]]; then
+      return 0
+    fi
+  fi
+
+  load_gui_env
+  if ! command -v notify-send >/dev/null 2>&1; then
+    return 0
+  fi
+
+  local icon="${XDG_DATA_HOME:-$HOME/.local/share}/icons/hicolor/512x512/apps/zedlink.png"
+  [[ -f "$icon" ]] || icon="zed"
+
+  printf '%s %s\n' "$now" "$latest" > "$UPDATE_NOTIFIED_FILE" 2>/dev/null || true
+
+  local action=""
+  if notify-send --help 2>&1 | grep -q -- '--action'; then
+    action="$(timeout 300 notify-send -a "ZedLink" -i "$icon" -u normal \
+      --action="default=Update & Restart" \
+      --action="update=Update & Restart" \
+      "ZedLink update available" \
+      "${current:-installed} → $latest. Click to update and restart ZedLink." 2>/dev/null || true)"
+  else
+    notify-send -a "ZedLink" -i "$icon" -u normal \
+      "ZedLink update available" \
+      "${current:-installed} → $latest. Run: zedlink-ctl update && zedlink-ctl restart-zed" 2>/dev/null || true
+    return 0
+  fi
+
+  if [[ "$action" == "default" || "$action" == "update" ]]; then
+    local rc=0
+    confirm_gui_update "$current" "$latest" || rc=$?
+    if [[ $rc -eq 0 ]]; then
+      notify-send -a "ZedLink" -i "$icon" "Updating ZedLink…" "Downloading and verifying $latest..." 2>/dev/null || true
+      local update_args=()
+      if $force; then update_args+=(--force); fi
+      if perform_update "${update_args[@]}" >>"$LOG_FILE" 2>&1; then
+        schedule_zed_restart 2 >>"$LOG_FILE" 2>&1 || true
+        notify-send -a "ZedLink" -i "$icon" "ZedLink updated to $latest" "Gateway updated. Patched Zed is restarting now." 2>/dev/null || true
+      else
+        notify-send -a "ZedLink" -i "$icon" -u critical "ZedLink update failed" "See $LOG_FILE or run: zedlink-ctl update" 2>/dev/null || true
+      fi
+    elif [[ $rc -eq 2 ]]; then
+      notify-send -a "ZedLink" -i "$icon" "ZedLink update" "Install kdialog/zenity or run in terminal: zedlink-ctl update && zedlink-ctl restart-zed" 2>/dev/null || true
+    fi
+  fi
+}
+
+enable_update_notifications() {
+  local self_path
+  self_path="$(readlink -f "$0")"
+  cat > "$UPDATE_SERVICE_FILE" <<EOF
+[Unit]
+Description=ZedLink Desktop Update Check
+After=network-online.target
+
+[Service]
+Type=oneshot
+ExecStart=/usr/bin/env bash $self_path notify-update
+EOF
+  cat > "$UPDATE_TIMER_FILE" <<EOF
+[Unit]
+Description=Periodic ZedLink Update Check (every 6 hours)
+
+[Timer]
+OnBootSec=5min
+OnUnitActiveSec=6h
+Persistent=true
+
+[Install]
+WantedBy=timers.target
+EOF
+  systemctl --user daemon-reload
+  systemctl --user enable --now zedlink-update-check.timer
+  log "Enabled periodic desktop update notifications (zedlink-update-check.timer, every 6h)."
+}
+
+disable_update_notifications() {
+  systemctl --user disable --now zedlink-update-check.timer 2>/dev/null || true
+  rm -f "$UPDATE_TIMER_FILE" "$UPDATE_SERVICE_FILE"
+  systemctl --user daemon-reload 2>/dev/null || true
+  log "Disabled periodic desktop update notifications."
+}
+
 show_status() {
+  local current latest_cached
+  current="$(installed_version)"
+  latest_cached="$(check_update_cached || true)"
   echo "=== Configuration ==="
+  echo "Version:      ${current:-unknown}"
+  if [[ -n "$latest_cached" && "$latest_cached" != "$current" ]]; then
+    echo "Update:       $latest_cached available (run: zedlink-ctl update)"
+  fi
   echo "Zed binary:   $ZED_BIN"
   echo "Gateway bin:  $GW_BIN"
   echo "Exposure:     $EXPOSURE"
@@ -325,9 +610,10 @@ show_logs() {
 
 uninstall_linux() {
   echo "Stopping and disabling ZedLink systemd services..."
+  systemctl --user disable --now zedlink-update-check.timer 2>/dev/null || true
   systemctl --user disable --now zedlink-zrok.service 2>/dev/null || true
   systemctl --user disable --now zedlink-gateway.service 2>/dev/null || true
-  rm -f "$ZROK_UNIT_FILE" "$UNIT_FILE"
+  rm -f "$UPDATE_TIMER_FILE" "$UPDATE_SERVICE_FILE" "$ZROK_UNIT_FILE" "$UNIT_FILE"
   systemctl --user daemon-reload 2>/dev/null || true
   rm -f "${XDG_DATA_HOME:-$HOME/.local/share}/applications/zedlink.desktop"
   rm -f "${XDG_DATA_HOME:-$HOME/.local/share}/applications/zedlink-patched-zed.desktop"
@@ -354,6 +640,14 @@ Commands:
   restart-zed [--delay N]   Detached restart into patched Zed (default delay: 3s)
   restart-all [--delay N]   Restart gateway and schedule detached Zed restart
   logs                      Show recent gateway and restart logs
+  check-update              Check GitHub Releases for a newer ZedLink version
+  update [--force] [--no-restart]
+                            Download, SHA-256 verify, and install the latest release
+  notify-update [--force]   Show desktop notification if an update is available (click to update)
+  enable-update-notifications
+                            Enable 6-hour background desktop update notifications
+  disable-update-notifications
+                            Disable background desktop update notifications
   uninstall                 Remove desktop launcher, zedlink-zed wrapper, and systemd unit
 EOF
 }
@@ -379,6 +673,11 @@ case "$cmd" in
     schedule_zed_restart "$delay"
     ;;
   logs) show_logs ;;
+  check-update) check_update ;;
+  update) perform_update "$@" ;;
+  notify-update) notify_update "$@" ;;
+  enable-update-notifications) enable_update_notifications ;;
+  disable-update-notifications) disable_update_notifications ;;
   uninstall) uninstall_linux ;;
   _zed_worker) run_zed_restart_worker "${1:-2}" ;;
   -h|--help|help) usage ;;

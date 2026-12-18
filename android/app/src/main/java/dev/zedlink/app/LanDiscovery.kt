@@ -30,10 +30,13 @@ data class ResolvedRoute(
  */
 class LanDiscovery(context: Context) {
     private val appContext = context.applicationContext
+    private val preferences = appContext.getSharedPreferences("zedlink-profile", Context.MODE_PRIVATE)
     private val lastGoodLanByGateway = ConcurrentHashMap<String, String>()
 
     fun clearCache(gatewayId: String) {
-        lastGoodLanByGateway.remove(gatewayId.lowercase())
+        val key = gatewayId.lowercase()
+        lastGoodLanByGateway.remove(key)
+        preferences.edit().remove(lastLanPrefKey(key)).apply()
     }
 
     suspend fun resolvePreferredRoute(
@@ -65,6 +68,7 @@ class LanDiscovery(context: Context) {
             }.getOrDefault(false)
             if (ok) {
                 lastGoodLanByGateway[gatewayKey] = endpoint
+                preferences.edit().putString(lastLanPrefKey(gatewayKey), endpoint).apply()
                 winner.complete(endpoint)
             }
         }
@@ -75,7 +79,9 @@ class LanDiscovery(context: Context) {
                     val jobs = mutableListOf<kotlinx.coroutines.Job>()
 
                     // 1. Fast path: previously verified LAN endpoint for this gateway
-                    lastGoodLanByGateway[gatewayKey]?.let { cached ->
+                    val cachedLan = lastGoodLanByGateway[gatewayKey]
+                        ?: preferences.getString(lastLanPrefKey(gatewayKey), null)?.takeIf { it.startsWith("https://") }
+                    cachedLan?.let { cached ->
                         jobs += launch { tryCandidate(cached) }
                     }
 
@@ -223,6 +229,8 @@ class LanDiscovery(context: Context) {
     }
 
     companion object {
+        internal fun lastLanPrefKey(gatewayId: String): String = "lan_last.${gatewayId.lowercase()}"
+
         internal fun formatHostForUrl(addr: InetAddress): String {
             val raw = addr.hostAddress?.substringBefore('%') ?: return ""
             return if (raw.contains(':')) "[$raw]" else raw

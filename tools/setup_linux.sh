@@ -176,6 +176,12 @@ download_release_archive() {
   command -v curl >/dev/null || { printf 'ERROR: curl is required to download releases.\n' >&2; exit 1; }
   local dl_dir
   dl_dir="$(mktemp -d)"
+  local resolved_tag="$RELEASE_TAG"
+  if [[ "$RELEASE_TAG" == "latest" ]]; then
+    resolved_tag="$(curl -fsSI --max-time 8 "https://github.com/$GITHUB_REPO/releases/latest" 2>/dev/null \
+      | awk -F'/tag/' 'tolower($0) ~ /^location:/ { gsub(/\r/, "", $2); print $2; exit }' || true)"
+  fi
+  INSTALLED_RELEASE_TAG="${resolved_tag:-}"
   local base_url
   if [[ "$RELEASE_TAG" == "latest" ]]; then
     base_url="https://github.com/$GITHUB_REPO/releases/latest/download"
@@ -207,6 +213,7 @@ printf 'Repository / bundle: %s\n\n' "$REPO_ROOT"
 
 ZED_BIN=""
 GW_BIN=""
+INSTALLED_RELEASE_TAG=""
 ICON_SOURCE="$(find_icon_source || true)"
 
 if [[ "$SOURCE_MODE" == "auto" ]]; then
@@ -431,8 +438,12 @@ ZEDLINK_PUBLIC_URL="$PUBLIC_URL"
 ZEDLINK_EXPOSURE="$EXPOSURE"
 ZEDLINK_ZROK_BIN="$ZROK_BIN"
 ZEDLINK_ZROK_NAME="$ZROK_NAME"
+ZEDLINK_GITHUB_REPO="$GITHUB_REPO"
 EOF
 chmod 600 "$CONFIG_DIR/runtime.env"
+if [[ -n "$INSTALLED_RELEASE_TAG" ]]; then
+  printf '%s\n' "$INSTALLED_RELEASE_TAG" > "$STATE_DIR/release-version"
+fi
 
 # --- Install CLI wrappers ---
 LOCAL_BIN="$HOME/.local/bin"
@@ -462,6 +473,10 @@ for candidate in \\
     fi
   fi
 done
+
+if [[ -x "$HOME/.local/bin/zedlink-ctl" ]]; then
+  ("$HOME/.local/bin/zedlink-ctl" notify-update >/dev/null 2>&1 &)
+fi
 
 if [[ -n "\$ZED_CLI" ]]; then
   exec "\$ZED_CLI" --zed "\$ZED_BIN" "\$@"
@@ -524,6 +539,7 @@ printf 'Installed CLI commands:     %s/zedlink-zed, %s/zedlink-ctl\n' "$LOCAL_BI
 # --- Install / start systemd user service ---
 if ! $NO_RESTART; then
   "$LOCAL_BIN/zedlink-ctl" restart-gateway
+  "$LOCAL_BIN/zedlink-ctl" enable-update-notifications || true
 else
   printf 'Skipped restarting gateway/Zed (--no-restart). Service unit will use %s.\n' "$CONFIG_DIR/runtime.env"
 fi

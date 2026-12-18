@@ -1,19 +1,23 @@
 ﻿[CmdletBinding()]
 param(
     [Parameter(Position = 0)]
-    [ValidateSet("status", "pair", "start-gateway", "stop-gateway", "restart-gateway", "restart-zed", "restart-all", "logs", "run-zrok", "uninstall", "help")]
+    [ValidateSet("status", "pair", "start-gateway", "stop-gateway", "restart-gateway", "restart-zed", "restart-all", "logs", "run-zrok", "check-update", "update", "notify-update", "enable-update-notifications", "disable-update-notifications", "uninstall", "help")]
     [string]$Command = "status",
 
-    [int]$Delay = 3
+    [int]$Delay = 3,
+    [switch]$Force,
+    [switch]$NoRestart
 )
 
 Set-StrictMode -Version Latest
 $ErrorActionPreference = "Stop"
+[Net.ServicePointManager]::SecurityProtocol = [Net.SecurityProtocolType]::Tls12
 
 $InstallRoot = Join-Path $env:LOCALAPPDATA "ZedLink"
 $RuntimePath = Join-Path $InstallRoot "runtime.json"
 $TaskName = "ZedLinkGateway"
 $ZrokTaskName = "ZedLinkZrok"
+$UpdateTaskName = "ZedLinkUpdateCheck"
 
 function Load-Runtime {
     if (-not (Test-Path $RuntimePath)) {
@@ -100,8 +104,291 @@ function Start-GatewayProcess($cfg) {
     throw "zedlink-gateway did not respond on $healthUrl"
 }
 
+function Get-GitHubRepo($cfg) {
+    if ($cfg.PSObject.Properties["github_repo"] -and $cfg.github_repo) { return "$($cfg.github_repo)" }
+    return "GmeX1/zedlink"
+}
+
+function Get-InstalledVersion($cfg) {
+    $verFile = Join-Path $cfg.state_dir "release-version"
+    if (Test-Path $verFile) {
+        $v = (Get-Content -Raw -Path $verFile).Trim()
+        if ($v) { return $v }
+    }
+    if ($cfg.PSObject.Properties["release_tag"] -and $cfg.release_tag) {
+        return "$($cfg.release_tag)".Trim()
+    }
+    return ""
+}
+
+function Get-LatestRelease($repo, $timeoutSec = 8) {
+    try {
+        $resp = Invoke-RestMethod -Uri "https://api.github.com/repos/$repo/releases/latest" -Headers @{ "User-Agent" = "ZedLink-Windows"; "Accept" = "application/vnd.github+json" } -TimeoutSec $timeoutSec
+        if ($resp.tag_name) {
+            return @{
+                tag = "$($resp.tag_name)"
+                url = if ($resp.html_url) { "$($resp.html_url)" } else { "https://github.com/$repo/releases/tag/$($resp.tag_name)" }
+            }
+        }
+    } catch {}
+    return $null
+}
+
+function Get-CachedLatestTag($cfg) {
+    $cacheFile = Join-Path $cfg.state_dir "last-update-check.json"
+    $now = [DateTimeOffset]::UtcNow.ToUnixTimeSeconds()
+    if (Test-Path $cacheFile) {
+        try {
+            $cached = Get-Content -Raw -Path $cacheFile | ConvertFrom-Json
+            if ($cached.tag -and $cached.ts -and (($now - [long]$cached.ts) -lt 21600)) {
+                return "$($cached.tag)"
+            }
+        } catch {}
+    }
+    $rel = Get-LatestRelease (Get-GitHubRepo $cfg) 2
+    if ($rel) {
+        try {
+            @{ ts = $now; tag = $rel.tag } | ConvertTo-Json | Set-Content -Encoding UTF8 -Path $cacheFile
+        } catch {}
+        return $rel.tag
+    }
+    return ""
+}
+
+function Invoke-CheckUpdate($cfg) {
+    $repo = Get-GitHubRepo $cfg
+    $current = Get-InstalledVersion $cfg
+    $rel = Get-LatestRelease $repo 10
+    if (-not $rel) {
+        throw "Could not query latest release from GitHub ($repo)."
+    }
+    $cacheFile = Join-Path $cfg.state_dir "last-update-check.json"
+    try {
+        @{ ts = [DateTimeOffset]::UtcNow.ToUnixTimeSeconds(); tag = $rel.tag } | ConvertTo-Json | Set-Content -Encoding UTF8 -Path $cacheFile
+    } catch {}
+    Write-Host "Repository: $repo"
+    Write-Host "Installed:  $(if ($current) { $current } else { 'unknown' })"
+    Write-Host "Latest:     $($rel.tag)"
+    Write-Host "Release:    $($rel.url)"
+    if ($current -and $current -eq $rel.tag) {
+        Write-Host "Status:     Up to date."
+    } else {
+        Write-Host "Status:     Update available! Run: powershell -File `"$PSCommandPath`" update"
+    }
+}
+
+function Invoke-Update($cfg) {
+    $repo = Get-GitHubRepo $cfg
+    $current = Get-InstalledVersion $cfg
+    $rel = Get-LatestRelease $repo 12
+    if (-not $rel) {
+        throw "Could not query latest release from GitHub ($repo)."
+    }
+    if (-not $Force -and $current -and $current -eq $rel.tag) {
+        Write-Host "ZedLink is already up to date ($current). Use -Force to reinstall."
+        return
+    }
+    $baseUrl = "https://github.com/$repo/releases/download/$($rel.tag)"
+    $tmp = Join-Path ([System.IO.Path]::GetTempPath()) ("zedlink-upd-" + [Guid]::NewGuid().ToString("N"))
+    New-Item -ItemType Directory -Force -Path $tmp | Out-Null
+    $prevProgress = $ProgressPreference
+    $ProgressPreference = "SilentlyContinue"
+    try {
+        $zipFile = Join-Path $tmp "zedlink-windows-x86_64.zip"
+        $sumsFile = Join-Path $tmp "SHA256SUMS"
+        Write-Host "Downloading $($rel.tag) ($baseUrl/zedlink-windows-x86_64.zip)..."
+        Invoke-WebRequest -Uri "$baseUrl/zedlink-windows-x86_64.zip" -OutFile $zipFile -UseBasicParsing
+        $sumsOk = $false
+        try {
+            Invoke-WebRequest -Uri "$baseUrl/SHA256SUMS" -OutFile $sumsFile -UseBasicParsing
+            $sumsOk = $true
+        } catch {
+            Write-Warning "Could not download SHA256SUMS; continuing without checksum verification."
+        }
+        if ($sumsOk) {
+            $expectedLine = Get-Content $sumsFile | Where-Object { $_ -match "zedlink-windows-x86_64\.zip" } | Select-Object -First 1
+            if ($expectedLine) {
+                $expectedHash = ($expectedLine -split "\s+")[0].ToLower()
+                $actualHash = (Get-FileHash -Algorithm SHA256 -Path $zipFile).Hash.ToLower()
+                if ($expectedHash -ne $actualHash) {
+                    throw "SHA256 mismatch! Expected $expectedHash, got $actualHash"
+                }
+                Write-Host "SHA256 verified OK."
+            }
+        }
+        $extractDir = Join-Path $tmp "extract"
+        Expand-Archive -Path $zipFile -DestinationPath $extractDir -Force
+        $newZed = Get-ChildItem -Path $extractDir -Recurse -Filter "zed.exe" | Select-Object -First 1
+        $newGw = Get-ChildItem -Path $extractDir -Recurse -Filter "zedlink-gateway.exe" | Select-Object -First 1
+        $newCtl = Get-ChildItem -Path $extractDir -Recurse -Filter "zedlink-ctl.ps1" | Select-Object -First 1
+        if (-not $newZed -or -not $newGw) {
+            throw "Release archive is missing zed.exe or zedlink-gateway.exe"
+        }
+
+        $gwWasRunning = [bool](Get-Process -Name "zedlink-gateway" -ErrorAction SilentlyContinue)
+        Stop-GatewayProcess $cfg
+        Copy-Item -Force $newGw.FullName $cfg.gateway_bin
+        if ($newCtl) {
+            Copy-Item -Force $newCtl.FullName (Join-Path $InstallRoot "zedlink-ctl.ps1")
+        }
+
+        $zedUpdated = $false
+        if (Get-Process -Name "zed" -ErrorAction SilentlyContinue) {
+            $staged = "$($cfg.zed_bin).new"
+            Copy-Item -Force $newZed.FullName $staged
+            $rel.tag | Set-Content -Encoding ASCII -Path "$($cfg.zed_bin).new.version"
+            Write-Warning "zed.exe is currently running (Windows locks active executables)."
+            Write-Host "Staged new zed.exe at: $staged"
+            Write-Host "When ready, run: powershell -File `"$PSCommandPath`" restart-zed"
+            Write-Host "(It will close Zed, swap in the new zed.exe, and relaunch it.)"
+        } else {
+            Copy-Item -Force $newZed.FullName $cfg.zed_bin
+            $zedUpdated = $true
+        }
+
+        if ($zedUpdated) {
+            $rel.tag | Set-Content -Encoding ASCII -Path (Join-Path $cfg.state_dir "release-version")
+        }
+        try {
+            @{ ts = [DateTimeOffset]::UtcNow.ToUnixTimeSeconds(); tag = $rel.tag } | ConvertTo-Json | Set-Content -Encoding UTF8 -Path (Join-Path $cfg.state_dir "last-update-check.json")
+        } catch {}
+
+        if (-not $NoRestart -and $gwWasRunning) {
+            Start-GatewayProcess $cfg
+        }
+        Write-Host ""
+        Write-Host "Updated zedlink-gateway.exe to $($rel.tag)."
+        if ($zedUpdated) {
+            Write-Host "Updated zed.exe to $($rel.tag). Launch ZedLink from Desktop or Start Menu."
+        }
+    } finally {
+        $ProgressPreference = $prevProgress
+        Remove-Item -Recurse -Force -ErrorAction SilentlyContinue $tmp
+    }
+}
+
+function Invoke-NotifyUpdate($cfg) {
+    $repo = Get-GitHubRepo $cfg
+    $current = Get-InstalledVersion $cfg
+    $rel = Get-LatestRelease $repo 10
+    if (-not $rel) { return }
+
+    $now = [DateTimeOffset]::UtcNow.ToUnixTimeSeconds()
+    try {
+        @{ ts = $now; tag = $rel.tag } | ConvertTo-Json | Set-Content -Encoding UTF8 -Path (Join-Path $cfg.state_dir "last-update-check.json")
+    } catch {}
+
+    if (-not $Force -and $current -and $current -eq $rel.tag) { return }
+
+    $notifiedFile = Join-Path $cfg.state_dir "last-update-notified.json"
+    if (-not $Force -and (Test-Path $notifiedFile)) {
+        try {
+            $prev = Get-Content -Raw -Path $notifiedFile | ConvertFrom-Json
+            if ($prev.tag -eq $rel.tag -and $prev.ts -and (($now - [long]$prev.ts) -lt 86400)) { return }
+        } catch {}
+    }
+    try {
+        @{ ts = $now; tag = $rel.tag } | ConvertTo-Json | Set-Content -Encoding UTF8 -Path $notifiedFile
+    } catch {}
+
+    Add-Type -AssemblyName System.Windows.Forms
+    Add-Type -AssemblyName System.Drawing
+
+    $notify = New-Object System.Windows.Forms.NotifyIcon
+    $timer = New-Object System.Windows.Forms.Timer
+    $ctx = New-Object System.Windows.Forms.ApplicationContext
+    $script:updateClicked = $false
+    try {
+        $notify.Icon = if (Test-Path $cfg.zed_bin) {
+            [System.Drawing.Icon]::ExtractAssociatedIcon($cfg.zed_bin)
+        } else {
+            [System.Drawing.SystemIcons]::Information
+        }
+        $notify.Text = "ZedLink Update"
+        $notify.Visible = $true
+
+        $notify.add_BalloonTipClicked({
+            $script:updateClicked = $true
+            $timer.Stop()
+            $ctx.ExitThread()
+        })
+        $notify.add_BalloonTipClosed({
+            $timer.Stop()
+            $ctx.ExitThread()
+        })
+        $timer.Interval = 60000
+        $timer.add_Tick({
+            $timer.Stop()
+            $ctx.ExitThread()
+        })
+        $timer.Start()
+
+        $fromLabel = if ($current) { $current } else { "installed" }
+        $notify.ShowBalloonTip(
+            15000,
+            "ZedLink update available",
+            "$fromLabel -> $($rel.tag). Click to update and restart ZedLink.",
+            [System.Windows.Forms.ToolTipIcon]::Info
+        )
+        [System.Windows.Forms.Application]::Run($ctx)
+
+        if ($script:updateClicked) {
+            $answer = [System.Windows.Forms.MessageBox]::Show(
+                "A new ZedLink release is available:`n`n  $fromLabel -> $($rel.tag)`n`nDownload, verify SHA-256, update binaries, and restart gateway & Zed now?",
+                "ZedLink Update",
+                [System.Windows.Forms.MessageBoxButtons]::YesNo,
+                [System.Windows.Forms.MessageBoxIcon]::Question
+            )
+            if ($answer -eq [System.Windows.Forms.DialogResult]::Yes) {
+                $notify.ShowBalloonTip(5000, "Updating ZedLink...", "Downloading and verifying $($rel.tag)...", [System.Windows.Forms.ToolTipIcon]::Info)
+                try {
+                    Invoke-Update $cfg
+                    Restart-PatchedZed $cfg 2
+                    $notify.ShowBalloonTip(8000, "ZedLink updated to $($rel.tag)", "Gateway and patched Zed have been restarted.", [System.Windows.Forms.ToolTipIcon]::Info)
+                    Start-Sleep -Seconds 3
+                } catch {
+                    [System.Windows.Forms.MessageBox]::Show(
+                        "Update failed: $($_.Exception.Message)",
+                        "ZedLink Update",
+                        [System.Windows.Forms.MessageBoxButtons]::OK,
+                        [System.Windows.Forms.MessageBoxIcon]::Error
+                    ) | Out-Null
+                }
+            }
+        }
+    } finally {
+        $timer.Dispose()
+        $notify.Visible = $false
+        $notify.Dispose()
+        $ctx.Dispose()
+    }
+}
+
+function Enable-UpdateNotifications {
+    $ctlPath = Join-Path $InstallRoot "zedlink-ctl.ps1"
+    $args = "-NoProfile -WindowStyle Hidden -ExecutionPolicy Bypass -File `"$ctlPath`" notify-update"
+    $action = New-ScheduledTaskAction -Execute "powershell.exe" -Argument $args
+    $trigger = New-ScheduledTaskTrigger -AtLogOn -User $env:USERNAME
+    $trigger.Delay = "PT3M"
+    $trigger.Repetition = (New-ScheduledTaskTrigger -Once -At (Get-Date) -RepetitionInterval (New-TimeSpan -Hours 6) -RepetitionDuration (New-TimeSpan -Days 3650)).Repetition
+    $settings = New-ScheduledTaskSettingsSet -AllowStartIfOnBatteries -DontStopIfGoingOnBatteries -StartWhenAvailable
+    Register-ScheduledTask -TaskName $UpdateTaskName -Action $action -Trigger $trigger -Settings $settings -Description "Periodic ZedLink Update Check (every 6 hours)" -Force | Out-Null
+    Write-Host "Enabled periodic Windows desktop update notifications ($UpdateTaskName, every 6h)."
+}
+
+function Disable-UpdateNotifications {
+    Unregister-ScheduledTask -TaskName $UpdateTaskName -Confirm:$false -ErrorAction SilentlyContinue
+    Write-Host "Disabled Windows desktop update notifications ($UpdateTaskName)."
+}
+
 function Show-Status($cfg) {
+    $current = Get-InstalledVersion $cfg
+    $latestCached = Get-CachedLatestTag $cfg
     Write-Host "=== Configuration ==="
+    Write-Host "Version:      $(if ($current) { $current } else { 'unknown' })"
+    if ($latestCached -and $latestCached -ne $current) {
+        Write-Host "Update:       $latestCached available (run: powershell -File `"$PSCommandPath`" update)"
+    }
     Write-Host "Zed binary:   $($cfg.zed_bin)"
     Write-Host "Gateway bin:  $($cfg.gateway_bin)"
     Write-Host "Exposure:     $($cfg.exposure)"
@@ -186,6 +473,16 @@ function Restart-PatchedZed($cfg, $delaySec) {
     }
     Get-Process -Name "zed" -ErrorAction SilentlyContinue | Stop-Process -ErrorAction SilentlyContinue
     Start-Sleep -Seconds 1
+    $staged = "$($cfg.zed_bin).new"
+    if (Test-Path $staged) {
+        Move-Item -Force $staged $cfg.zed_bin
+        $stagedVer = "$staged.version"
+        if (Test-Path $stagedVer) {
+            (Get-Content -Raw -Path $stagedVer).Trim() | Set-Content -Encoding ASCII -Path (Join-Path $cfg.state_dir "release-version")
+            Remove-Item -Force -ErrorAction SilentlyContinue $stagedVer
+        }
+        Write-Host "Applied staged zed.exe update."
+    }
     Start-Process -FilePath $cfg.zed_bin
     Write-Host "Launched patched Zed: $($cfg.zed_bin)"
 }
@@ -247,6 +544,7 @@ function Uninstall-ZedLink {
     if (Test-Path $RuntimePath) { $cfg = Load-Runtime }
     if ($cfg) { Stop-GatewayProcess $cfg }
     try {
+        Unregister-ScheduledTask -TaskName $UpdateTaskName -Confirm:$false -ErrorAction SilentlyContinue
         Unregister-ScheduledTask -TaskName $ZrokTaskName -Confirm:$false -ErrorAction SilentlyContinue
         Unregister-ScheduledTask -TaskName $TaskName -Confirm:$false -ErrorAction SilentlyContinue
     } catch {}
@@ -260,7 +558,7 @@ function Uninstall-ZedLink {
 }
 
 if ($Command -eq "help") {
-    Write-Host "Usage: powershell -File zedlink-ctl.ps1 <status|pair|start-gateway|stop-gateway|restart-gateway|restart-zed|restart-all|uninstall> [-Delay N]"
+    Write-Host "Usage: powershell -File zedlink-ctl.ps1 <status|pair|start-gateway|stop-gateway|restart-gateway|restart-zed|restart-all|check-update|update|notify-update|enable-update-notifications|disable-update-notifications|uninstall> [-Delay N] [-Force] [-NoRestart]"
     exit 0
 }
 
@@ -279,6 +577,11 @@ switch ($Command) {
     "restart-zed"     { Restart-PatchedZed $cfg $Delay }
     "restart-all"     { Stop-GatewayProcess $cfg; Start-GatewayProcess $cfg; Restart-PatchedZed $cfg $Delay }
     "run-zrok"        { Invoke-RunZrok $cfg }
+    "check-update"    { Invoke-CheckUpdate $cfg }
+    "update"          { Invoke-Update $cfg }
+    "notify-update"   { Invoke-NotifyUpdate $cfg }
+    "enable-update-notifications"  { Enable-UpdateNotifications }
+    "disable-update-notifications" { Disable-UpdateNotifications }
     "logs"            {
         Write-Host "State directory: $($cfg.state_dir)"
         Get-ChildItem $cfg.state_dir

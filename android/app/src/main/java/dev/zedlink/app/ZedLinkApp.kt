@@ -101,6 +101,16 @@ fun ZedLinkApp(model: ZedLinkViewModel) {
         tab = next
     }
     LaunchedEffect(model.pairingImportRevision) { if (model.pairingImportRevision > 0) selectTab(Tab.Connections) }
+    val lifecycle = androidx.lifecycle.compose.LocalLifecycleOwner.current
+    DisposableEffect(lifecycle) {
+        val observer = androidx.lifecycle.LifecycleEventObserver { _, event ->
+            if (event == androidx.lifecycle.Lifecycle.Event.ON_START) {
+                model.checkForUpdates(manual = false)
+            }
+        }
+        lifecycle.lifecycle.addObserver(observer)
+        onDispose { lifecycle.lifecycle.removeObserver(observer) }
+    }
     BackHandler(state.selectedThreadId == null && tab != Tab.Sessions) { selectTab(Tab.Sessions) }
     ZedLinkTheme(state.appearance) {
         CompositionLocalProvider(
@@ -113,7 +123,7 @@ fun ZedLinkApp(model: ZedLinkViewModel) {
                 val destination: @Composable () -> Unit = {
                     when {
                         state.selectedThreadId != null -> ConversationScreen(state, model)
-                        tab == Tab.Sessions -> SessionsScreen(state, model) { selectTab(Tab.Connections) }
+                        tab == Tab.Sessions -> SessionsScreen(state, model, { selectTab(Tab.Connections) }, { selectTab(Tab.Settings) })
                         tab == Tab.Connections -> ConnectionsScreen(state, model)
                         else -> SettingsScreen(state, model) { selectTab(Tab.Connections) }
                     }
@@ -159,7 +169,13 @@ private fun PrimaryRail(selected: Tab, onSelect: (Tab) -> Unit) {
 }
 
 @Composable
-private fun SessionsScreen(state: AppState, model: ZedLinkViewModel, showConnections: () -> Unit) {
+private fun SessionsScreen(
+    state: AppState,
+    model: ZedLinkViewModel,
+    showConnections: () -> Unit,
+    showSettings: () -> Unit = {},
+) {
+    val context = LocalContext.current
     var query by rememberSaveable { mutableStateOf("") }
     var filter by rememberSaveable { mutableStateOf("All") }
     var showingNew by remember { mutableStateOf(false) }
@@ -189,6 +205,43 @@ private fun SessionsScreen(state: AppState, model: ZedLinkViewModel, showConnect
                 IconButton(onClick = model::refresh, enabled = state.profile != null) { Icon(Icons.Default.Refresh, "Refresh sessions") }
             }
             if (state.profile != null) ConnectionStrip(state, model)
+            state.availableUpdate?.takeIf { state.updateDismissedVersion != it.version }?.let { update ->
+                val shape = RoundedCornerShape(14.dp)
+                Column(
+                    Modifier.fillMaxWidth().padding(horizontal = 16.dp, vertical = 4.dp)
+                        .clip(shape).background(Surface).border(1.dp, Blue.copy(alpha = 0.5f), shape)
+                        .padding(horizontal = 14.dp, vertical = 10.dp),
+                    verticalArrangement = Arrangement.spacedBy(6.dp),
+                ) {
+                    Row(verticalAlignment = Alignment.CenterVertically) {
+                        Column(Modifier.weight(1f)) {
+                            Text("Update available · v${update.version}", fontWeight = FontWeight.SemiBold, fontSize = 14.sp, color = Blue)
+                            if (state.updateStatusMessage.isNotBlank()) {
+                                Text(state.updateStatusMessage, color = Muted, fontSize = 12.sp, maxLines = 2, overflow = TextOverflow.Ellipsis)
+                            }
+                        }
+                        IconButton(onClick = model::dismissUpdateBanner, enabled = !state.updateDownloading) {
+                            Icon(Icons.Default.Close, "Dismiss update", tint = Muted, modifier = Modifier.size(18.dp))
+                        }
+                    }
+                    if (state.updateDownloading) {
+                        val progress = state.updateProgress
+                        if (progress != null && progress > 0f) {
+                            LinearProgressIndicator(progress = { progress }, modifier = Modifier.fillMaxWidth())
+                        } else {
+                            LinearProgressIndicator(modifier = Modifier.fillMaxWidth())
+                        }
+                    } else {
+                        Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                            Button(
+                                onClick = { model.downloadAndInstallUpdate(context) },
+                                contentPadding = PaddingValues(horizontal = 14.dp, vertical = 6.dp),
+                            ) { Text("Install update", fontSize = 12.sp) }
+                            TextButton(onClick = showSettings) { Text("Details", fontSize = 12.sp) }
+                        }
+                    }
+                }
+            }
             if (state.issue.isNotBlank()) Notice(state.issue)
             OutlinedTextField(query, { query = it }, modifier = Modifier.fillMaxWidth().padding(horizontal = 16.dp, vertical = 8.dp),
                 label = { Text("Search sessions, projects or agents") }, leadingIcon = { Icon(Icons.Default.Search, null) },
@@ -471,6 +524,7 @@ private fun ConversationScreen(state: AppState, model: ZedLinkViewModel) {
         model.addImage(data); imageToReview = null
     } }
     var showCommands by remember(state.selectedThreadId) { mutableStateOf(false) }
+    var commandsOpenedBySlash by remember(state.selectedThreadId) { mutableStateOf(false) }
     var chosenSlashDraft by remember(state.selectedThreadId) { mutableStateOf("") }
     state.localConfirmation?.let { command -> AlertDialog(onDismissRequest = model::dismissLocalCommand, title = { Text("Run desktop action?") },
         text = { Text(command.confirmation ?: "Confirm this desktop action.") },
@@ -489,7 +543,11 @@ private fun ConversationScreen(state: AppState, model: ZedLinkViewModel) {
     LaunchedEffect(snapshot?.title) { if (snapshot?.threadId == state.selectedThreadId) snapshot?.title?.takeIf { it.isNotBlank() }?.let { lastKnownTitle = it } }
     BackHandler(enabled = showContextPage == null) {
         when {
-            showCommands -> showCommands = false
+            showCommands -> {
+                showCommands = false
+                commandsOpenedBySlash = false
+                if (model.draftText.startsWith("/")) chosenSlashDraft = model.draftText
+            }
             searchOpen -> searchOpen = false
             else -> model.closeThread()
         }
@@ -548,12 +606,28 @@ private fun ConversationScreen(state: AppState, model: ZedLinkViewModel) {
         Text(lastKnownTitle, fontWeight = FontWeight.SemiBold, fontSize = 18.sp,
             modifier = Modifier.fillMaxWidth().padding(start = 16.dp, end = 16.dp, bottom = 10.dp))
         Rule()
-        if (state.issue.isNotBlank()) Notice(state.issue)
-        if (snapshot == null) Box(Modifier.weight(1f).fillMaxWidth(), contentAlignment = Alignment.Center) { CircularProgressIndicator(color = Ink) }
-        else Messages(snapshot, model, searchOpen, { searchOpen = false }, {
-            showContextPage = "Changes"
-            model.loadProjectContext(openDiff = true)
-        }, Modifier.weight(1f))
+        Box(Modifier.weight(1f).fillMaxWidth()) {
+            if (snapshot == null) Box(Modifier.fillMaxSize(), contentAlignment = Alignment.Center) { CircularProgressIndicator(color = Ink) }
+            else Messages(snapshot, model, searchOpen, { searchOpen = false }, {
+                showContextPage = "Changes"
+                model.loadProjectContext(openDiff = true)
+            }, Modifier.fillMaxSize())
+            if (state.issue.isNotBlank()) {
+                Notice(
+                    text = state.issue,
+                    modifier = Modifier.align(Alignment.TopCenter),
+                    floating = true,
+                )
+            }
+            if (state.delivery.isNotBlank() && (!state.live || state.sending || state.delivery.startsWith("Delivery unknown"))) {
+                Notice(
+                    text = state.delivery,
+                    modifier = Modifier.align(Alignment.BottomCenter),
+                    floating = true,
+                    dismissible = !state.sending,
+                )
+            }
+        }
         snapshot?.agentError?.let { error ->
             Column(Modifier.fillMaxWidth().background(Surface).padding(12.dp)) {
                 Text(error.title, color = Warning, fontWeight = FontWeight.SemiBold, fontSize = 12.sp)
@@ -574,17 +648,52 @@ private fun ConversationScreen(state: AppState, model: ZedLinkViewModel) {
                     label = { Text(path, maxLines = 1) }, leadingIcon = { Icon(Icons.Default.Close, "Remove file", Modifier.size(16.dp)) }) }
             }
         }
-        if (showCommands) CommandList(state.commands, {
-            model.prepareSubagentTask(); showCommands = false
-        }, { showClipboard = true; showCommands = false }, {
-            showCommands = false; imagePicker.launch("image/*")
-        }, { showCommands = false; pasteImage() }, { model.refresh(); showCommands = false }) { model.insertCommand(it); chosenSlashDraft = model.draftText; showCommands = false }
-        if (state.delivery.isNotBlank() && (!state.live || state.sending || state.delivery.startsWith("Delivery unknown"))) Text(state.delivery, color = Warning, fontSize = 11.sp,
-            modifier = Modifier.fillMaxWidth().background(Surface).padding(8.dp))
-        Composer(state, model, { showCommands = !showCommands; if (showCommands) model.refreshCommands() },
-            { imagePicker.launch("image/*") }, imageLoading, chosenSlashDraft,
-            onSlashTriggered = { showCommands = true; model.refreshCommands() },
-            onOpenSettings = { showAgentSettings = true })
+        if (showCommands) CommandList(
+            commands = state.commands,
+            slashOnly = commandsOpenedBySlash,
+            slashFilter = if (commandsOpenedBySlash && model.draftText.startsWith("/")) model.draftText.removePrefix("/") else "",
+            delegate = { model.prepareSubagentTask(); showCommands = false; commandsOpenedBySlash = false },
+            clipboard = { showClipboard = true; showCommands = false; commandsOpenedBySlash = false },
+            attachImage = { showCommands = false; commandsOpenedBySlash = false; imagePicker.launch("image/*") },
+            pasteImage = { showCommands = false; commandsOpenedBySlash = false; pasteImage() },
+            recover = { model.refresh(); showCommands = false; commandsOpenedBySlash = false },
+        ) {
+            model.insertCommand(it)
+            chosenSlashDraft = model.draftText
+            showCommands = false
+            commandsOpenedBySlash = false
+        }
+        Composer(
+            state = state,
+            model = model,
+            commands = {
+                val next = !showCommands
+                showCommands = next
+                commandsOpenedBySlash = false
+                if (!next && model.draftText.startsWith("/")) chosenSlashDraft = model.draftText
+                if (next) model.refreshCommands()
+            },
+            attachImage = { imagePicker.launch("image/*") },
+            imageLoading = imageLoading,
+            chosenSlashDraft = chosenSlashDraft,
+            commandsOpenedBySlash = commandsOpenedBySlash,
+            onSlashTriggered = {
+                showCommands = true
+                commandsOpenedBySlash = true
+                model.refreshCommands()
+            },
+            onSlashDismissed = {
+                showCommands = false
+                commandsOpenedBySlash = false
+            },
+            onClearChosenSlash = { chosenSlashDraft = "" },
+            onSubmitted = {
+                showCommands = false
+                commandsOpenedBySlash = false
+                chosenSlashDraft = model.draftText
+            },
+            onOpenSettings = { showAgentSettings = true },
+        )
     }
     if (showContextPage != null) {
         ProjectContextScreen(state, model, showContextPage ?: "Terminal") { showContextPage = null }
@@ -1218,25 +1327,46 @@ private fun ApprovalCard(approval: NativeApproval, model: ZedLinkViewModel) {
 }
 
 @Composable
-private fun CommandList(commands: List<NativeCommand>, delegate: () -> Unit, clipboard: () -> Unit,
-    attachImage: () -> Unit, pasteImage: () -> Unit, recover: () -> Unit, choose: (NativeCommand) -> Unit) {
+private fun CommandList(
+    commands: List<NativeCommand>,
+    slashOnly: Boolean = false,
+    slashFilter: String = "",
+    delegate: () -> Unit,
+    clipboard: () -> Unit,
+    attachImage: () -> Unit,
+    pasteImage: () -> Unit,
+    recover: () -> Unit,
+    choose: (NativeCommand) -> Unit,
+) {
     var search by remember { mutableStateOf("") }
+    val activeFilter = if (slashOnly) slashFilter else search
+    val filteredCommands = remember(commands, activeFilter) {
+        if (activeFilter.isBlank()) commands
+        else commands
+            .filter { it.name.contains(activeFilter, true) || it.description.contains(activeFilter, true) }
+            .sortedBy { if (it.name.startsWith(activeFilter, true)) 0 else 1 }
+    }
+    if (slashOnly && filteredCommands.isEmpty() && (commands.isNotEmpty() || activeFilter.isNotBlank())) return
     Column(Modifier.fillMaxWidth().heightIn(max = 260.dp).border(1.dp, Line).background(Raised).verticalScroll(rememberScrollState())) {
-        OutlinedTextField(search, { search = it }, label = { Text("Search commands and skills") }, modifier = Modifier.fillMaxWidth(), singleLine = true)
-        Row(Modifier.fillMaxWidth().clickable(onClick = delegate).padding(12.dp), verticalAlignment = Alignment.CenterVertically) {
-            Icon(Icons.Default.AccountTree, null, tint = Blue, modifier = Modifier.size(19.dp))
-            Column(Modifier.padding(start = 11.dp)) {
-                Text("Delegate a parallel task", fontWeight = FontWeight.SemiBold)
-                Text("Ask native Zed to use spawn_agent", color = Muted, fontSize = 12.sp)
+        if (!slashOnly) {
+            OutlinedTextField(search, { search = it }, label = { Text("Search commands and skills") }, modifier = Modifier.fillMaxWidth(), singleLine = true)
+            if (search.isBlank()) {
+                Row(Modifier.fillMaxWidth().clickable(onClick = delegate).padding(12.dp), verticalAlignment = Alignment.CenterVertically) {
+                    Icon(Icons.Default.AccountTree, null, tint = Blue, modifier = Modifier.size(19.dp))
+                    Column(Modifier.padding(start = 11.dp)) {
+                        Text("Delegate a parallel task", fontWeight = FontWeight.SemiBold)
+                        Text("Ask native Zed to use spawn_agent", color = Muted, fontSize = 12.sp)
+                    }
+                }
+                Rule()
+                TextButton(onClick = attachImage) { Icon(Icons.Default.AddPhotoAlternate, null); Text("Attach and annotate image") }
+                TextButton(onClick = pasteImage) { Icon(Icons.Default.ContentPaste, null); Text("Paste image from phone") }
+                TextButton(onClick = clipboard) { Text("Remote clipboard") }
+                TextButton(onClick = recover) { Text("Recover session") }
             }
         }
-        Rule()
-        TextButton(onClick = attachImage) { Icon(Icons.Default.AddPhotoAlternate, null); Text("Attach and annotate image") }
-        TextButton(onClick = pasteImage) { Icon(Icons.Default.ContentPaste, null); Text("Paste image from phone") }
-        TextButton(onClick = clipboard) { Text("Remote clipboard") }
-        TextButton(onClick = recover) { Text("Recover session") }
         if (commands.isEmpty()) Text("No commands are advertised by this native thread.", color = Muted, modifier = Modifier.padding(14.dp))
-        commands.filter { search.isBlank() || it.name.contains(search, true) || it.description.contains(search, true) }.forEach { command ->
+        filteredCommands.forEach { command ->
             Column(Modifier.fillMaxWidth().clickable { choose(command) }.padding(12.dp)) {
                 Text("/${command.name}", fontFamily = FontFamily.Monospace, modifier = Modifier.fillMaxWidth())
                 Column(Modifier.fillMaxWidth()) {
@@ -1259,19 +1389,33 @@ private fun Composer(
     attachImage: () -> Unit,
     imageLoading: Boolean,
     chosenSlashDraft: String = "",
+    commandsOpenedBySlash: Boolean = false,
     onSlashTriggered: () -> Unit = {},
+    onSlashDismissed: () -> Unit = {},
+    onClearChosenSlash: () -> Unit = {},
+    onSubmitted: () -> Unit = {},
     onOpenSettings: () -> Unit = {},
 ) {
     val draft = model.draftText
     LaunchedEffect(draft, chosenSlashDraft) {
-        if (draft.startsWith("/") && draft != chosenSlashDraft && draft.none { it.isWhitespace() }) {
-            onSlashTriggered()
+        when {
+            draft.isEmpty() -> {
+                if (chosenSlashDraft.isNotEmpty()) onClearChosenSlash()
+                if (commandsOpenedBySlash) onSlashDismissed()
+            }
+            draft.startsWith("/") && draft != chosenSlashDraft && draft.none { it.isWhitespace() } -> {
+                onSlashTriggered()
+            }
+            commandsOpenedBySlash -> {
+                onSlashDismissed()
+            }
         }
     }
     val focusManager = LocalFocusManager.current
     val keyboard = LocalSoftwareKeyboardController.current
     val submit = {
         if (state.live && (model.draftText.isNotBlank() || state.attachments.isNotEmpty() || state.contextPaths.isNotEmpty()) && !state.sending) {
+            onSubmitted()
             focusManager.clearFocus(force = true)
             keyboard?.hide()
             model.send()
@@ -1412,14 +1556,50 @@ private fun ComposerDraftField(state: AppState, model: ZedLinkViewModel, modifie
     }
 }
 @Composable private fun SectionHeading(label: String, value: String) { Row(Modifier.fillMaxWidth().padding(16.dp, 14.dp, 16.dp, 7.dp)) { Text(label, style = monoLabel()); Spacer(Modifier.weight(1f)); Text(value, color = Subtle, style = monoLabel()) } }
-@Composable internal fun Notice(text: String) {
+@Composable internal fun Notice(
+    text: String,
+    modifier: Modifier = Modifier,
+    floating: Boolean = false,
+    dismissible: Boolean = true,
+) {
     var expanded by remember(text) { mutableStateOf(false) }
     var dismissed by remember(text) { mutableStateOf(false) }
-    if (!dismissed) Row(Modifier.fillMaxWidth().background(Surface), verticalAlignment = Alignment.CenterVertically) {
-        Text(text, color = Warning, fontSize = 12.sp, maxLines = if (expanded) Int.MAX_VALUE else 2,
-            overflow = TextOverflow.Ellipsis, modifier = Modifier.weight(1f).heightIn(max = 120.dp)
-                .verticalScroll(rememberScrollState()).clickable { expanded = !expanded }.padding(12.dp))
-        IconButton(onClick = { dismissed = true }) { Icon(Icons.Default.Close, "Dismiss notice", tint = Muted, modifier = Modifier.size(18.dp)) }
+    if (!dismissed) {
+        val content: @Composable () -> Unit = {
+            Row(Modifier.fillMaxWidth(), verticalAlignment = Alignment.CenterVertically) {
+                Text(
+                    text,
+                    color = Warning,
+                    fontSize = 12.sp,
+                    maxLines = if (expanded) Int.MAX_VALUE else 2,
+                    overflow = TextOverflow.Ellipsis,
+                    modifier = Modifier.weight(1f).heightIn(max = 120.dp)
+                        .verticalScroll(rememberScrollState()).clickable { expanded = !expanded }
+                        .padding(horizontal = 12.dp, vertical = if (floating) 10.dp else 12.dp),
+                )
+                if (dismissible) {
+                    IconButton(onClick = { dismissed = true }) {
+                        Icon(Icons.Default.Close, "Dismiss notice", tint = Muted, modifier = Modifier.size(18.dp))
+                    }
+                }
+            }
+        }
+        if (floating) {
+            val shape = RoundedCornerShape(12.dp)
+            Surface(
+                modifier = modifier.fillMaxWidth().padding(horizontal = 12.dp, vertical = 8.dp),
+                shape = shape,
+                color = Surface.copy(alpha = 0.95f),
+                shadowElevation = 6.dp,
+                border = androidx.compose.foundation.BorderStroke(1.dp, Warning.copy(alpha = 0.5f)),
+            ) {
+                content()
+            }
+        } else {
+            Box(modifier.fillMaxWidth().background(Surface)) {
+                content()
+            }
+        }
     }
 }
 @Composable private fun Rule(start: androidx.compose.ui.unit.Dp = 0.dp) { HorizontalDivider(Modifier.padding(start = start), color = Line, thickness = 1.dp) }

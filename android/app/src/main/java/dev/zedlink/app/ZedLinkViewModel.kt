@@ -99,6 +99,14 @@ data class AppState(
     val contextScope: List<String?> = emptyList(),
     val attachments: List<PromptImageAttachment> = emptyList(),
     val supportsImages: Boolean? = null,
+    val updateCheckMode: UpdateCheckMode = UpdateCheckMode.ON_OPEN,
+    val updateIntervalHours: Int = AppUpdater.DEFAULT_INTERVAL_HOURS,
+    val availableUpdate: AppUpdateInfo? = null,
+    val updateChecking: Boolean = false,
+    val updateDownloading: Boolean = false,
+    val updateProgress: Float? = null,
+    val updateStatusMessage: String = "",
+    val updateDismissedVersion: String? = null,
 )
 
 internal fun AppState.clearProjectAccess() = copy(
@@ -207,14 +215,111 @@ class ZedLinkViewModel(application: Application) : AndroidViewModel(application)
     private var localConfirmationScope: List<String?>? = null
     private var localConfirmationText = ""
     private var lastCommandsRefresh = 0L
+    private var recentlyClosedThreadId: String? = null
     private val preferences = application.getSharedPreferences("zedlink-profile", 0)
 
     init {
         val saved = loadProfiles()
         val preferred = loadProfile(saved)
-        state = state.copy(profile = preferred, profiles = saved, notificationsEnabled = approvalNotifications.enabled, appearance = preferences.getString("appearance", "dark") ?: "dark")
+        AppUpdater.cleanupOldApks(application)
+        state = state.copy(
+            profile = preferred,
+            profiles = saved,
+            notificationsEnabled = approvalNotifications.enabled,
+            appearance = preferences.getString("appearance", "dark") ?: "dark",
+            updateCheckMode = AppUpdater.readMode(application),
+            updateIntervalHours = AppUpdater.readIntervalHours(application),
+            updateDismissedVersion = AppUpdater.readDismissedVersion(application),
+        )
         preferred?.let { profile ->
             if (TokenVault.read(application, profile.gatewayId) != null) connect()
+        }
+    }
+
+    fun setUpdateCheckMode(mode: UpdateCheckMode) {
+        AppUpdater.writeMode(getApplication(), mode)
+        state = state.copy(updateCheckMode = mode)
+    }
+
+    fun setUpdateIntervalHours(hours: Int) {
+        val clamped = AppUpdater.writeIntervalHours(getApplication(), hours)
+        state = state.copy(updateIntervalHours = clamped)
+    }
+
+    fun dismissUpdateBanner() {
+        val version = state.availableUpdate?.version ?: return
+        AppUpdater.writeDismissedVersion(getApplication(), version)
+        state = state.copy(updateDismissedVersion = version)
+    }
+
+    fun checkForUpdates(manual: Boolean = false) = viewModelScope.launch {
+        if (state.updateChecking || state.updateDownloading) return@launch
+        val app = getApplication<Application>()
+        if (!manual && !AppUpdater.shouldAutoCheck(app)) return@launch
+        state = state.copy(
+            updateChecking = true,
+            updateStatusMessage = if (manual) "Checking GitHub Releases…" else state.updateStatusMessage,
+        )
+        val result = AppUpdater.checkLatest(app)
+        result.onSuccess { info ->
+            val message = when {
+                info != null -> "Update v${info.version} (${AppUpdater.currentFlavor()}) is available."
+                manual -> "You're up to date (v${BuildConfig.VERSION_NAME})."
+                else -> ""
+            }
+            state = state.copy(
+                updateChecking = false,
+                availableUpdate = info,
+                updateStatusMessage = message,
+            )
+        }.onFailure { error ->
+            state = state.copy(
+                updateChecking = false,
+                updateStatusMessage = if (manual) (error.message ?: "Update check failed.") else state.updateStatusMessage,
+            )
+        }
+    }
+
+    fun downloadAndInstallUpdate(context: android.content.Context) = viewModelScope.launch {
+        val update = state.availableUpdate ?: return@launch
+        if (state.updateDownloading) return@launch
+        state = state.copy(
+            updateDownloading = true,
+            updateProgress = 0f,
+            updateStatusMessage = "Downloading v${update.version}…",
+        )
+        try {
+            val apkFile = AppUpdater.downloadVerifiedApk(context.applicationContext, update) { progress ->
+                viewModelScope.launch {
+                    if (state.updateDownloading) {
+                        state = state.copy(updateProgress = progress)
+                    }
+                }
+            }
+            state = state.copy(
+                updateDownloading = false,
+                updateProgress = null,
+                updateStatusMessage = "SHA-256 verified. Opening Android installer…",
+            )
+            when (val outcome = AppUpdater.launchInstaller(context, apkFile)) {
+                UpdateInstallOutcome.InstallerLaunched -> {
+                    state = state.copy(updateStatusMessage = "Installer opened for v${update.version}.")
+                }
+                UpdateInstallOutcome.NeedsInstallPermission -> {
+                    state = state.copy(
+                        updateStatusMessage = "Allow “Install unknown apps” for ZedLink, then tap Install update again.",
+                    )
+                }
+                is UpdateInstallOutcome.Failed -> {
+                    state = state.copy(updateStatusMessage = outcome.message)
+                }
+            }
+        } catch (error: Exception) {
+            state = state.copy(
+                updateDownloading = false,
+                updateProgress = null,
+                updateStatusMessage = error.message ?: "Could not download update.",
+            )
         }
     }
 
@@ -569,6 +674,7 @@ class ZedLinkViewModel(application: Application) : AndroidViewModel(application)
 
     fun selectThread(id: String) = viewModelScope.launch {
         if (state.threads.none { it.id == id }) return@launch
+        if (recentlyClosedThreadId == id) recentlyClosedThreadId = null
         if (state.selectedThreadId != id) {
             childHistory.clear()
             resetDraftSync(id)
@@ -599,15 +705,22 @@ class ZedLinkViewModel(application: Application) : AndroidViewModel(application)
     }
 
     fun closeThread() {
+        val closedId = state.selectedThreadId
+        recentlyClosedThreadId = closedId
         eventStreamGeneration++
         draftPushJob?.cancel()
         draftPushJob = null
-        approvalNotifications.cancelFcmThreadNotification(state.selectedThreadId)
+        approvalNotifications.cancelFcmThreadNotification(closedId)
         approvalNotifications.clear()
         eventSocket?.cancel()
         eventSocket = null
         eventStreamLive = false
-        state = state.clearProjectAccess().copy(selectedThreadId = null, snapshot = null, commands = emptyList())
+        state = state.clearProjectAccess().copy(
+            selectedThreadId = null,
+            snapshot = null,
+            commands = emptyList(),
+            updatedThreads = state.updatedThreads - setOfNotNull(closedId),
+        )
     }
 
     private suspend fun pullRemoteDraft(threadId: String) {
@@ -1015,7 +1128,10 @@ class ZedLinkViewModel(application: Application) : AndroidViewModel(application)
         if (state.connectionBusy || state.connecting) return
         val remaining = loadProfiles().filterNot { it.id == profile.id }
         val linked = remaining.any { it.gatewayId.equals(profile.gatewayId, true) }
-        if (!linked) TokenVault.clear(getApplication(), profile.gatewayId)
+        if (!linked) {
+            TokenVault.clear(getApplication(), profile.gatewayId)
+            SessionTitleCache.clearGateway(getApplication(), profile.gatewayId)
+        }
         persistProfiles(remaining)
         if (state.profile?.id != profile.id) { state = state.copy(profiles = remaining); return }
         connectionGeneration++; connectionJob?.cancel(); connectionJob = null
@@ -1035,6 +1151,7 @@ class ZedLinkViewModel(application: Application) : AndroidViewModel(application)
             pollJob?.cancel(); eventSocket?.cancel(); eventSocket = null; eventStreamLive = false; client = null
         }
         TokenVault.clear(getApplication(), profile.gatewayId)
+        SessionTitleCache.clearGateway(getApplication(), profile.gatewayId)
         val remaining = loadProfiles().filterNot { it.gatewayId.equals(profile.gatewayId, true) }
         persistProfiles(remaining)
         if (!active) { state = state.copy(profiles = remaining); return }
@@ -1184,12 +1301,20 @@ class ZedLinkViewModel(application: Application) : AndroidViewModel(application)
             }
         }
         if (scope != listOf(connectionGeneration, state.profile?.gatewayId, state.targetId, state.instanceId, state.epoch)) return
-        val changed = threads.filter { thread -> state.threads.any { it.id == thread.id && it != thread } && thread.id != state.selectedThreadId }.map { it.id }.toSet()
+        SessionTitleCache.putAll(getApplication(), state.profile?.gatewayId, threads.map { it.id to it.title })
+        val suppressedId = recentlyClosedThreadId
+        recentlyClosedThreadId = null
+        val changed = threads.filter { thread ->
+            thread.id != state.selectedThreadId &&
+                thread.id != suppressedId &&
+                state.threads.any { it.id == thread.id && hasNewSessionActivity(it, thread) }
+        }.map { it.id }.toSet()
         val selected = state.selectedThreadId?.takeIf { id -> threads.any { it.id == id } }
+        val activeIds = threads.mapTo(mutableSetOf()) { it.id }
         state = state.copy(threads = threads, selectedThreadId = selected,
             pinnedThreads = preferences.getStringSet(sessionPinsKey(), emptySet()).orEmpty().toSet(),
             recentThreadIds = preferences.getString(sessionRecentKey(), "").orEmpty().lines().filter { it.isNotBlank() },
-            updatedThreads = (state.updatedThreads + changed) - setOfNotNull(selected),
+            updatedThreads = ((state.updatedThreads + changed) intersect activeIds) - setOfNotNull(selected, suppressedId),
             snapshot = if (selected == null) null else state.snapshot)
     }
 
@@ -1251,10 +1376,26 @@ class ZedLinkViewModel(application: Application) : AndroidViewModel(application)
                         if (decision.isNull("action")) null else decision.optString("action").takeIf { it.isNotBlank() })
                 })
         }
-        state = state.copy(snapshot = ThreadSnapshot(
-            id, result.optString("title").takeIf { it.isNotBlank() && it != "null" }
-                ?: state.snapshot?.takeIf { it.threadId == id }?.title ?: state.threads.firstOrNull { it.id == id }?.title ?: "Untitled Agent thread", result.optString("status", "Unknown"),
-            result.optIntOrNull("current_turn_id"), state.instanceId.orEmpty(), state.epoch.orEmpty(),
+        val resolvedTitle = result.optString("title").takeIf { it.isNotBlank() && it != "null" }
+            ?: state.snapshot?.takeIf { it.threadId == id }?.title
+            ?: state.threads.firstOrNull { it.id == id }?.title
+            ?: "Untitled Agent thread"
+        val resolvedStatus = result.optString("status", "Unknown")
+        val resolvedTurnId = result.optIntOrNull("current_turn_id")
+        val resolvedError = NativeAgentError.decode(result)
+        SessionTitleCache.put(getApplication(), state.profile?.gatewayId, id, resolvedTitle)
+        val syncedThreads = state.threads.map { existing ->
+            if (existing.id == id) existing.copy(
+                title = resolvedTitle,
+                status = resolvedStatus,
+                currentTurnId = resolvedTurnId,
+                failed = resolvedError != null && !resolvedError.retrying,
+                approvalCount = approvals.size,
+            ) else existing
+        }
+        state = state.copy(threads = syncedThreads, snapshot = ThreadSnapshot(
+            id, resolvedTitle, resolvedStatus,
+            resolvedTurnId, state.instanceId.orEmpty(), state.epoch.orEmpty(),
             result.optInt("last_sequence"), mergedEntries,
             mergedStart, totalEntries, mergedStart > 0,
             result.optJSONArray("activity_entries_markdown").strings(), result.optBoolean("truncated"),
@@ -1273,7 +1414,7 @@ class ZedLinkViewModel(application: Application) : AndroidViewModel(application)
                 else child
                 childHistory[child.id] = ChildHistory(childScope(), merged.entryStartIndex, merged.entryStartIndex + merged.entries.size, merged.entries)
                 merged
-            }, agentError = NativeAgentError.decode(result), entryMeta = mergedMeta,
+            }, agentError = resolvedError, entryMeta = mergedMeta,
             activityPhase = result.optJSONObject("activity")?.optString("phase"),
             draftText = if (result.isNull("draft_text")) null else result.optString("draft_text"),
             draftRevision = if (result.isNull("draft_revision")) null else result.optLong("draft_revision", 0L),

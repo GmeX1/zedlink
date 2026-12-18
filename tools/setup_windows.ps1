@@ -24,6 +24,8 @@ param(
 
 Set-StrictMode -Version Latest
 $ErrorActionPreference = "Stop"
+[Net.ServicePointManager]::SecurityProtocol = [Net.SecurityProtocolType]::Tls12
+$script:InstalledReleaseTag = ""
 
 $ScriptDir = Split-Path -Parent $MyInvocation.MyCommand.Path
 $RepoRoot = Split-Path -Parent $ScriptDir
@@ -83,6 +85,14 @@ function Install-FromZip($ZipPath) {
 }
 
 function Download-ReleaseZip {
+    $resolvedTag = $Release
+    if ($Release -eq "latest") {
+        try {
+            $relInfo = Invoke-RestMethod -Uri "https://api.github.com/repos/$Repo/releases/latest" -Headers @{ "User-Agent" = "ZedLink-Windows" } -TimeoutSec 10
+            if ($relInfo.tag_name) { $resolvedTag = "$($relInfo.tag_name)" }
+        } catch {}
+    }
+    $script:InstalledReleaseTag = if ($resolvedTag -and $resolvedTag -ne "latest") { $resolvedTag } else { "" }
     $baseUrl = if ($Release -eq "latest") {
         "https://github.com/$Repo/releases/latest/download"
     } else {
@@ -90,6 +100,8 @@ function Download-ReleaseZip {
     }
     $tmp = Join-Path ([System.IO.Path]::GetTempPath()) ("zedlink-dl-" + [Guid]::NewGuid().ToString("N"))
     New-Item -ItemType Directory -Force -Path $tmp | Out-Null
+    $prevProgress = $ProgressPreference
+    $ProgressPreference = "SilentlyContinue"
     try {
         $zipFile = Join-Path $tmp "zedlink-windows-x86_64.zip"
         $sumsFile = Join-Path $tmp "SHA256SUMS"
@@ -115,6 +127,7 @@ function Download-ReleaseZip {
         }
         Install-FromZip $zipFile
     } finally {
+        $ProgressPreference = $prevProgress
         Remove-Item -Recurse -Force -ErrorAction SilentlyContinue $tmp
     }
 }
@@ -340,8 +353,13 @@ $runtime = @{
     exposure = $Exposure
     zrok_bin = $ZrokBin
     zrok_name = $ZrokName
+    github_repo = $Repo
+    release_tag = $script:InstalledReleaseTag
 }
 $runtime | ConvertTo-Json -Depth 4 | Set-Content -Encoding UTF8 -Path $RuntimePath
+if ($script:InstalledReleaseTag) {
+    $script:InstalledReleaseTag | Set-Content -Encoding ASCII -Path (Join-Path $StateDir "release-version")
+}
 
 # --- Create Start Menu & Desktop shortcuts ---
 $wsh = New-Object -ComObject WScript.Shell
@@ -387,6 +405,11 @@ if ($Exposure -eq "zrok" -and $ZrokBin -and $ZrokName) {
 
 if (-not $NoRestart) {
     & powershell -NoProfile -ExecutionPolicy Bypass -File (Join-Path $InstallRoot "zedlink-ctl.ps1") restart-gateway
+    try {
+        & powershell -NoProfile -ExecutionPolicy Bypass -File (Join-Path $InstallRoot "zedlink-ctl.ps1") enable-update-notifications
+    } catch {
+        Write-Warning "Could not register update notification task ($($_.Exception.Message))."
+    }
 }
 
 if ($Exposure -eq "cloudflare") {

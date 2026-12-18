@@ -12,6 +12,8 @@ import android.net.Uri
 import android.os.Build
 import com.google.firebase.messaging.FirebaseMessagingService
 import com.google.firebase.messaging.RemoteMessage
+import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.runBlocking
 
 /** Receives high-priority data-only FCM notifications from zedlink-gateway. */
 class ZedLinkMessagingService : FirebaseMessagingService() {
@@ -34,6 +36,13 @@ class ZedLinkMessagingService : FirebaseMessagingService() {
         val gatewayId = payload["gateway_id"]
         val targetId = payload["target_id"]
         val threadId = payload["thread_id"]
+        val sessionTitle = payload["session_title"]?.takeIf { it.isNotBlank() }
+            ?: runCatching {
+                runBlocking(Dispatchers.IO) {
+                    SessionTitleCache.resolveForPush(applicationContext, gatewayId, targetId, threadId)
+                }
+            }.getOrNull()
+        val (displayTitle, displayBody) = SessionTitleCache.formatPushNotification(title, body, sessionTitle)
 
         if (Build.VERSION.SDK_INT >= 33 &&
             checkSelfPermission(Manifest.permission.POST_NOTIFICATIONS) != PackageManager.PERMISSION_GRANTED
@@ -66,8 +75,9 @@ class ZedLinkMessagingService : FirebaseMessagingService() {
         val tag = if (!threadId.isNullOrBlank()) "zedlink-fcm-$threadId" else "zedlink-fcm-general"
         val notification = Notification.Builder(this, channelId)
             .setSmallIcon(R.drawable.ic_notification)
-            .setContentTitle(title)
-            .setContentText(body)
+            .setContentTitle(displayTitle)
+            .setContentText(displayBody)
+            .setStyle(Notification.BigTextStyle().bigText(displayBody))
             .setContentIntent(pendingIntent)
             .setAutoCancel(true)
             .setVisibility(Notification.VISIBILITY_PRIVATE)

@@ -14,4 +14,32 @@ class SessionActivityTest {
         assertEquals(SessionActivity.INPUT, SessionActivity.from(thread.copy(inputCount = 1)))
         assertEquals(SessionActivity.APPROVAL, SessionActivity.from(thread.copy(retrying = true, approvalCount = 2)))
     }
+
+    @Test fun ignoresClockJitterAndNullZeroTransitionsForNewActivity() {
+        val base = NativeThread(
+            id = "t1",
+            title = "Refactor gateway",
+            status = "Idle",
+            currentTurnId = 4,
+            approvalCount = null,
+            inputCount = null,
+            updatedAtMs = 1_700_000_000_000L,
+        )
+        // 1-2ms Instant::elapsed() jitter must not trigger "New activity".
+        assertFalse(hasNewSessionActivity(base, base.copy(updatedAtMs = 1_700_000_000_002L)))
+        assertFalse(hasNewSessionActivity(base, base.copy(updatedAtMs = 1_699_999_999_999L)))
+        // Fetching 0 approvals/inputs after previously skipping counts (null -> 0) is not new activity.
+        assertFalse(hasNewSessionActivity(base, base.copy(approvalCount = 0, inputCount = 0)))
+        assertFalse(hasNewSessionActivity(base.copy(approvalCount = 0), base.copy(approvalCount = null)))
+        // Resolving an approval on desktop (1 -> 0) should not mark as new activity.
+        assertFalse(hasNewSessionActivity(base.copy(approvalCount = 1), base.copy(approvalCount = 0)))
+
+        // Real changes must still trigger "New activity".
+        assertTrue(hasNewSessionActivity(base, base.copy(status = "Generating")))
+        assertTrue(hasNewSessionActivity(base, base.copy(currentTurnId = 5)))
+        assertTrue(hasNewSessionActivity(base.copy(approvalCount = 0), base.copy(approvalCount = 1)))
+        assertTrue(hasNewSessionActivity(base.copy(inputCount = 0), base.copy(inputCount = 1)))
+        assertTrue(hasNewSessionActivity(base, base.copy(failed = true)))
+        assertTrue(hasNewSessionActivity(base, base.copy(updatedAtMs = 1_700_000_010_000L)))
+    }
 }

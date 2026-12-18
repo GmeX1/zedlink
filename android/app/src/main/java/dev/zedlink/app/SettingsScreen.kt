@@ -5,15 +5,18 @@ import android.provider.Settings
 import androidx.activity.compose.LocalActivity
 import androidx.compose.foundation.layout.*
 import androidx.compose.foundation.rememberScrollState
+import androidx.compose.foundation.text.KeyboardOptions
 import androidx.compose.foundation.verticalScroll
 import androidx.compose.foundation.background
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.material3.*
 import androidx.compose.runtime.*
+import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
 import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.text.font.FontWeight
+import androidx.compose.ui.text.input.KeyboardType
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 import androidx.lifecycle.Lifecycle
@@ -58,9 +61,9 @@ import androidx.lifecycle.compose.LocalLifecycleOwner
     if (help) SettingsDetailDialog("Help & about", { help = false }) {
         SettingsValue("Version", "${BuildConfig.VERSION_NAME} (${BuildConfig.VERSION_CODE})")
         SettingsValue("Interface revision", BuildConfig.UI_REVISION)
-        TextButton(onClick = { context.startActivity(Intent(Intent.ACTION_VIEW, android.net.Uri.parse("https://github.com/tjnull/zedlink/blob/main/wiki/Running-and-Pairing.md"))) }) { Text("Setup & pairing") }
-        TextButton(onClick = { context.startActivity(Intent(Intent.ACTION_VIEW, android.net.Uri.parse("https://github.com/tjnull/zedlink/blob/main/wiki/Security.md"))) }) { Text("Security & access") }
-        TextButton(onClick = { context.startActivity(Intent(Intent.ACTION_VIEW, android.net.Uri.parse("https://github.com/tjnull/zedlink/blob/main/LICENSE"))) }) { Text("License") }
+        TextButton(onClick = { context.startActivity(Intent(Intent.ACTION_VIEW, android.net.Uri.parse("https://github.com/${AppUpdater.GITHUB_REPO}/releases"))) }) { Text("GitHub Releases") }
+        TextButton(onClick = { context.startActivity(Intent(Intent.ACTION_VIEW, android.net.Uri.parse("https://github.com/${AppUpdater.GITHUB_REPO}/blob/main/SETUP.md"))) }) { Text("Setup & pairing") }
+        TextButton(onClick = { context.startActivity(Intent(Intent.ACTION_VIEW, android.net.Uri.parse("https://github.com/${AppUpdater.GITHUB_REPO}/blob/main/LICENSE"))) }) { Text("License") }
     }
     Column(Modifier.fillMaxSize().verticalScroll(rememberScrollState()).padding(horizontal = 16.dp)) {
         Text("Settings", fontSize = 28.sp, fontWeight = FontWeight.SemiBold, modifier = Modifier.padding(vertical = 18.dp))
@@ -123,6 +126,97 @@ import androidx.lifecycle.compose.LocalLifecycleOwner
         TextButton(onClick = connections) { Text("Manage connections") }
         TextButton(onClick = { diagnostics = true }) { Text("Diagnostics") }
         state.profile?.let { profile -> TextButton(onClick = { removing = profile }) { Text("Remove local access", color = MaterialTheme.colorScheme.error) } }
+        SettingsSection("Updates")
+        SettingsValue(
+            "App version",
+            state.availableUpdate?.let { "v${BuildConfig.VERSION_NAME} → v${it.version} available" }
+                ?: "v${BuildConfig.VERSION_NAME} (${BuildConfig.VERSION_CODE})",
+        )
+        Text("Check automatically", color = Muted, fontSize = 12.sp, modifier = Modifier.padding(top = 6.dp, bottom = 4.dp))
+        Row(Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+            UpdateCheckMode.entries.forEach { mode ->
+                FilterChip(
+                    selected = state.updateCheckMode == mode,
+                    onClick = { model.setUpdateCheckMode(mode) },
+                    label = { Text(mode.label, maxLines = 1) },
+                    modifier = Modifier.weight(1f),
+                    shape = RoundedCornerShape(12.dp),
+                )
+            }
+        }
+        if (state.updateCheckMode == UpdateCheckMode.SCHEDULED) {
+            var customHoursText by remember(state.updateIntervalHours) { mutableStateOf(state.updateIntervalHours.toString()) }
+            Text("Check interval (currently every ${AppUpdater.formatInterval(state.updateIntervalHours)})", color = Muted, fontSize = 12.sp, modifier = Modifier.padding(top = 6.dp, bottom = 4.dp))
+            Row(Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.spacedBy(6.dp)) {
+                AppUpdater.INTERVAL_PRESET_HOURS.forEach { preset ->
+                    FilterChip(
+                        selected = state.updateIntervalHours == preset,
+                        onClick = {
+                            model.setUpdateIntervalHours(preset)
+                            customHoursText = preset.toString()
+                        },
+                        label = { Text(AppUpdater.formatInterval(preset), maxLines = 1) },
+                        modifier = Modifier.weight(1f),
+                        shape = RoundedCornerShape(10.dp),
+                    )
+                }
+            }
+            Row(
+                Modifier.fillMaxWidth().padding(top = 6.dp),
+                verticalAlignment = Alignment.CenterVertically,
+                horizontalArrangement = Arrangement.spacedBy(8.dp),
+            ) {
+                OutlinedTextField(
+                    value = customHoursText,
+                    onValueChange = { input -> customHoursText = input.filter { it.isDigit() }.take(3) },
+                    label = { Text("Custom hours (${AppUpdater.MIN_INTERVAL_HOURS}–${AppUpdater.MAX_INTERVAL_HOURS})") },
+                    singleLine = true,
+                    keyboardOptions = KeyboardOptions(keyboardType = KeyboardType.Number),
+                    modifier = Modifier.weight(1f),
+                    shape = RoundedCornerShape(12.dp),
+                )
+                val parsed = customHoursText.toIntOrNull()
+                TextButton(
+                    onClick = { parsed?.let(model::setUpdateIntervalHours) },
+                    enabled = parsed != null && parsed in AppUpdater.MIN_INTERVAL_HOURS..AppUpdater.MAX_INTERVAL_HOURS && parsed != state.updateIntervalHours,
+                ) { Text("Apply") }
+            }
+        } else if (state.updateCheckMode == UpdateCheckMode.MANUAL) {
+            Text("Automatic checks are off. Tap Check now below whenever you want to check.", color = Muted, fontSize = 12.sp, modifier = Modifier.padding(top = 4.dp))
+        }
+        if (state.updateDownloading) {
+            val progress = state.updateProgress
+            Spacer(Modifier.height(6.dp))
+            if (progress != null && progress > 0f) {
+                LinearProgressIndicator(progress = { progress }, modifier = Modifier.fillMaxWidth())
+            } else {
+                LinearProgressIndicator(modifier = Modifier.fillMaxWidth())
+            }
+        }
+        Row(horizontalArrangement = Arrangement.spacedBy(8.dp), modifier = Modifier.padding(top = 4.dp)) {
+            if (state.availableUpdate != null) {
+                Button(
+                    onClick = { model.downloadAndInstallUpdate(context) },
+                    enabled = !state.updateDownloading,
+                ) { Text("Install v${state.availableUpdate.version}") }
+                TextButton(
+                    onClick = {
+                        context.startActivity(Intent(Intent.ACTION_VIEW, android.net.Uri.parse(state.availableUpdate.releaseUrl)))
+                    },
+                    enabled = !state.updateDownloading,
+                ) { Text("Release page") }
+            }
+            TextButton(
+                onClick = { model.checkForUpdates(manual = true) },
+                enabled = !state.updateChecking && !state.updateDownloading,
+            ) { Text(if (state.updateChecking) "Checking…" else "Check now") }
+        }
+        if (state.updateStatusMessage.isNotBlank()) {
+            Text(state.updateStatusMessage, color = Muted, fontSize = 12.sp)
+        }
+        state.availableUpdate?.notes?.takeIf { it.isNotBlank() }?.let { notes ->
+            Text(notes, color = Muted, fontSize = 12.sp, modifier = Modifier.padding(top = 4.dp))
+        }
         SettingsSection("Support")
         TextButton(onClick = { help = true }) { Text("Help & about") }
         Spacer(Modifier.height(16.dp))

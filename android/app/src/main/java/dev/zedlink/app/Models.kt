@@ -48,6 +48,25 @@ data class NativeThread(
     val updatedAtMs: Long? = null,
 )
 
+/**
+ * Returns true only when a background session had a meaningful activity change.
+ * Ignores sub-5s updatedAtMs clock jitter (from Instant::elapsed arithmetic),
+ * null<->0 count transitions when leaving a thread, and resolved approvals/inputs.
+ */
+fun hasNewSessionActivity(previous: NativeThread, current: NativeThread): Boolean {
+    if (previous.status != current.status) return true
+    if (previous.currentTurnId != current.currentTurnId) return true
+    if ((current.approvalCount ?: 0) > (previous.approvalCount ?: 0)) return true
+    if ((current.inputCount ?: 0) > (previous.inputCount ?: 0)) return true
+    if (!previous.failed && current.failed) return true
+    if (previous.updatedAtMs != null && current.updatedAtMs != null &&
+        current.updatedAtMs - previous.updatedAtMs > 5_000L
+    ) {
+        return true
+    }
+    return false
+}
+
 fun formatRelativeTime(timestampMs: Long?, nowMs: Long = System.currentTimeMillis()): String? {
     if (timestampMs == null || timestampMs <= 0L) return null
     val diffSec = ((nowMs - timestampMs) / 1000L).coerceAtLeast(0L)
