@@ -212,7 +212,13 @@ function Invoke-RunZrok($cfg) {
         try {
             $ts = Get-Date -Format "yyyy-MM-dd HH:mm:ss"
             Add-Content -Path $logFile -Value "[$ts] Releasing any stale share on $nameSel and starting zrok2..."
-            & $zrokBin delete share $nameSel 2>&1 | Out-Null
+            $prevEap = $ErrorActionPreference
+            $ErrorActionPreference = "Continue"
+            try {
+                & $zrokBin delete share $nameSel 2>&1 | Out-Null
+            } finally {
+                $ErrorActionPreference = $prevEap
+            }
             & $zrokBin share public --headless -n $nameSel "http://$($cfg.listen_addr)" *>> $logFile
             $exitCode = $LASTEXITCODE
         } finally {

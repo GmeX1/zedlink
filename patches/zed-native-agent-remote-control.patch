@@ -147,14 +147,14 @@ index e6be8b3..82fe43e 100644
  git_ui_core.workspace = true
  zed_actions.workspace = true
 diff --git a/crates/agent_ui/src/agent_ui.rs b/crates/agent_ui/src/agent_ui.rs
-index 07de28f..4d5af24 100644
+index 07de28f..9c7888c 100644
 --- a/crates/agent_ui/src/agent_ui.rs
 +++ b/crates/agent_ui/src/agent_ui.rs
 @@ -35,6 +35,8 @@ pub mod thread_worktree_archive;
  pub mod threads_archive_view;
  mod ui;
  mod unicode_confusables;
-+#[cfg(unix)]
++#[cfg(any(unix, windows))]
 +mod zedlink_probe;
  
  use std::rc::Rc;
@@ -163,7 +163,7 @@ index 07de28f..4d5af24 100644
          init_language_model_settings(cx);
      }
      agent_panel::init(cx);
-+    #[cfg(unix)]
++    #[cfg(any(unix, windows))]
 +    if !is_eval {
 +        zedlink_probe::init(cx);
 +    }
@@ -171,14 +171,14 @@ index 07de28f..4d5af24 100644
      thread_metadata_store::init(cx);
      terminal_thread_metadata_store::init(cx);
 diff --git a/crates/agent_ui/src/completion_provider.rs b/crates/agent_ui/src/completion_provider.rs
-index 3f749bb..92c9b73 100644
+index 3f749bb..4ba4cd9 100644
 --- a/crates/agent_ui/src/completion_provider.rs
 +++ b/crates/agent_ui/src/completion_provider.rs
 @@ -199,6 +199,8 @@ impl PromptContextAction {
  pub enum PromptLocalCommand {
      ThumbsUp,
      ThumbsDown,
-+    #[cfg(unix)]
++    #[cfg(any(unix, windows))]
 +    RemoteControl,
  }
  
@@ -187,7 +187,7 @@ index 3f749bb..92c9b73 100644
          match self {
              Self::ThumbsUp => "helpful",
              Self::ThumbsDown => "not-helpful",
-+            #[cfg(unix)]
++            #[cfg(any(unix, windows))]
 +            Self::RemoteControl => "remote-control",
          }
      }
@@ -196,7 +196,7 @@ index 3f749bb..92c9b73 100644
          match self {
              Self::ThumbsUp => "Positive Feedback",
              Self::ThumbsDown => "Negative Feedback",
-+            #[cfg(unix)]
++            #[cfg(any(unix, windows))]
 +            Self::RemoteControl => "Remote Control",
          }
      }
@@ -205,7 +205,7 @@ index 3f749bb..92c9b73 100644
              Self::ThumbsDown => {
                  "Rate this response as not helpful. Sends the current conversation to the Zed team."
              }
-+            #[cfg(unix)]
++            #[cfg(any(unix, windows))]
 +            Self::RemoteControl => "Expose or stop exposing this native Agent thread to ZedLink.",
          }
      }
@@ -214,7 +214,7 @@ index 3f749bb..92c9b73 100644
          match self {
              Self::ThumbsUp => IconName::ThumbsUp,
              Self::ThumbsDown => IconName::ThumbsDown,
-+            #[cfg(unix)]
++            #[cfg(any(unix, windows))]
 +            Self::RemoteControl => IconName::Link,
          }
      }
@@ -286,7 +286,7 @@ index 5984ffd..99980c1 100644
      /// instead of waiting for generation to fully complete. Only the front
      /// entry's value matters, since messages are delivered in FIFO order.
 diff --git a/crates/agent_ui/src/conversation_view/thread_view.rs b/crates/agent_ui/src/conversation_view/thread_view.rs
-index 7f61b57..09eb03f 100644
+index 7f61b57..79b7691 100644
 --- a/crates/agent_ui/src/conversation_view/thread_view.rs
 +++ b/crates/agent_ui/src/conversation_view/thread_view.rs
 @@ -786,6 +786,8 @@ pub struct ThreadView {
@@ -400,7 +400,7 @@ index 7f61b57..09eb03f 100644
              PromptLocalCommand::ThumbsDown => {
                  self.handle_feedback_click(ThreadFeedback::Negative, window, cx);
              }
-+            #[cfg(unix)]
++            #[cfg(any(unix, windows))]
 +            PromptLocalCommand::RemoteControl => {
 +                if self.parent_session_id.is_some() {
 +                    return;
@@ -761,7 +761,7 @@ index 7f61b57..09eb03f 100644
              commands.push(PromptLocalCommand::ThumbsDown);
          }
  
-+        #[cfg(unix)]
++        #[cfg(any(unix, windows))]
 +        if self.parent_session_id.is_none() && crate::zedlink_probe::is_available(cx) {
 +            commands.push(PromptLocalCommand::RemoteControl);
 +        }
@@ -770,7 +770,7 @@ index 7f61b57..09eb03f 100644
      }
  
 diff --git a/crates/agent_ui/src/message_editor.rs b/crates/agent_ui/src/message_editor.rs
-index 1f0d595..dd93c03 100644
+index 1f0d595..de2049f 100644
 --- a/crates/agent_ui/src/message_editor.rs
 +++ b/crates/agent_ui/src/message_editor.rs
 @@ -786,8 +786,7 @@ impl MessageEditor {
@@ -797,7 +797,7 @@ index 1f0d595..dd93c03 100644
              &[PromptLocalCommand::ThumbsDown],
          );
 +
-+        #[cfg(unix)]
++        #[cfg(any(unix, windows))]
 +        {
 +            message_editor.read_with(&cx, |message_editor, _| {
 +                message_editor.set_local_commands(vec![PromptLocalCommand::RemoteControl]);
@@ -834,10 +834,10 @@ index 1f0d595..dd93c03 100644
      /// Opening slash-command autocomplete must emit
 diff --git a/crates/agent_ui/src/zedlink_probe.rs b/crates/agent_ui/src/zedlink_probe.rs
 new file mode 100644
-index 0000000..1fefdd3
+index 0000000..befe3f7
 --- /dev/null
 +++ b/crates/agent_ui/src/zedlink_probe.rs
-@@ -0,0 +1,6780 @@
+@@ -0,0 +1,6784 @@
 +use std::{
 +    cell::{Cell, RefCell},
 +    collections::{HashMap, HashSet, VecDeque},
@@ -6127,9 +6127,13 @@ index 0000000..1fefdd3
 +            return Err("PAYLOAD_TOO_LARGE");
 +        }
 +        if matches!(mime_type, "image/png" | "image/jpeg" | "image/webp") {
++            let mention_uri = acp_thread::MentionUri::PastedImage {
++                name: name.to_string(),
++            }
++            .to_uri()
++            .to_string();
 +            content.push(acp::ContentBlock::Image(
-+                acp::ImageContent::new(data, mime_type)
-+                    .uri(Some(format!("zedlink-upload:///{name}"))),
++                acp::ImageContent::new(data, mime_type).uri(Some(mention_uri)),
 +            ));
 +        } else if mime_type.starts_with("text/")
 +            || matches!(mime_type, "application/json" | "application/xml")

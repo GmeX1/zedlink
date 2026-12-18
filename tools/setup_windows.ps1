@@ -226,7 +226,13 @@ if ($Exposure -eq "tailscale-funnel") {
         throw "zrok2.exe not found. Download zrok v2 from https://github.com/openziti/zrok/releases, add it to PATH, and run 'zrok2 enable <TOKEN>'."
     }
     $ZrokBin = $zrokCmd.Source
-    $statusText = (& $ZrokBin status 2>&1) -join "`n"
+    $prevEap = $ErrorActionPreference
+    $ErrorActionPreference = "Continue"
+    try {
+        $statusText = (& $ZrokBin status 2>&1) -join "`n"
+    } finally {
+        $ErrorActionPreference = $prevEap
+    }
     if ($statusText -notmatch "Account Token") {
         throw "zrok2 is not enabled yet. Sign up at https://myzrok.io and run: zrok2 enable <ACCOUNT_TOKEN>"
     }
@@ -235,7 +241,13 @@ if ($Exposure -eq "tailscale-funnel") {
         $ZrokName = Prompt-Text "Enter reserved zrok2 name (subdomain under .shares.zrok.io)" "zedlink-$rand"
     }
     $zrokPlain = ($ZrokName -split ":")[-1]
-    $existingNames = (& $ZrokBin list names 2>&1) -join "`n"
+    $prevEap = $ErrorActionPreference
+    $ErrorActionPreference = "Continue"
+    try {
+        $existingNames = (& $ZrokBin list names 2>&1) -join "`n"
+    } finally {
+        $ErrorActionPreference = $prevEap
+    }
     if ($existingNames -notmatch [Regex]::Escape($zrokPlain)) {
         Write-Host "Reserving permanent zrok2 name '$zrokPlain'..."
         & $ZrokBin create name $zrokPlain
