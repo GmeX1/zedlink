@@ -95,6 +95,7 @@ object AppUpdater {
             host == "github.com" -> path.startsWith("/$GITHUB_REPO/releases/", ignoreCase = true)
             host == "objects.githubusercontent.com" -> true
             host == "release-assets.githubusercontent.com" -> true
+            host == "github-releases.githubusercontent.com" -> true
             else -> false
         }
     }
@@ -282,6 +283,31 @@ object AppUpdater {
         }
     }
 
+    private fun executeTrustedGet(client: okhttp3.OkHttpClient, initialUrl: String): okhttp3.Response {
+        var currentUrl = initialUrl
+        repeat(5) {
+            require(isTrustedDownloadUrl(currentUrl)) { "Untrusted update download URL." }
+            val req = Request.Builder()
+                .url(currentUrl)
+                .header("User-Agent", "ZedLink-Android/${BuildConfig.VERSION_NAME}")
+                .build()
+            val response = client.newCall(req).execute()
+            if (response.code in setOf(301, 302, 303, 307, 308)) {
+                val location = response.header("Location")
+                response.close()
+                if (location.isNullOrBlank()) {
+                    throw IllegalStateException("Update redirect missing Location header (HTTP ${response.code}).")
+                }
+                val resolved = runCatching { URI(currentUrl).resolve(location).toString() }.getOrNull()
+                    ?: throw IllegalStateException("Invalid update redirect URL.")
+                currentUrl = resolved
+            } else {
+                return response
+            }
+        }
+        throw IllegalStateException("Too many redirects while downloading update.")
+    }
+
     suspend fun downloadVerifiedApk(
         context: Context,
         update: AppUpdateInfo,
@@ -295,12 +321,7 @@ object AppUpdater {
 
         val client = PinnedTls.standardClient(connectTimeoutMs = 12_000L, readTimeoutMs = 45_000L)
         val expectedHash = update.sha256SumsUrl?.let { sumsUrl ->
-            require(isTrustedDownloadUrl(sumsUrl)) { "Untrusted checksum URL." }
-            val sumsReq = Request.Builder()
-                .url(sumsUrl)
-                .header("User-Agent", "ZedLink-Android/${BuildConfig.VERSION_NAME}")
-                .build()
-            client.newCall(sumsReq).execute().use { resp ->
+            executeTrustedGet(client, sumsUrl).use { resp ->
                 if (resp.isSuccessful) {
                     val text = resp.body?.string().orEmpty().take(65_536)
                     parseExpectedSha256(text, update.assetName)
@@ -316,12 +337,7 @@ object AppUpdater {
             }
         }
 
-        val apkReq = Request.Builder()
-            .url(update.downloadUrl)
-            .header("User-Agent", "ZedLink-Android/${BuildConfig.VERSION_NAME}")
-            .build()
-
-        client.newCall(apkReq).execute().use { resp ->
+        executeTrustedGet(client, update.downloadUrl).use { resp ->
             if (!resp.isSuccessful) throw IllegalStateException("APK download failed (HTTP ${resp.code}).")
             val body = resp.body ?: throw IllegalStateException("Empty APK response.")
             val total = body.contentLength().takeIf { it > 0L } ?: update.assetSizeBytes

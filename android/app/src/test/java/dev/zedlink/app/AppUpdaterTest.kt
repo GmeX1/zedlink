@@ -90,6 +90,8 @@ class AppUpdaterTest {
     @Test fun rejectsUntrustedDownloadUrlsAndParsesSha256Sums() {
         assertTrue(AppUpdater.isTrustedDownloadUrl("https://github.com/GmeX1/zedlink/releases/download/v1/app.apk"))
         assertTrue(AppUpdater.isTrustedDownloadUrl("https://objects.githubusercontent.com/github-production-release-asset/123"))
+        assertTrue(AppUpdater.isTrustedDownloadUrl("https://release-assets.githubusercontent.com/github-production-release-asset/123"))
+        assertTrue(AppUpdater.isTrustedDownloadUrl("https://github-releases.githubusercontent.com/github-production-release-asset/123"))
         assertFalse(AppUpdater.isTrustedDownloadUrl("http://github.com/GmeX1/zedlink/releases/download/v1/app.apk"))
         assertFalse(AppUpdater.isTrustedDownloadUrl("https://evil.example/app.apk"))
         assertFalse(AppUpdater.isTrustedDownloadUrl("https://github.com/other/repo/releases/download/v1/app.apk"))
