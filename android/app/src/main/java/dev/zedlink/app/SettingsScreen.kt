@@ -29,6 +29,7 @@ import androidx.lifecycle.compose.LocalLifecycleOwner
     val lifecycle = LocalLifecycleOwner.current
     var notificationRevision by remember { mutableIntStateOf(0) }
     var feedback by remember { mutableStateOf("") }
+    var logExportStatus by remember { mutableStateOf("") }
     var removing by remember { mutableStateOf<ConnectionProfile?>(null) }
     var diagnostics by remember { mutableStateOf(false) }
     var help by remember { mutableStateOf(false) }
@@ -56,7 +57,17 @@ import androidx.lifecycle.compose.LocalLifecycleOwner
         }
         Text("Change remote access permissions in desktop Zed.", color = Muted, fontSize = 12.sp)
         if (state.issue.isNotBlank()) Text(state.issue, color = MaterialTheme.colorScheme.error)
-        if (state.profile != null) TextButton(onClick = model::connect) { Text("Reconnect") }
+        Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+            if (state.profile != null) TextButton(onClick = model::connect) { Text("Reconnect") }
+            TextButton(onClick = {
+                DiagnosticLog.exportAndShare(context, state).onFailure { err ->
+                    logExportStatus = err.message ?: "Could not export diagnostic log."
+                }.onSuccess {
+                    logExportStatus = "Diagnostic log ready to share."
+                }
+            }) { Text("Export log file") }
+        }
+        if (logExportStatus.isNotBlank()) Text(logExportStatus, color = Muted, fontSize = 12.sp)
     }
     if (help) SettingsDetailDialog("Help & about", { help = false }) {
         SettingsValue("Version", "${BuildConfig.VERSION_NAME} (${BuildConfig.VERSION_CODE})")
@@ -218,6 +229,14 @@ import androidx.lifecycle.compose.LocalLifecycleOwner
             Text(notes, color = Muted, fontSize = 12.sp, modifier = Modifier.padding(top = 4.dp))
         }
         SettingsSection("Support")
+        TextButton(onClick = {
+            DiagnosticLog.exportAndShare(context, state).onFailure { err ->
+                logExportStatus = err.message ?: "Could not export diagnostic log."
+            }.onSuccess {
+                logExportStatus = "Diagnostic log ready to share (chat content and secrets excluded)."
+            }
+        }) { Text("Export diagnostic log file") }
+        if (logExportStatus.isNotBlank()) Text(logExportStatus, color = Muted, fontSize = 12.sp)
         TextButton(onClick = { help = true }) { Text("Help & about") }
         Spacer(Modifier.height(16.dp))
     }

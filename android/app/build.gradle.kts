@@ -24,9 +24,9 @@ android {
         applicationId = "dev.zedlink.app"
         minSdk = 26
         targetSdk = 35
-        versionCode = 33
-        versionName = "0.4.1"
-        buildConfigField("String", "UI_REVISION", "\"2026.12.18.5\"")
+        versionCode = 36
+        versionName = "0.4.4"
+        buildConfigField("String", "UI_REVISION", "\"2026.12.18.8\"")
         testInstrumentationRunner = "androidx.test.runner.AndroidJUnitRunner"
     }
     flavorDimensions += "push"

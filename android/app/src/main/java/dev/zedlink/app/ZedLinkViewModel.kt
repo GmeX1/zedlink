@@ -219,6 +219,8 @@ class ZedLinkViewModel(application: Application) : AndroidViewModel(application)
     private val preferences = application.getSharedPreferences("zedlink-profile", 0)
 
     init {
+        DiagnosticLog.install(application)
+        DiagnosticLog.record("app", "init v${BuildConfig.VERSION_NAME} (${BuildConfig.VERSION_CODE})")
         val saved = loadProfiles()
         val preferred = loadProfile(saved)
         AppUpdater.cleanupOldApks(application)
@@ -315,6 +317,7 @@ class ZedLinkViewModel(application: Application) : AndroidViewModel(application)
                 }
             }
         } catch (error: Exception) {
+            DiagnosticLog.record("update", "install_failed ${error.javaClass.simpleName}: ${error.message.orEmpty()}")
             state = state.copy(
                 updateDownloading = false,
                 updateProgress = null,
@@ -485,9 +488,11 @@ class ZedLinkViewModel(application: Application) : AndroidViewModel(application)
                 if (state.selectedThreadId != null) loadSnapshot(state.selectedThreadId!!)
                 if (generation != connectionGeneration) return@launch
                 state = state.copy(status = if (route.isDirectLan) "Connected · Direct LAN" else "Connected · Remote", live = true, isDirectLan = route.isDirectLan, activeEndpoint = route.endpoint, connecting = false)
+                DiagnosticLog.record("conn", "connected route=${if (route.isDirectLan) "direct_lan" else "remote"} caps=${state.capabilities.size}")
                 pollJob = viewModelScope.launch { poll(generation) }
                 refreshFcmStatus()
             } catch (error: Exception) {
+                DiagnosticLog.record("conn", "connect_failed ${error.javaClass.simpleName}: ${error.message.orEmpty()}")
                 if (generation == connectionGeneration) state = state.copy(status = "Connection failed", live = false, isDirectLan = false, connecting = false, issue = connectionFailure(error))
             }
         }
@@ -774,6 +779,7 @@ class ZedLinkViewModel(application: Application) : AndroidViewModel(application)
             if (streamGeneration != eventStreamGeneration || generation != connectionGeneration || activeClient !== client || state.selectedThreadId != threadId) return@launch
             eventStreamLive = false
             wsFailureStreak++
+            DiagnosticLog.record("ws", "error streak=$wsFailureStreak ${error.javaClass.simpleName}: ${error.message.orEmpty()}")
             if (state.selectedThreadId == threadId) {
                 state = state.copy(issue = "Live updates reconnecting: ${error.message}")
                 if (wsFailureStreak >= 2 && error !is GatewayException) {
@@ -923,15 +929,24 @@ class ZedLinkViewModel(application: Application) : AndroidViewModel(application)
         }
     }
 
-    fun reportIssue(message: String) { state = state.copy(issue = message) }
+    fun reportIssue(message: String) {
+        if (message.isNotBlank()) DiagnosticLog.record("issue", message)
+        state = state.copy(issue = message)
+    }
 
     fun addImage(data: ByteArray) {
         if ("thread.attachments" !in state.capabilities || state.supportsImages == false) {
             reportIssue("This thread or model does not support image attachments.")
             return
         }
+        val maxTotalBytes = 1_350 * 1024
+        val existingBytes = state.attachments.sumOf { it.data.size }
         if (data.size > 1024 * 1024 || state.attachments.size + state.contextPaths.size >= 8) {
             reportIssue("Use at most eight attachments, each image up to 1 MiB.")
+            return
+        }
+        if (existingBytes + data.size > maxTotalBytes) {
+            reportIssue("Combined image attachments exceed the 1.35 MiB request limit. Send these first or remove an image.")
             return
         }
         state = state.copy(attachments = state.attachments + PromptImageAttachment(
@@ -985,16 +1000,22 @@ class ZedLinkViewModel(application: Application) : AndroidViewModel(application)
             state = state.copy(issue = "The selected model does not support images. Remove the image or select a supported model.")
             return@launch
         }
+        val effectiveText = when {
+            text.isNotEmpty() -> text
+            state.attachments.size == 1 -> "Attached image."
+            state.attachments.size > 1 -> "Attached ${state.attachments.size} images."
+            else -> "Attached context."
+        }
         pendingLocalConfirmed = localConfirmed
         val requestId = UUID.randomUUID().toString()
-        pendingId = requestId; pendingText = text
+        pendingId = requestId; pendingText = effectiveText
         pendingScope = listOf(state.profile?.gatewayId, state.targetId, instance, epoch, threadId)
         pendingContextPaths = state.contextPaths.toSet()
         pendingAttachments = state.attachments.toList()
         state = state.copy(sending = true, delivery = "Sending to native Zed…")
         try {
             val result = activeClient.rpc("thread.send", JSONObject()
-                .put("instance_id", instance).put("epoch", epoch).put("thread_id", threadId).put("text", text)
+                .put("instance_id", instance).put("epoch", epoch).put("thread_id", threadId).put("text", effectiveText)
                 .apply {
                     if (pendingContextPaths.isNotEmpty()) put("context_paths", JSONArray(pendingContextPaths.toList()))
                     if (pendingAttachments.isNotEmpty()) put("uploads", JSONArray(pendingAttachments.map { image -> JSONObject()
@@ -1006,7 +1027,7 @@ class ZedLinkViewModel(application: Application) : AndroidViewModel(application)
             pendingId = null; pendingText = null
             draftPushJob?.cancel()
             draftPushJob = null
-            draftLastSentText = text
+            draftLastSentText = effectiveText
             draftLastSentAt = System.currentTimeMillis()
             if (draftText == submittedDraft) {
                 suppressDraftPush = true
@@ -1027,7 +1048,29 @@ class ZedLinkViewModel(application: Application) : AndroidViewModel(application)
             loadSnapshot(threadId)
         } catch (error: Exception) {
             if (!current() || pendingId != requestId) return@launch
-            state = state.copy(sending = false, delivery = "Delivery unknown: ${error.message}. Check desktop Zed before retrying.")
+            val rejectedCode = (error as? GatewayException)?.code
+            DiagnosticLog.record(
+                "send",
+                "failed code=${rejectedCode ?: error.javaClass.simpleName} has_text=${text.isNotEmpty()} images=${pendingAttachments.size} files=${pendingContextPaths.size}: ${error.message.orEmpty()}",
+            )
+            val deterministicRejection = rejectedCode in setOf(
+                "INVALID_REQUEST",
+                "PAYLOAD_TOO_LARGE",
+                "UNSUPPORTED_FILE",
+                "UNSUPPORTED_CAPABILITY",
+                "THREAD_NOT_EXPOSED",
+                "RATE_LIMITED",
+            )
+            if (deterministicRejection) {
+                pendingId = null; pendingText = null
+                state = state.copy(
+                    sending = false,
+                    delivery = "",
+                    issue = "Message not sent: ${error.message ?: rejectedCode}.",
+                )
+            } else {
+                state = state.copy(sending = false, delivery = "Delivery unknown: ${error.message}. Check desktop Zed before retrying.")
+            }
         }
     }
 
@@ -1115,6 +1158,7 @@ class ZedLinkViewModel(application: Application) : AndroidViewModel(application)
                 truncated = start > 0,
             ))
         } catch (error: Exception) {
+            DiagnosticLog.record("update", "install_failed ${error.javaClass.simpleName}: ${error.message.orEmpty()}")
             state = state.copy(issue = error.message.orEmpty())
         }
     }
@@ -1479,7 +1523,9 @@ class ZedLinkViewModel(application: Application) : AndroidViewModel(application)
             val result = activeClient.rpc("thread.queue", JSONObject(base.toString()))
             if (!current()) return
             queued = result.optJSONArray("entries").objects().map { row ->
-                NativeQueueEntry(row.optInt("index"), row.optString("preview", "Attachment"), row.optBoolean("steer"))
+                val preview = row.optString("preview", "Attachment")
+                val fullText = row.optString("text").takeIf { it.isNotBlank() } ?: preview
+                NativeQueueEntry(row.optInt("index"), preview, row.optBoolean("steer"), fullText)
             }
         }
         if ("thread.edit_review" in state.capabilities && state.threads.firstOrNull { it.id == id }?.isExternalAcp != true) {
@@ -2314,6 +2360,7 @@ class ZedLinkViewModel(application: Application) : AndroidViewModel(application)
             state = state.copy(delivery = "Sent “${decision.displayLabel}” to desktop Zed.", issue = "")
             loadSnapshot(threadId)
         } catch (error: Exception) {
+            DiagnosticLog.record("update", "install_failed ${error.javaClass.simpleName}: ${error.message.orEmpty()}")
             state = state.copy(issue = error.message.orEmpty())
             runCatching { loadSnapshot(threadId) }
         }

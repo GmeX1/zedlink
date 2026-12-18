@@ -140,7 +140,7 @@ data class NativeElicitationField(
 data class NativeElicitation(
     val id: String, val message: String, val url: String?, val fields: List<NativeElicitationField>,
 )
-data class NativeQueueEntry(val id: Int, val preview: String, val steer: Boolean)
+data class NativeQueueEntry(val id: Int, val preview: String, val steer: Boolean, val text: String = preview)
 data class NativeEditReview(
     val changedFiles: Int, val linesAdded: Int, val linesRemoved: Int,
     val threadId: String, val instanceId: String, val epoch: String, val sequence: Int,

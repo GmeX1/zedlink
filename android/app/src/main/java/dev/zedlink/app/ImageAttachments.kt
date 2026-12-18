@@ -132,7 +132,7 @@ internal fun promptJpeg(bitmap: Bitmap, strokes: List<List<Offset>> = emptyList(
             }
         }
     }
-    for (quality in listOf(88, 78, 68, 58, 48)) {
+    for (quality in listOf(88, 78, 68, 58, 48, 36)) {
         val output = ByteArrayOutputStream()
         result.compress(Bitmap.CompressFormat.JPEG, quality, output)
         if (output.size() <= 1024 * 1024) return output.toByteArray()

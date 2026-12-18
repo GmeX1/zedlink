@@ -17,9 +17,15 @@ import android.content.Context
 import android.graphics.Bitmap
 import androidx.activity.compose.rememberLauncherForActivityResult
 import androidx.activity.result.contract.ActivityResultContracts
+import androidx.compose.foundation.ExperimentalFoundationApi
 import androidx.compose.foundation.background
 import androidx.compose.foundation.border
 import androidx.compose.foundation.clickable
+import androidx.compose.foundation.content.MediaType
+import androidx.compose.foundation.content.ReceiveContentListener
+import androidx.compose.foundation.content.consume
+import androidx.compose.foundation.content.contentReceiver
+import androidx.compose.foundation.content.hasMediaType
 import androidx.compose.foundation.horizontalScroll
 import androidx.compose.foundation.layout.*
 import androidx.compose.foundation.lazy.LazyColumn
@@ -31,6 +37,9 @@ import androidx.compose.foundation.ScrollState
 import androidx.compose.foundation.text.BasicTextField
 import androidx.compose.foundation.text.KeyboardActions
 import androidx.compose.foundation.text.KeyboardOptions
+import androidx.compose.foundation.text.input.TextFieldLineLimits
+import androidx.compose.foundation.text.input.TextFieldState
+import androidx.compose.foundation.text.input.setTextAndPlaceCursorAtEnd
 import androidx.compose.foundation.text.selection.SelectionContainer
 import androidx.compose.foundation.verticalScroll
 import androidx.compose.material.icons.Icons
@@ -517,7 +526,17 @@ private fun ConversationScreen(state: AppState, model: ZedLinkViewModel) {
     val imagePicker = rememberLauncherForActivityResult(ActivityResultContracts.GetContent()) { reviewImage(it) }
     fun pasteImage() {
         val clipboard = context.getSystemService(Context.CLIPBOARD_SERVICE) as ClipboardManager
-        val uri = clipboard.primaryClip?.takeIf { it.itemCount > 0 }?.getItemAt(0)?.uri
+        val clip = clipboard.primaryClip
+        var uri: android.net.Uri? = null
+        if (clip != null) {
+            for (i in 0 until clip.itemCount) {
+                val candidate = clip.getItemAt(i)?.uri
+                if (candidate != null) {
+                    uri = candidate
+                    break
+                }
+            }
+        }
         if (uri == null) model.reportIssue("The phone clipboard does not contain an image.") else reviewImage(uri)
     }
     imageToReview?.let { bitmap -> ImageAnnotationDialog(bitmap, { imageToReview = null }) { data ->
@@ -629,8 +648,27 @@ private fun ConversationScreen(state: AppState, model: ZedLinkViewModel) {
             }
         }
         snapshot?.agentError?.let { error ->
+            val clipboard = LocalClipboardManager.current
+            var copiedError by remember(error) { mutableStateOf(false) }
+            LaunchedEffect(copiedError) { if (copiedError) { delay(2000); copiedError = false } }
             Column(Modifier.fillMaxWidth().background(Surface).padding(12.dp)) {
-                Text(error.title, color = Warning, fontWeight = FontWeight.SemiBold, fontSize = 12.sp)
+                Row(Modifier.fillMaxWidth(), verticalAlignment = Alignment.CenterVertically) {
+                    Text(error.title, color = Warning, fontWeight = FontWeight.SemiBold, fontSize = 12.sp, modifier = Modifier.weight(1f))
+                    IconButton(
+                        onClick = {
+                            clipboard.setText(AnnotatedString("${error.title}\n${error.message}"))
+                            copiedError = true
+                        },
+                        modifier = Modifier.size(30.dp),
+                    ) {
+                        Icon(
+                            if (copiedError) Icons.Default.Check else Icons.Default.ContentCopy,
+                            if (copiedError) "Copied error" else "Copy error",
+                            tint = if (copiedError) Green else Muted,
+                            modifier = Modifier.size(16.dp),
+                        )
+                    }
+                }
                 SelectionContainer {
                     Column(Modifier.heightIn(max = 100.dp).verticalScroll(rememberScrollState())) {
                         Text(error.message, color = Warning, fontSize = 12.sp)
@@ -674,6 +712,7 @@ private fun ConversationScreen(state: AppState, model: ZedLinkViewModel) {
                 if (next) model.refreshCommands()
             },
             attachImage = { imagePicker.launch("image/*") },
+            onReceiveImageUri = { reviewImage(it) },
             imageLoading = imageLoading,
             chosenSlashDraft = chosenSlashDraft,
             commandsOpenedBySlash = commandsOpenedBySlash,
@@ -1189,9 +1228,46 @@ private fun EditReviewCard(review: NativeEditReview, model: ZedLinkViewModel) {
 
 @Composable
 private fun QueueCard(entries: List<NativeQueueEntry>, model: ZedLinkViewModel) {
-    Column(Modifier.fillMaxWidth().background(Surface).border(1.dp, Line).padding(14.dp)) {
+    val clipboard = LocalClipboardManager.current
+    var copiedId by remember(entries) { mutableStateOf<Int?>(null) }
+    LaunchedEffect(copiedId) {
+        if (copiedId != null) {
+            delay(2000)
+            copiedId = null
+        }
+    }
+    Column(Modifier.fillMaxWidth().background(Surface).border(1.dp, Line).padding(14.dp), verticalArrangement = Arrangement.spacedBy(6.dp)) {
         Text("${entries.size} QUEUED MESSAGE${if (entries.size == 1) "" else "S"}", style = monoLabel())
-        entries.forEach { Text(it.preview, maxLines = 2, overflow = TextOverflow.Ellipsis, color = Muted, fontSize = 12.sp) }
+        entries.forEach { entry ->
+            var expanded by remember(entry.id, entry.text) { mutableStateOf(false) }
+            val isCopied = copiedId == entry.id
+            Row(Modifier.fillMaxWidth(), verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(6.dp)) {
+                SelectionContainer(Modifier.weight(1f)) {
+                    Text(
+                        entry.text,
+                        maxLines = if (expanded) Int.MAX_VALUE else 3,
+                        overflow = TextOverflow.Ellipsis,
+                        color = Muted,
+                        fontSize = 12.sp,
+                        modifier = Modifier.clickable { expanded = !expanded },
+                    )
+                }
+                IconButton(
+                    onClick = {
+                        clipboard.setText(AnnotatedString(entry.text))
+                        copiedId = entry.id
+                    },
+                    modifier = Modifier.size(34.dp),
+                ) {
+                    Icon(
+                        if (isCopied) Icons.Default.Check else Icons.Default.ContentCopy,
+                        if (isCopied) "Copied queued message" else "Copy queued message",
+                        tint = if (isCopied) Green else Muted,
+                        modifier = Modifier.size(16.dp),
+                    )
+                }
+            }
+        }
         TextButton(onClick = model::clearQueue) { Text("CLEAR QUEUE") }
     }
 }
@@ -1387,6 +1463,7 @@ private fun Composer(
     model: ZedLinkViewModel,
     commands: () -> Unit,
     attachImage: () -> Unit,
+    onReceiveImageUri: (android.net.Uri) -> Unit,
     imageLoading: Boolean,
     chosenSlashDraft: String = "",
     commandsOpenedBySlash: Boolean = false,
@@ -1451,9 +1528,10 @@ private fun Composer(
     }
     BoxWithConstraints(Modifier.fillMaxWidth().padding(horizontal = 10.dp, vertical = 8.dp)) {
         val narrow = maxWidth < 420.dp
+        val imagesAllowed = !imageLoading && "thread.attachments" in state.capabilities && state.supportsImages != false
         val actions: @Composable () -> Unit = {
             IconButton(onClick = commands) { Icon(Icons.Default.Add, "Commands and context", tint = Ink) }
-            IconButton(onClick = attachImage, enabled = !imageLoading && "thread.attachments" in state.capabilities && state.supportsImages != false) {
+            IconButton(onClick = attachImage, enabled = imagesAllowed) {
                 if (imageLoading) CircularProgressIndicator(Modifier.size(18.dp), strokeWidth = 2.dp)
                 else Icon(Icons.Default.AddPhotoAlternate, "Attach or annotate image", tint = Ink)
             }
@@ -1499,7 +1577,7 @@ private fun Composer(
             }
         }
         if (narrow) Column(Modifier.fillMaxWidth().clip(shape).background(Surface).border(1.dp, Line, shape).padding(5.dp)) {
-            ComposerDraftField(state, model, Modifier.fillMaxWidth().heightIn(min = 44.dp, max = 140.dp).padding(horizontal = 12.dp, vertical = 8.dp), submit)
+            ComposerDraftField(state, model, Modifier.fillMaxWidth().heightIn(min = 44.dp, max = 140.dp).padding(horizontal = 12.dp, vertical = 8.dp), onReceiveImageUri)
             Row(Modifier.fillMaxWidth(), verticalAlignment = Alignment.CenterVertically) {
                 actions()
                 Spacer(Modifier.weight(1f))
@@ -1508,44 +1586,69 @@ private fun Composer(
         } else Row(Modifier.fillMaxWidth().clip(shape).background(Surface).border(1.dp, Line, shape).padding(5.dp),
             verticalAlignment = Alignment.Bottom) {
             actions()
-            ComposerDraftField(state, model, Modifier.weight(1f).heightIn(min = 44.dp, max = 140.dp).padding(11.dp), submit)
+            ComposerDraftField(state, model, Modifier.weight(1f).heightIn(min = 44.dp, max = 140.dp).padding(11.dp), onReceiveImageUri)
             finish()
         }
     }
     }
 }
 
+@OptIn(ExperimentalFoundationApi::class)
 @Composable
-private fun ComposerDraftField(state: AppState, model: ZedLinkViewModel, modifier: Modifier, submit: () -> Unit) {
+private fun ComposerDraftField(
+    state: AppState,
+    model: ZedLinkViewModel,
+    modifier: Modifier,
+    onReceiveImageUri: (android.net.Uri) -> Unit,
+) {
     val threadKey = "${state.profile?.gatewayId}.${state.targetId}.${state.selectedThreadId}"
     val modelDraft = model.draftText
-    var fieldValue by remember(threadKey) {
-        mutableStateOf(TextFieldValue(modelDraft, TextRange(modelDraft.length)))
+    val textFieldState = remember(threadKey) {
+        TextFieldState(initialText = modelDraft)
     }
-    // Only sync from ViewModel when text changed externally (remote draft sync, clear after send, voice/command insert),
-    // so Gboard's active IME composing/autocorrect/auto-cap state is never disrupted.
+    LaunchedEffect(textFieldState) {
+        snapshotFlow { textFieldState.text.toString() }.collect { current ->
+            if (current != model.draftText) model.setDraft(current)
+        }
+    }
+    // Sync from ViewModel only on external changes (remote draft sync, clear after send, voice/command insert).
     LaunchedEffect(modelDraft) {
-        if (fieldValue.text != modelDraft) {
-            fieldValue = TextFieldValue(modelDraft, TextRange(modelDraft.length))
+        if (textFieldState.text.toString() != modelDraft) {
+            textFieldState.setTextAndPlaceCursorAtEnd(modelDraft)
+        }
+    }
+    val latestOnReceiveImageUri by rememberUpdatedState(onReceiveImageUri)
+    val receiveContentListener = remember {
+        ReceiveContentListener { transferableContent ->
+            if (!transferableContent.hasMediaType(MediaType.Image)) {
+                transferableContent
+            } else {
+                transferableContent.consume { item ->
+                    val uri = item.uri
+                    if (uri != null) {
+                        latestOnReceiveImageUri(uri)
+                        true
+                    } else {
+                        false
+                    }
+                }
+            }
         }
     }
     val placeholderAgent = state.threads.firstOrNull { it.id == state.selectedThreadId }?.agentName ?: "Zed Agent"
     BasicTextField(
-        value = fieldValue,
-        onValueChange = { next ->
-            fieldValue = next
-            if (next.text != model.draftText) model.setDraft(next.text)
-        },
-        modifier = modifier.testTag("prompt-field"),
+        state = textFieldState,
+        modifier = modifier.contentReceiver(receiveContentListener).testTag("prompt-field"),
         textStyle = TextStyle(color = Ink, fontSize = 16.sp),
         cursorBrush = SolidColor(Ink),
+        lineLimits = TextFieldLineLimits.MultiLine(minHeightInLines = 1, maxHeightInLines = 6),
         keyboardOptions = KeyboardOptions(
             capitalization = KeyboardCapitalization.Sentences,
             autoCorrectEnabled = true,
             keyboardType = KeyboardType.Text,
             imeAction = ImeAction.Default,
         ),
-        decorationBox = { inner -> Box { if (fieldValue.text.isEmpty()) Text("Message $placeholderAgent…", color = Subtle); inner() } },
+        decorator = { inner -> Box { if (textFieldState.text.isEmpty()) Text("Message $placeholderAgent…", color = Subtle); inner() } },
     )
 }
 
@@ -1564,6 +1667,14 @@ private fun ComposerDraftField(state: AppState, model: ZedLinkViewModel, modifie
 ) {
     var expanded by remember(text) { mutableStateOf(false) }
     var dismissed by remember(text) { mutableStateOf(false) }
+    var copied by remember(text) { mutableStateOf(false) }
+    val clipboard = LocalClipboardManager.current
+    LaunchedEffect(copied) {
+        if (copied) {
+            delay(2000)
+            copied = false
+        }
+    }
     if (!dismissed) {
         val content: @Composable () -> Unit = {
             Row(Modifier.fillMaxWidth(), verticalAlignment = Alignment.CenterVertically) {
@@ -1575,10 +1686,24 @@ private fun ComposerDraftField(state: AppState, model: ZedLinkViewModel, modifie
                     overflow = TextOverflow.Ellipsis,
                     modifier = Modifier.weight(1f).heightIn(max = 120.dp)
                         .verticalScroll(rememberScrollState()).clickable { expanded = !expanded }
-                        .padding(horizontal = 12.dp, vertical = if (floating) 10.dp else 12.dp),
+                        .padding(start = 12.dp, top = if (floating) 10.dp else 12.dp, bottom = if (floating) 10.dp else 12.dp, end = 4.dp),
                 )
+                IconButton(
+                    onClick = {
+                        clipboard.setText(AnnotatedString(text))
+                        copied = true
+                    },
+                    modifier = Modifier.size(36.dp),
+                ) {
+                    Icon(
+                        if (copied) Icons.Default.Check else Icons.Default.ContentCopy,
+                        if (copied) "Copied warning" else "Copy warning",
+                        tint = if (copied) Green else Muted,
+                        modifier = Modifier.size(16.dp),
+                    )
+                }
                 if (dismissible) {
-                    IconButton(onClick = { dismissed = true }) {
+                    IconButton(onClick = { dismissed = true }, modifier = Modifier.size(36.dp)) {
                         Icon(Icons.Default.Close, "Dismiss notice", tint = Muted, modifier = Modifier.size(18.dp))
                     }
                 }
@@ -1589,9 +1714,9 @@ private fun ComposerDraftField(state: AppState, model: ZedLinkViewModel, modifie
             Surface(
                 modifier = modifier.fillMaxWidth().padding(horizontal = 12.dp, vertical = 8.dp),
                 shape = shape,
-                color = Surface.copy(alpha = 0.95f),
+                color = Raised,
                 shadowElevation = 6.dp,
-                border = androidx.compose.foundation.BorderStroke(1.dp, Warning.copy(alpha = 0.5f)),
+                border = androidx.compose.foundation.BorderStroke(1.dp, Warning.copy(alpha = 0.6f)),
             ) {
                 content()
             }
