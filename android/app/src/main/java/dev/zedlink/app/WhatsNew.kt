@@ -90,17 +90,18 @@ object WhatsNew {
     internal fun shouldShowForState(
         lastSeenCode: Int,
         hasExistingUserData: Boolean,
-        currentVersionCode: Int,
+        latestReleaseCode: Int,
     ): Boolean {
-        if (currentVersionCode <= 0) return false
-        if (lastSeenCode > 0) return lastSeenCode < currentVersionCode
+        if (latestReleaseCode <= 0) return false
+        if (lastSeenCode > 0) return lastSeenCode < latestReleaseCode
         return hasExistingUserData
     }
 
     fun shouldShowOnLaunch(preferences: SharedPreferences, currentVersionCode: Int): Boolean {
+        val latestCode = releases.firstOrNull()?.versionCode ?: currentVersionCode
         val lastSeen = preferences.getInt(KEY_LAST_SEEN_VERSION_CODE, 0)
         val hasExisting = EXISTING_USER_MARKER_KEYS.any { preferences.contains(it) }
-        return shouldShowForState(lastSeen, hasExisting, currentVersionCode)
+        return shouldShowForState(lastSeen, hasExisting, minOf(latestCode, currentVersionCode))
     }
 
     fun markSeen(preferences: SharedPreferences, versionCode: Int) {

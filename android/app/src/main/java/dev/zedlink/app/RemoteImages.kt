@@ -3,7 +3,11 @@ package dev.zedlink.app
 import android.content.Intent
 import android.graphics.Bitmap
 import android.graphics.BitmapFactory
+import android.os.Build
 import android.util.Base64
+import android.view.Gravity
+import android.view.ViewGroup
+import android.view.WindowManager
 import android.widget.Toast
 import androidx.activity.compose.rememberLauncherForActivityResult
 import androidx.activity.result.contract.ActivityResultContracts
@@ -14,6 +18,11 @@ import androidx.compose.foundation.layout.*
 import androidx.compose.foundation.lazy.grid.GridCells
 import androidx.compose.foundation.lazy.grid.LazyVerticalGrid
 import androidx.compose.foundation.lazy.grid.items
+import androidx.compose.material.icons.Icons
+import androidx.compose.material.icons.filled.Download
+import androidx.compose.material.icons.filled.Share
+import androidx.compose.material.icons.filled.ZoomIn
+import androidx.compose.material.icons.filled.ZoomOut
 import androidx.compose.material3.*
 import androidx.compose.runtime.*
 import androidx.compose.ui.Alignment
@@ -24,11 +33,14 @@ import androidx.compose.ui.graphics.asImageBitmap
 import androidx.compose.ui.graphics.graphicsLayer
 import androidx.compose.ui.input.pointer.pointerInput
 import androidx.compose.ui.platform.LocalContext
+import androidx.compose.ui.platform.LocalView
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.window.Dialog
 import androidx.compose.ui.window.DialogProperties
+import androidx.compose.ui.window.DialogWindowProvider
 import androidx.core.content.FileProvider
+import androidx.core.view.WindowCompat
 import java.io.File
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.Dispatchers
@@ -69,6 +81,36 @@ internal fun decodeImagePayload(response: JSONObject): ImagePayload {
 }
 
 @Composable
+private fun FullscreenDialog(onDismissRequest: () -> Unit, content: @Composable () -> Unit) {
+    Dialog(
+        onDismissRequest = onDismissRequest,
+        properties = DialogProperties(usePlatformDefaultWidth = false, decorFitsSystemWindows = false),
+    ) {
+        val view = LocalView.current
+        SideEffect {
+            (view.parent as? DialogWindowProvider)?.window?.let { window ->
+                window.setDimAmount(0f)
+                window.setGravity(Gravity.FILL)
+                window.setLayout(ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.MATCH_PARENT)
+                window.addFlags(WindowManager.LayoutParams.FLAG_LAYOUT_IN_SCREEN)
+                if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.R) {
+                    window.attributes = window.attributes.apply {
+                        fitInsetsTypes = 0
+                        layoutInDisplayCutoutMode = WindowManager.LayoutParams.LAYOUT_IN_DISPLAY_CUTOUT_MODE_ALWAYS
+                    }
+                }
+                WindowCompat.setDecorFitsSystemWindows(window, false)
+            }
+        }
+        Surface(Modifier.fillMaxSize(), color = Black) {
+            Box(Modifier.fillMaxSize().safeDrawingPadding()) {
+                content()
+            }
+        }
+    }
+}
+
+@Composable
 internal fun ConversationImages(snapshot: ThreadSnapshot, model: ZedLinkViewModel, close: () -> Unit) {
     val scope = projectAccessScope(model.state)
     val images = remember(scope, snapshot.entryStartIndex, snapshot.entryMeta) {
@@ -76,25 +118,23 @@ internal fun ConversationImages(snapshot: ThreadSnapshot, model: ZedLinkViewMode
             meta?.imageIds.orEmpty().map { ImageSource(scope, snapshot.entryStartIndex + offset, it) }
         }.reversed()
     }
-    Dialog(onDismissRequest = close, properties = DialogProperties(usePlatformDefaultWidth = false, decorFitsSystemWindows = false)) {
-        Surface(Modifier.fillMaxSize().safeDrawingPadding(), color = Black) {
-            Column(Modifier.padding(12.dp)) {
-                Row(verticalAlignment = Alignment.CenterVertically) {
-                    Text("Conversation images", Modifier.weight(1f), style = MaterialTheme.typography.titleLarge)
-                    TextButton(onClick = close) { Text("Done") }
+    FullscreenDialog(onDismissRequest = close) {
+        Column(Modifier.fillMaxSize().padding(12.dp)) {
+            Row(verticalAlignment = Alignment.CenterVertically) {
+                Text("Conversation images", Modifier.weight(1f), style = MaterialTheme.typography.titleLarge)
+                TextButton(onClick = close) { Text("Done") }
+            }
+            if (snapshot.hasOlderEntries) {
+                TextButton(onClick = { model.loadEarlierHistory() }) {
+                    Text("Load earlier messages")
                 }
-                if (snapshot.hasOlderEntries) {
-                    TextButton(onClick = { model.loadEarlierHistory() }) {
-                        Text("Load earlier messages")
-                    }
-                }
-                if (images.isEmpty()) {
-                    Text("No images in loaded messages", color = Muted, modifier = Modifier.padding(12.dp))
-                }
-                LazyVerticalGrid(columns = GridCells.Adaptive(144.dp)) {
-                    items(images, key = { it.entryIndex.toString() + "-" + it.id }) { source ->
-                        ImageThumbnail(source, model)
-                    }
+            }
+            if (images.isEmpty()) {
+                Text("No images in loaded messages", color = Muted, modifier = Modifier.padding(12.dp))
+            }
+            LazyVerticalGrid(columns = GridCells.Adaptive(144.dp)) {
+                items(images, key = { it.entryIndex.toString() + "-" + it.id }) { source ->
+                    ImageThumbnail(source, model)
                 }
             }
         }
@@ -159,51 +199,62 @@ internal fun ImageThumbnail(source: ImageSource, model: ZedLinkViewModel) {
 
 @Composable
 internal fun ImageViewer(source: ImageSource, model: ZedLinkViewModel, close: () -> Unit) {
-    Dialog(onDismissRequest = close, properties = DialogProperties(usePlatformDefaultWidth = false, decorFitsSystemWindows = false)) {
-        Surface(Modifier.fillMaxSize().safeDrawingPadding(), color = Black) {
-            Column {
-                Row(Modifier.padding(horizontal = 12.dp, vertical = 4.dp), verticalAlignment = Alignment.CenterVertically) {
-                    Text(source.label, Modifier.weight(1f), maxLines = 2, overflow = TextOverflow.Ellipsis)
-                    TextButton(onClick = close) { Text("Done") }
-                }
-                Box(Modifier.weight(1f).fillMaxWidth(), contentAlignment = Alignment.Center) {
-                    LoadedImage(source, model, false) { image ->
-                        Column {
-                            var scale by remember { mutableFloatStateOf(1f) }
-                            var offset by remember { mutableStateOf(Offset.Zero) }
-                            Box(
-                                Modifier
-                                    .fillMaxWidth()
-                                    .weight(1f)
-                                    .clipToBounds()
-                                    .pointerInput(source) {
-                                        detectTransformGestures { _, pan, zoom, _ ->
-                                            scale = (scale * zoom).coerceIn(1f, 8f)
-                                            val x = size.width * (scale - 1) / 2
-                                            val y = size.height * (scale - 1) / 2
-                                            offset = Offset(
-                                                (offset.x + pan.x).coerceIn(-x, x),
-                                                (offset.y + pan.y).coerceIn(-y, y),
-                                            )
-                                        }
-                                    },
-                            ) {
-                                Image(
-                                    image.bitmap.asImageBitmap(),
-                                    source.label,
-                                    Modifier.fillMaxSize().graphicsLayer {
-                                        scaleX = scale
-                                        scaleY = scale
-                                        translationX = offset.x
-                                        translationY = offset.y
-                                    },
-                                )
-                            }
+    FullscreenDialog(onDismissRequest = close) {
+        Column(Modifier.fillMaxSize()) {
+            Row(
+                Modifier.fillMaxWidth().padding(horizontal = 12.dp, vertical = 4.dp),
+                verticalAlignment = Alignment.CenterVertically,
+            ) {
+                Text(source.label, Modifier.weight(1f), maxLines = 2, overflow = TextOverflow.Ellipsis)
+                TextButton(onClick = close) { Text("Done") }
+            }
+            Box(Modifier.weight(1f).fillMaxWidth(), contentAlignment = Alignment.Center) {
+                LoadedImage(source, model, false) { image ->
+                    Column(Modifier.fillMaxSize()) {
+                        var scale by remember { mutableFloatStateOf(1f) }
+                        var offset by remember { mutableStateOf(Offset.Zero) }
+                        Box(
+                            Modifier
+                                .fillMaxWidth()
+                                .weight(1f)
+                                .clipToBounds()
+                                .pointerInput(source) {
+                                    detectTransformGestures { _, pan, zoom, _ ->
+                                        scale = (scale * zoom).coerceIn(1f, 8f)
+                                        val x = size.width * (scale - 1) / 2
+                                        val y = size.height * (scale - 1) / 2
+                                        offset = Offset(
+                                            (offset.x + pan.x).coerceIn(-x, x),
+                                            (offset.y + pan.y).coerceIn(-y, y),
+                                        )
+                                    }
+                                },
+                        ) {
+                            Image(
+                                image.bitmap.asImageBitmap(),
+                                source.label,
+                                Modifier.fillMaxSize().graphicsLayer {
+                                    scaleX = scale
+                                    scaleY = scale
+                                    translationX = offset.x
+                                    translationY = offset.y
+                                },
+                            )
+                        }
+                        HorizontalDivider(color = Line)
+                        Surface(color = Surface, modifier = Modifier.fillMaxWidth()) {
                             Row(
-                                Modifier.fillMaxWidth().padding(vertical = 4.dp),
+                                Modifier.fillMaxWidth().padding(horizontal = 8.dp, vertical = 6.dp),
                                 horizontalArrangement = Arrangement.SpaceEvenly,
+                                verticalAlignment = Alignment.CenterVertically,
                             ) {
                                 TextButton(onClick = { offset = Offset.Zero; scale = if (scale > 1) 1f else 2f }) {
+                                    Icon(
+                                        if (scale > 1) Icons.Default.ZoomOut else Icons.Default.ZoomIn,
+                                        contentDescription = null,
+                                        modifier = Modifier.size(18.dp),
+                                    )
+                                    Spacer(Modifier.width(6.dp))
                                     Text(if (scale > 1) "Fit" else "Zoom")
                                 }
                                 ImageActions(image)
@@ -237,9 +288,14 @@ private fun ImageActions(image: ImagePayload) {
             withContext(Dispatchers.IO) {
                 checkNotNull(context.contentResolver.openOutputStream(uri)).use { it.write(image.bytes) }
             }
+            Toast.makeText(context, "Image saved", Toast.LENGTH_SHORT).show()
         }
     }
-    TextButton(onClick = { save.launch("zedlink-image." + extension) }) { Text("Save") }
+    TextButton(onClick = { save.launch("zedlink-image." + extension) }) {
+        Icon(Icons.Default.Download, contentDescription = null, modifier = Modifier.size(18.dp))
+        Spacer(Modifier.width(6.dp))
+        Text("Save")
+    }
     TextButton(onClick = {
         perform {
             val uri = withContext(Dispatchers.IO) {
@@ -258,5 +314,9 @@ private fun ImageActions(image: ImagePayload) {
             }
             context.startActivity(Intent.createChooser(intent, "Share image"))
         }
-    }) { Text("Share") }
+    }) {
+        Icon(Icons.Default.Share, contentDescription = null, modifier = Modifier.size(18.dp))
+        Spacer(Modifier.width(6.dp))
+        Text("Share")
+    }
 }

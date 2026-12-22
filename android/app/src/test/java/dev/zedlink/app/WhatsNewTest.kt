@@ -5,17 +5,17 @@ import org.junit.Test
 
 class WhatsNewTest {
     @Test fun doesNotShowOnFreshInstall() {
-        assertFalse(WhatsNew.shouldShowForState(lastSeenCode = 0, hasExistingUserData = false, currentVersionCode = 38))
+        assertFalse(WhatsNew.shouldShowForState(lastSeenCode = 0, hasExistingUserData = false, latestReleaseCode = 38))
     }
 
     @Test fun showsWhenUpgradingFromPreTrackerVersionWithExistingData() {
-        assertTrue(WhatsNew.shouldShowForState(lastSeenCode = 0, hasExistingUserData = true, currentVersionCode = 38))
+        assertTrue(WhatsNew.shouldShowForState(lastSeenCode = 0, hasExistingUserData = true, latestReleaseCode = 38))
     }
 
     @Test fun showsWhenVersionCodeIncreasesAndHidesAfterSeen() {
-        assertTrue(WhatsNew.shouldShowForState(lastSeenCode = 37, hasExistingUserData = true, currentVersionCode = 38))
-        assertFalse(WhatsNew.shouldShowForState(lastSeenCode = 38, hasExistingUserData = true, currentVersionCode = 38))
-        assertFalse(WhatsNew.shouldShowForState(lastSeenCode = 39, hasExistingUserData = true, currentVersionCode = 38))
+        assertTrue(WhatsNew.shouldShowForState(lastSeenCode = 37, hasExistingUserData = true, latestReleaseCode = 38))
+        assertFalse(WhatsNew.shouldShowForState(lastSeenCode = 38, hasExistingUserData = true, latestReleaseCode = 38))
+        assertFalse(WhatsNew.shouldShowForState(lastSeenCode = 39, hasExistingUserData = true, latestReleaseCode = 38))
     }
 
     @Test fun supportsExpectedImageExtensionsAndDurationFormatting() {
