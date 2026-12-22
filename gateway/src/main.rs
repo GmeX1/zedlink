@@ -45,6 +45,8 @@ use std::{
     os::unix::net::UnixStream as StdUnixStream,
 };
 #[cfg(windows)]
+use std::io::BufRead;
+#[cfg(windows)]
 use std::net::TcpStream as StdTcpStream;
 use subtle::ConstantTimeEq;
 use tokio::{
@@ -656,9 +658,27 @@ fn admin_endpoint_is_active(admin_socket: &Path) -> bool {
     }
     #[cfg(windows)]
     {
-        read_windows_descriptor(admin_socket)
+        let Ok(desc) = read_windows_descriptor(admin_socket) else {
+            return false;
+        };
+        let addr = SocketAddr::from(([127, 0, 0, 1], desc.port));
+        let Ok(mut stream) = StdTcpStream::connect_timeout(&addr, Duration::from_millis(400)) else {
+            return false;
+        };
+        let _ = stream.set_read_timeout(Some(Duration::from_millis(400)));
+        let _ = stream.set_write_timeout(Some(Duration::from_millis(400)));
+        let ping = format!("{}\n{{\"method\":\"devices\"}}\n", desc.token);
+        if stream.write_all(ping.as_bytes()).is_err() || stream.flush().is_err() {
+            return false;
+        }
+        let mut reader = std::io::BufReader::new(stream);
+        let mut line = String::new();
+        if reader.read_line(&mut line).is_err() {
+            return false;
+        }
+        serde_json::from_str::<Value>(&line)
             .ok()
-            .is_some_and(|desc| StdTcpStream::connect(("127.0.0.1", desc.port)).is_ok())
+            .is_some_and(|val| val.get("gateway_id").and_then(Value::as_str).is_some())
     }
 }
 
@@ -814,24 +834,43 @@ async fn run_gateway(
             eprintln!("WARNING: ZEDLINK_LAN_PORT {lan_port} collides with a configured listener; disabling Direct LAN listener");
             None
         } else {
-            let mdns_host = local_mdns_hostname();
-            let (cert, key, tls_sha256) = ensure_lan_tls_identity(&directory, &mdns_host)?;
-            let tls = RustlsConfig::from_pem_file(&cert, &key)
-                .await
-                .context("load auto-generated LAN TLS identity")?;
-            let lan_info = LanInfo {
-                port: lan_port,
-                tls_sha256,
-                mdns_host,
-                mdns_service: "_zedlink._tcp",
-            };
-            Some((lan_port, tls, lan_info))
+            let lan_bind: SocketAddr = ([0, 0, 0, 0], lan_port).into();
+            match std::net::TcpListener::bind(lan_bind) {
+                Ok(listener) => {
+                    if let Err(error) = listener.set_nonblocking(true) {
+                        eprintln!(
+                            "WARNING: Failed to configure Direct LAN listener on {lan_bind}: {error:#}; disabling Direct LAN listener"
+                        );
+                        None
+                    } else {
+                        let mdns_host = local_mdns_hostname();
+                        let (cert, key, tls_sha256) =
+                            ensure_lan_tls_identity(&directory, &mdns_host)?;
+                        let tls = RustlsConfig::from_pem_file(&cert, &key)
+                            .await
+                            .context("load auto-generated LAN TLS identity")?;
+                        let lan_info = LanInfo {
+                            port: lan_port,
+                            tls_sha256,
+                            mdns_host,
+                            mdns_service: "_zedlink._tcp",
+                        };
+                        Some((lan_port, listener, tls, lan_info))
+                    }
+                }
+                Err(error) => {
+                    eprintln!(
+                        "WARNING: Failed to bind Direct LAN listener on {lan_bind}: {error:#}; disabling Direct LAN listener"
+                    );
+                    None
+                }
+            }
         }
     } else {
         None
     };
 
-    let lan_info_for_state = lan_server.as_ref().map(|(_, _, info)| info.clone());
+    let lan_info_for_state = lan_server.as_ref().map(|(_, _, _, info)| info.clone());
     let state = Gateway::load(
         directory,
         targets,
@@ -839,7 +878,7 @@ async fn run_gateway(
         tls_identities,
         lan_info_for_state,
     )?;
-    let mdns_daemon = if let Some((_, _, ref lan_info)) = lan_server {
+    let mdns_daemon = if let Some((_, _, _, ref lan_info)) = lan_server {
         let gateway_id = state.0.persisted.lock().await.gateway_id;
         match start_mdns_advertiser(gateway_id, lan_info) {
             Ok(daemon) => {
@@ -869,20 +908,26 @@ async fn run_gateway(
     tokio::spawn(async move { notifications.notification_monitor().await });
 
     let mut servers = JoinSet::new();
-    if let Some((lan_port, tls, _)) = lan_server {
-        let lan_bind: SocketAddr = ([0, 0, 0, 0], lan_port).into();
+    if let Some((lan_port, lan_listener, tls, _)) = lan_server {
         let lan_app = application(state.clone()).layer(middleware::from_fn(require_private_peer));
         eprintln!(
             "ZedLink route lan listening on https://0.0.0.0:{} (private/LAN peers only)",
             lan_port
         );
-        // Isolate LAN TLS listener so a bind conflict cannot terminate the primary gateway listener.
+        // Isolate LAN TLS listener so a runtime error cannot terminate the primary gateway listener.
         tokio::spawn(async move {
-            if let Err(error) = axum_server::bind_rustls(lan_bind, tls)
-                .serve(lan_app.into_make_service_with_connect_info::<SocketAddr>())
-                .await
-            {
-                eprintln!("ZedLink LAN listener stopped: {error:#}");
+            match axum_server::from_tcp_rustls(lan_listener, tls) {
+                Ok(server) => {
+                    if let Err(error) = server
+                        .serve(lan_app.into_make_service_with_connect_info::<SocketAddr>())
+                        .await
+                    {
+                        eprintln!("ZedLink LAN listener stopped: {error:#}");
+                    }
+                }
+                Err(error) => {
+                    eprintln!("ZedLink LAN listener failed to start: {error:#}");
+                }
             }
         });
     }
@@ -1677,10 +1722,11 @@ fn valid_subscription(subscription: &SubscriptionInfo) -> bool {
 }
 fn save(directory: &Path, state: &Persisted) -> Result<()> {
     let temporary = directory.join(format!("state-{}.tmp", Uuid::new_v4()));
-    let mut file = OpenOptions::new()
-        .write(true)
-        .create_new(true)
-        .open(&temporary)?;
+    let mut options = OpenOptions::new();
+    options.write(true).create_new(true);
+    #[cfg(unix)]
+    options.mode(0o600);
+    let mut file = options.open(&temporary)?;
     set_private_file_permissions(&temporary)?;
     file.write_all(&serde_json::to_vec(state)?)?;
     file.sync_all()?;
@@ -1721,8 +1767,11 @@ impl Gateway {
             {
                 bail!("invalid or duplicate Zed target");
             }
-            let probe_parent =
-                fs::metadata(target.probe.parent().context("probe parent missing")?)?;
+            let probe_dir = target.probe.parent().context("probe parent missing")?;
+            if !probe_dir.exists() {
+                create_private_dir(probe_dir)?;
+            }
+            let probe_parent = fs::metadata(probe_dir)?;
             if !is_private_dir_metadata(&probe_parent) {
                 bail!(
                     "native probes must be in private directories with private socket permissions"
@@ -2099,13 +2148,22 @@ impl Gateway {
             Ok(signature) => signature,
             Err(_) => return PushOutcome::Failed,
         };
+        let is_urgent = matches!(
+            body,
+            "A Zed Agent session needs your approval." | "A Zed Agent session needs your input."
+        );
+        let kind = match body {
+            "A Zed Agent session needs your approval." => "approval",
+            "A Zed Agent session needs your input." => "input",
+            _ => "status",
+        };
         let payload = json!({
             "title": "ZedLink",
             "body": body,
             "tag": thread_id.map_or_else(|| "zedlink-test".to_owned(), |id| format!("zedlink-thread-{id}")),
             "thread_id": thread_id,
             "target_id": target_id,
-            "kind": if body == "A Zed Agent session needs your approval." { "approval" } else { "status" },
+            "kind": kind,
         });
         let encoded = match serde_json::to_vec(&payload) {
             Ok(encoded) => encoded,
@@ -2114,7 +2172,7 @@ impl Gateway {
         let mut builder = WebPushMessageBuilder::new(&record.subscription);
         builder.set_payload(ContentEncoding::Aes128Gcm, &encoded);
         builder.set_ttl(300);
-        builder.set_urgency(if body == "A Zed Agent session needs your approval." {
+        builder.set_urgency(if is_urgent {
             Urgency::High
         } else {
             Urgency::Normal
@@ -2900,7 +2958,7 @@ async fn apns_test(State(state): State<Gateway>, headers: HeaderMap) -> impl Int
         PushOutcome::Stale => {
             let mut persisted = state.0.persisted.lock().await;
             let mut next = persisted.clone();
-            next.fcm_devices
+            next.apns_devices
                 .retain(|record| record.token != registration.token);
             if save(&state.0.directory, &next).is_ok() {
                 *persisted = next;

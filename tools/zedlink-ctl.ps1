@@ -38,7 +38,7 @@ function Stop-GatewayProcess($cfg) {
                 Where-Object { $_.ProcessId -ne $PID -and $_.CommandLine -match "zedlink-ctl\.ps1.*run-zrok" } |
                 ForEach-Object { Stop-Process -Id $_.ProcessId -Force -ErrorAction SilentlyContinue }
         } catch {}
-        Get-Process -Name "zrok2" -ErrorAction SilentlyContinue | Stop-Process -Force -ErrorAction SilentlyContinue
+        Get-Process -Name "zrok2","zrok" -ErrorAction SilentlyContinue | Stop-Process -Force -ErrorAction SilentlyContinue
         $zrokBin = if ($cfg.PSObject.Properties["zrok_bin"]) { $cfg.zrok_bin } else { $null }
         $zrokName = if ($cfg.PSObject.Properties["zrok_name"]) { $cfg.zrok_name } else { $null }
         if ($zrokBin -and $zrokName -and (Test-Path $zrokBin)) {
@@ -71,14 +71,8 @@ function Start-GatewayProcess($cfg) {
     if ($task) {
         Start-ScheduledTask -TaskName $TaskName
     } else {
-        $args = @(
-            "serve-loopback",
-            $cfg.listen_addr,
-            $cfg.public_url,
-            $cfg.probe_sock,
-            $cfg.state_dir
-        )
-        Start-Process -FilePath $cfg.gateway_bin -ArgumentList $args -WindowStyle Hidden
+        $argLine = "serve-loopback $($cfg.listen_addr) $($cfg.public_url) `"$($cfg.probe_sock)`" `"$($cfg.state_dir)`""
+        Start-Process -FilePath $cfg.gateway_bin -ArgumentList $argLine -WindowStyle Hidden
     }
     $healthUrl = "http://$($cfg.listen_addr)/v1/gateway"
     for ($i = 0; $i -lt 30; $i++) {
@@ -93,7 +87,7 @@ function Start-GatewayProcess($cfg) {
                     if ($zrokTask) {
                         Start-ScheduledTask -TaskName $ZrokTaskName
                     } elseif ($zrokBin -and $zrokName) {
-                        Start-Process -FilePath "powershell.exe" -ArgumentList @("-NoProfile", "-WindowStyle", "Hidden", "-ExecutionPolicy", "Bypass", "-File", $PSCommandPath, "run-zrok") -WindowStyle Hidden
+                        Start-Process -FilePath "powershell.exe" -ArgumentList "-NoProfile -WindowStyle Hidden -ExecutionPolicy Bypass -File `"$PSCommandPath`" run-zrok" -WindowStyle Hidden
                     }
                 }
                 return
@@ -198,24 +192,21 @@ function Invoke-Update($cfg) {
         $sumsFile = Join-Path $tmp "SHA256SUMS"
         Write-Host "Downloading $($rel.tag) ($baseUrl/zedlink-windows-x86_64.zip)..."
         Invoke-WebRequest -Uri "$baseUrl/zedlink-windows-x86_64.zip" -OutFile $zipFile -UseBasicParsing
-        $sumsOk = $false
         try {
             Invoke-WebRequest -Uri "$baseUrl/SHA256SUMS" -OutFile $sumsFile -UseBasicParsing
-            $sumsOk = $true
         } catch {
-            Write-Warning "Could not download SHA256SUMS; continuing without checksum verification."
+            throw "Failed to download SHA256SUMS ($($_.Exception.Message)); aborting update."
         }
-        if ($sumsOk) {
-            $expectedLine = Get-Content $sumsFile | Where-Object { $_ -match "zedlink-windows-x86_64\.zip" } | Select-Object -First 1
-            if ($expectedLine) {
-                $expectedHash = ($expectedLine -split "\s+")[0].ToLower()
-                $actualHash = (Get-FileHash -Algorithm SHA256 -Path $zipFile).Hash.ToLower()
-                if ($expectedHash -ne $actualHash) {
-                    throw "SHA256 mismatch! Expected $expectedHash, got $actualHash"
-                }
-                Write-Host "SHA256 verified OK."
-            }
+        $expectedLine = Get-Content $sumsFile | Where-Object { $_ -match "^[0-9a-fA-F]{64}\s+\*?zedlink-windows-x86_64\.zip$" } | Select-Object -First 1
+        if (-not $expectedLine) {
+            throw "SHA256SUMS does not contain a valid checksum for zedlink-windows-x86_64.zip."
         }
+        $expectedHash = ($expectedLine -split "\s+")[0].ToLower()
+        $actualHash = (Get-FileHash -Algorithm SHA256 -Path $zipFile).Hash.ToLower()
+        if ($expectedHash -ne $actualHash) {
+            throw "SHA256 mismatch! Expected $expectedHash, got $actualHash"
+        }
+        Write-Host "SHA256 verified OK."
         $extractDir = Join-Path $tmp "extract"
         Expand-Archive -Path $zipFile -DestinationPath $extractDir -Force
         $newZed = Get-ChildItem -Path $extractDir -Recurse -Filter "zed.exe" | Select-Object -First 1
@@ -472,7 +463,17 @@ function Restart-PatchedZed($cfg, $delaySec) {
         Start-Sleep -Seconds $delaySec
     }
     Get-Process -Name "zed" -ErrorAction SilentlyContinue | Stop-Process -ErrorAction SilentlyContinue
-    Start-Sleep -Seconds 1
+    $exited = $false
+    for ($i = 0; $i -lt 40; $i++) {
+        if (-not (Get-Process -Name "zed" -ErrorAction SilentlyContinue)) {
+            $exited = $true
+            break
+        }
+        Start-Sleep -Milliseconds 250
+    }
+    if (-not $exited) {
+        throw "Timed out waiting for zed.exe to exit; staged update was not applied."
+    }
     $staged = "$($cfg.zed_bin).new"
     if (Test-Path $staged) {
         Move-Item -Force $staged $cfg.zed_bin
@@ -509,12 +510,12 @@ function Invoke-RunZrok($cfg) {
         try {
             $ts = Get-Date -Format "yyyy-MM-dd HH:mm:ss"
             Add-Content -Path $logFile -Value "[$ts] Releasing any stale share on $nameSel and starting zrok2..."
-            $prevEap = $ErrorActionPreference
+            $innerEap = $ErrorActionPreference
             $ErrorActionPreference = "Continue"
             try {
                 & $zrokBin delete share $nameSel 2>&1 | Out-Null
             } finally {
-                $ErrorActionPreference = $prevEap
+                $ErrorActionPreference = $innerEap
             }
             & $zrokBin share public --headless -n $nameSel "http://$($cfg.listen_addr)" *>> $logFile
             $exitCode = $LASTEXITCODE

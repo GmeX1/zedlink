@@ -30,8 +30,16 @@ UPDATE_SERVICE_FILE="$UNIT_DIR/zedlink-update-check.service"
 UPDATE_TIMER_FILE="$UNIT_DIR/zedlink-update-check.timer"
 LOG_FILE="$STATE_DIR/zedlink-ctl.log"
 
-mkdir -p "$STATE_DIR" "$UNIT_DIR"
-chmod 700 "$STATE_DIR"
+mkdir -p "$STATE_DIR" "$(dirname "$PROBE_SOCK")" "$UNIT_DIR"
+chmod 700 "$STATE_DIR" "$(dirname "$PROBE_SOCK")"
+
+systemd_quote() {
+  local s="$1"
+  s="${s//%/%%}"
+  s="${s//\\/\\\\}"
+  s="${s//\"/\\\"}"
+  printf '"%s"' "$s"
+}
 
 log() {
   printf '[%s] %s\n' "$(date '+%Y-%m-%d %H:%M:%S')" "$*" | tee -a "$LOG_FILE"
@@ -42,6 +50,12 @@ ensure_gateway_unit() {
     printf 'ERROR: ZEDLINK_PUBLIC_URL is not configured. Run setup_linux.sh first.\n' >&2
     return 1
   fi
+  local q_gw q_listen q_public q_probe q_state
+  q_gw="$(systemd_quote "$GW_BIN")"
+  q_listen="$(systemd_quote "$LISTEN_ADDR")"
+  q_public="$(systemd_quote "$PUBLIC_URL")"
+  q_probe="$(systemd_quote "$PROBE_SOCK")"
+  q_state="$(systemd_quote "$STATE_DIR")"
   cat > "$UNIT_FILE" <<EOF
 [Unit]
 Description=ZedLink Gateway ($EXPOSURE)
@@ -50,7 +64,7 @@ After=network-online.target
 [Service]
 Type=simple
 Environment=ZEDLINK_LAN_PORT=$LAN_PORT
-ExecStart=$GW_BIN serve-loopback $LISTEN_ADDR $PUBLIC_URL $PROBE_SOCK $STATE_DIR
+ExecStart=$q_gw serve-loopback $q_listen $q_public $q_probe $q_state
 Restart=always
 RestartSec=2
 
@@ -76,6 +90,10 @@ ensure_zrok_unit() {
   if [[ "$name_sel" != *:* ]]; then
     name_sel="public:$name_sel"
   fi
+  local q_zrok q_name q_url
+  q_zrok="$(systemd_quote "$ZROK_BIN")"
+  q_name="$(systemd_quote "$name_sel")"
+  q_url="$(systemd_quote "http://$LISTEN_ADDR")"
   cat > "$ZROK_UNIT_FILE" <<EOF
 [Unit]
 Description=ZedLink zrok2 Public Tunnel ($name_sel)
@@ -84,12 +102,13 @@ Wants=zedlink-gateway.service
 
 [Service]
 Type=simple
-ExecStartPre=-$ZROK_BIN delete share $name_sel
-ExecStart=$ZROK_BIN share public --headless -n $name_sel http://$LISTEN_ADDR
+ExecStartPre=-$q_zrok delete share $q_name
+ExecStart=$q_zrok share public --headless -n $q_name $q_url
 KillSignal=SIGINT
 TimeoutStopSec=10
 Restart=on-failure
 RestartSec=10
+# Backoff directives apply on systemd >= 254; older versions fall back to RestartSec=10.
 RestartSteps=5
 RestartMaxDelaySec=120
 RestartPreventExitStatus=2
@@ -350,56 +369,64 @@ perform_update() {
   fi
 
   local base_url="https://github.com/$GITHUB_REPO/releases/download/$latest"
-  local dl_dir
-  dl_dir="$(mktemp -d)"
-  trap 'rm -rf "$dl_dir"' RETURN
-
-  local archive="$dl_dir/zedlink-linux-x86_64.tar.gz"
-  local sums="$dl_dir/SHA256SUMS"
-  printf 'Downloading %s (%s)...\n' "$latest" "$base_url/zedlink-linux-x86_64.tar.gz"
-  curl -fL --progress-bar "$base_url/zedlink-linux-x86_64.tar.gz" -o "$archive"
-  if curl -fsSL "$base_url/SHA256SUMS" -o "$sums" 2>/dev/null; then
-    printf 'Verifying SHA256 checksum...\n'
-    (cd "$dl_dir" && grep 'zedlink-linux-x86_64.tar.gz' SHA256SUMS | sha256sum -c -)
-  else
-    printf 'Warning: SHA256SUMS not found in release; continuing without checksum verification.\n' >&2
-  fi
-
-  local extract_dir="$dl_dir/extract"
-  mkdir -p "$extract_dir"
-  tar xzf "$archive" -C "$extract_dir"
-  local new_zed new_gw new_ctl
-  new_zed="$(find "$extract_dir" -type f -name 'zed' | head -n 1)"
-  new_gw="$(find "$extract_dir" -type f -name 'zedlink-gateway' | head -n 1)"
-  new_ctl="$(find "$extract_dir" -type f -name 'zedlink-ctl' | head -n 1 || true)"
-  if [[ -z "$new_zed" || -z "$new_gw" ]]; then
-    printf 'ERROR: Release archive is missing zed or zedlink-gateway.\n' >&2
-    return 1
-  fi
-
   local was_gw_active=false
   if systemctl --user is-active --quiet zedlink-gateway.service 2>/dev/null; then
     was_gw_active=true
   fi
-  stop_gateway
+  (
+    dl_dir="$(mktemp -d)" || exit 1
+    trap 'rm -rf "$dl_dir"' EXIT
 
-  mkdir -p "$(dirname "$ZED_BIN")" "$(dirname "$GW_BIN")"
-  install -m 755 "$new_zed" "$ZED_BIN"
-  install -m 755 "$new_gw" "$GW_BIN"
-  if [[ -n "$new_ctl" && -d "$HOME/.local/bin" ]]; then
-    install -m 755 "$new_ctl" "$HOME/.local/bin/zedlink-ctl"
-  fi
-  printf '%s\n' "$latest" > "$VERSION_FILE"
+    archive="$dl_dir/zedlink-linux-x86_64.tar.gz"
+    sums="$dl_dir/SHA256SUMS"
+    printf 'Downloading %s (%s)...\n' "$latest" "$base_url/zedlink-linux-x86_64.tar.gz"
+    curl -fL --progress-bar "$base_url/zedlink-linux-x86_64.tar.gz" -o "$archive" || exit 1
+    if ! curl -fsSL "$base_url/SHA256SUMS" -o "$sums"; then
+      printf 'ERROR: Failed to download SHA256SUMS for %s; aborting update.\n' "$latest" >&2
+      exit 1
+    fi
+    printf 'Verifying SHA256 checksum...\n'
+    grep -E '^[0-9a-fA-F]{64}[[:space:]]+\*?zedlink-linux-x86_64\.tar\.gz$' "$sums" > "$dl_dir/expected.sha256" || {
+      printf 'ERROR: SHA256SUMS does not contain a valid checksum for zedlink-linux-x86_64.tar.gz.\n' >&2
+      exit 1
+    }
+    (cd "$dl_dir" && sha256sum -c expected.sha256) || {
+      printf 'ERROR: SHA256 checksum verification failed; aborting update.\n' >&2
+      exit 1
+    }
+
+    extract_dir="$dl_dir/extract"
+    mkdir -p "$extract_dir" || exit 1
+    tar xzf "$archive" -C "$extract_dir" || exit 1
+    new_zed="$(find "$extract_dir" -type f -name 'zed' | head -n 1)"
+    new_gw="$(find "$extract_dir" -type f -name 'zedlink-gateway' | head -n 1)"
+    new_ctl="$(find "$extract_dir" -type f -name 'zedlink-ctl' | head -n 1 || true)"
+    if [[ -z "$new_zed" || -z "$new_gw" ]]; then
+      printf 'ERROR: Release archive is missing zed or zedlink-gateway.\n' >&2
+      exit 1
+    fi
+
+    stop_gateway || exit 1
+
+    mkdir -p "$(dirname "$ZED_BIN")" "$(dirname "$GW_BIN")" || exit 1
+    install -m 755 "$new_zed" "$ZED_BIN" || exit 1
+    install -m 755 "$new_gw" "$GW_BIN" || exit 1
+    if [[ -n "$new_ctl" && -d "$HOME/.local/bin" ]]; then
+      install -m 755 "$new_ctl" "$HOME/.local/bin/zedlink-ctl" || exit 1
+    fi
+  ) || return 1
+
+  printf '%s\n' "$latest" > "$VERSION_FILE" || return 1
   printf '%s %s\n' "$(date +%s)" "$latest" > "$UPDATE_CACHE_FILE" 2>/dev/null || true
 
   if ! $no_restart && $was_gw_active; then
-    start_gateway
+    start_gateway || return 1
   fi
 
   printf '\nUpdated ZedLink binaries to %s.\n' "$latest"
   printf '  Zed binary:  %s\n' "$ZED_BIN"
   printf '  Gateway bin: %s\n' "$GW_BIN"
-  if pgrep -f "$ZED_BIN" >/dev/null 2>&1; then
+  if pgrep -f "^${ZED_BIN}( |$)" >/dev/null 2>&1; then
     printf 'Patched Zed is still running the previous binary. Restart when ready:\n'
     printf '  zedlink-ctl restart-zed\n'
   fi
@@ -423,10 +450,9 @@ notify_update() {
   local force=false
   while (($#)); do
     case "$1" in
-      --force) force=true ;;
+      --force) force=true; shift ;;
       *) shift ;;
     esac
-    shift || true
   done
 
   local lock_file="$STATE_DIR/notify-update.lock"
@@ -500,8 +526,9 @@ notify_update() {
 }
 
 enable_update_notifications() {
-  local self_path
+  local self_path q_self
   self_path="$(readlink -f "$0")"
+  q_self="$(systemd_quote "$self_path")"
   cat > "$UPDATE_SERVICE_FILE" <<EOF
 [Unit]
 Description=ZedLink Desktop Update Check
@@ -509,7 +536,7 @@ After=network-online.target
 
 [Service]
 Type=oneshot
-ExecStart=/usr/bin/env bash $self_path notify-update
+ExecStart=/usr/bin/env bash $q_self notify-update
 EOF
   cat > "$UPDATE_TIMER_FILE" <<EOF
 [Unit]

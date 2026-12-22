@@ -834,18 +834,23 @@ index 1f0d595..de2049f 100644
      /// Opening slash-command autocomplete must emit
 diff --git a/crates/agent_ui/src/zedlink_probe.rs b/crates/agent_ui/src/zedlink_probe.rs
 new file mode 100644
-index 0000000..453def2
+index 0000000..67ffb2c
 --- /dev/null
 +++ b/crates/agent_ui/src/zedlink_probe.rs
-@@ -0,0 +1,7103 @@
+@@ -0,0 +1,7338 @@
 +use std::{
 +    cell::{Cell, RefCell},
 +    collections::{HashMap, HashSet, VecDeque},
 +    fs::{self, DirBuilder},
++    hash::Hash,
 +    io::{BufRead, BufReader, Read, Write},
 +    path::{Component, Path, PathBuf},
 +    rc::Rc,
-+    sync::mpsc,
++    sync::{
++        Arc,
++        atomic::{AtomicUsize, Ordering},
++        mpsc,
++    },
 +    time::{Duration, Instant},
 +};
 +#[cfg(unix)]
@@ -928,6 +933,119 @@ index 0000000..453def2
 +    response: mpsc::Sender<Value>,
 +}
 +
++struct BoundedMap<K, V> {
++    entries: HashMap<K, V>,
++    order: VecDeque<K>,
++    limit: usize,
++}
++
++impl<K: Eq + Hash + Clone, V> BoundedMap<K, V> {
++    fn new(limit: usize) -> Self {
++        Self {
++            entries: HashMap::new(),
++            order: VecDeque::new(),
++            limit: limit.max(1),
++        }
++    }
++
++    fn get<Q>(&self, key: &Q) -> Option<&V>
++    where
++        K: std::borrow::Borrow<Q>,
++        Q: Hash + Eq + ?Sized,
++    {
++        self.entries.get(key)
++    }
++
++    fn get_mut<Q>(&mut self, key: &Q) -> Option<&mut V>
++    where
++        K: std::borrow::Borrow<Q>,
++        Q: Hash + Eq + ?Sized,
++    {
++        self.entries.get_mut(key)
++    }
++
++    fn remove<Q>(&mut self, key: &Q) -> Option<V>
++    where
++        K: std::borrow::Borrow<Q>,
++        Q: Hash + Eq + ?Sized,
++    {
++        self.entries.remove(key)
++    }
++
++    fn insert(&mut self, key: K, value: V) -> Option<V> {
++        if self.entries.contains_key(&key) {
++            return self.entries.insert(key, value);
++        }
++        while self.entries.len() >= self.limit {
++            let Some(oldest) = self.order.pop_front() else {
++                break;
++            };
++            self.entries.remove(&oldest);
++        }
++        if self.order.len() > self.limit.saturating_mul(4) {
++            self.order.retain(|k| self.entries.contains_key(k));
++        }
++        self.order.push_back(key.clone());
++        self.entries.insert(key, value)
++    }
++}
++
++struct SettingUpdateGuard {
++    state: Rc<ProbeState>,
++    thread_id: String,
++}
++
++impl Drop for SettingUpdateGuard {
++    fn drop(&mut self) {
++        self.state.setting_updates.borrow_mut().remove(&self.thread_id);
++    }
++}
++
++struct ActiveImageJobGuard(Rc<Cell<usize>>);
++
++impl Drop for ActiveImageJobGuard {
++    fn drop(&mut self) {
++        self.0.set(self.0.get().saturating_sub(1));
++    }
++}
++
++struct ActiveWorkerGuard(Arc<AtomicUsize>);
++
++impl Drop for ActiveWorkerGuard {
++    fn drop(&mut self) {
++        self.0.fetch_sub(1, Ordering::AcqRel);
++    }
++}
++
++fn strip_verbatim_prefix(path: PathBuf) -> PathBuf {
++    #[cfg(windows)]
++    {
++        let raw = path.to_string_lossy();
++        if let Some(rest) = raw.strip_prefix(r"\\?\UNC\") {
++            return PathBuf::from(format!(r"\\{rest}"));
++        }
++        if let Some(rest) = raw.strip_prefix(r"\\?\") {
++            return PathBuf::from(rest);
++        }
++    }
++    path
++}
++
++fn canonical_path(path: &Path) -> Option<PathBuf> {
++    fs::canonicalize(path).ok().map(strip_verbatim_prefix)
++}
++
++fn canonical_dir_path(path: &Path) -> Option<PathBuf> {
++    canonical_path(path).filter(|canonical| canonical.is_dir())
++}
++
++fn join_unix_relative(root: &Path, relative: &str) -> PathBuf {
++    relative
++        .split('/')
++        .filter(|segment| !segment.is_empty())
++        .fold(root.to_path_buf(), |acc, segment| acc.join(segment))
++}
++
 +#[derive(Clone, Default)]
 +struct WorkspacePolicy {
 +    env_project_root: Option<PathBuf>,
@@ -938,6 +1056,7 @@ index 0000000..453def2
 +
 +impl WorkspacePolicy {
 +    fn from_env(project_root: PathBuf) -> Self {
++        let project_root = strip_verbatim_prefix(project_root);
 +        Self {
 +            env_project_root: Some(project_root.clone()),
 +            default_project_root: Some(project_root),
@@ -964,8 +1083,7 @@ index 0000000..453def2
 +            if !path.is_absolute() {
 +                return None;
 +            }
-+            let canonical = fs::canonicalize(path).ok()?;
-+            canonical.is_dir().then_some(canonical)
++            canonical_dir_path(&path)
 +        };
 +        let default_project_root = settings.project_root.as_deref().and_then(canonical_dir);
 +        let mut allowed_project_roots = settings
@@ -991,39 +1109,32 @@ index 0000000..453def2
 +            || !self.allowed_project_roots.is_empty()
 +    }
 +
-+    fn allows_worktree_path(&self, path: &Path) -> bool {
-+        let check = |candidate: &Path| {
-+            if let Some(env_root) = self.env_project_root.as_deref() {
-+                return candidate == env_root;
-+            }
-+            if self.allow_all_workspaces {
-+                return candidate.is_absolute();
-+            }
-+            if self
-+                .default_project_root
-+                .as_deref()
-+                .is_some_and(|root| candidate == root)
-+            {
-+                return true;
-+            }
-+            self.allowed_project_roots
-+                .iter()
-+                .any(|root| candidate == root || candidate.starts_with(root))
-+        };
-+        if check(path) {
++    fn allows_canonical(&self, canonical: &Path) -> bool {
++        if let Some(env_root) = self.env_project_root.as_deref() {
++            return canonical == env_root;
++        }
++        if self.allow_all_workspaces {
++            return canonical.is_absolute();
++        }
++        if self
++            .default_project_root
++            .as_deref()
++            .is_some_and(|root| canonical == root)
++        {
 +            return true;
 +        }
-+        fs::canonicalize(path).is_ok_and(|canonical| check(&canonical))
++        self.allowed_project_roots
++            .iter()
++            .any(|root| canonical == root || canonical.starts_with(root))
++    }
++
++    fn allows_worktree_path(&self, path: &Path) -> bool {
++        canonical_dir_path(path).is_some_and(|canonical| self.allows_canonical(&canonical))
 +    }
 +
 +    fn canonical_worktree_root(&self, path: &Path) -> Option<PathBuf> {
-+        if !self.allows_worktree_path(path) {
-+            return None;
-+        }
-+        fs::canonicalize(path)
-+            .ok()
-+            .filter(|canonical| canonical.is_dir())
-+            .or_else(|| path.is_dir().then(|| path.to_path_buf()))
++        let canonical = canonical_dir_path(path)?;
++        self.allows_canonical(&canonical).then_some(canonical)
 +    }
 +}
 +
@@ -1032,21 +1143,23 @@ index 0000000..453def2
 +    permissions: Cell<ProbePermissions>,
 +    instance_id: String,
 +    epoch: String,
-+    submissions: RefCell<HashMap<String, SubmissionRecord>>,
-+    creations: RefCell<HashMap<String, CreationRecord>>,
-+    history_opens: RefCell<HashMap<String, HistoryOpenRecord>>,
++    submissions: RefCell<BoundedMap<String, SubmissionRecord>>,
++    creations: RefCell<BoundedMap<String, CreationRecord>>,
++    history_opens: RefCell<BoundedMap<String, HistoryOpenRecord>>,
++    pending_subscriptions: RefCell<HashMap<String, Subscription>>,
 +    setting_updates: RefCell<HashSet<String>>,
++    active_image_jobs: Rc<Cell<usize>>,
 +    exposed_threads: RefCell<HashSet<String>>,
 +    unexposed_threads: RefCell<HashSet<String>>,
 +    subscriptions: RefCell<HashMap<String, Subscription>>,
 +    events: RefCell<HashMap<String, ThreadEvents>>,
 +    diffs: RefCell<HashMap<String, DiffRecord>>,
-+    searches: RefCell<HashMap<String, SearchRecord>>,
-+    change_operations: RefCell<HashMap<String, ChangeOperationRecord>>,
-+    terminal_operations: RefCell<HashMap<String, String>>,
-+    terminal_creations: RefCell<HashMap<String, (String, Value)>>,
-+    clipboard_operations: RefCell<HashMap<String, String>>,
-+    resolved_elicitations: RefCell<HashMap<String, Value>>,
++    searches: RefCell<BoundedMap<String, SearchRecord>>,
++    change_operations: RefCell<BoundedMap<String, ChangeOperationRecord>>,
++    terminal_operations: RefCell<BoundedMap<String, String>>,
++    terminal_creations: RefCell<BoundedMap<String, (String, Value)>>,
++    clipboard_operations: RefCell<BoundedMap<String, String>>,
++    resolved_elicitations: RefCell<BoundedMap<String, Value>>,
 +    draft_subscriptions: RefCell<HashMap<String, Subscription>>,
 +    draft_revisions: RefCell<HashMap<String, u64>>,
 +    draft_debounce_tasks: RefCell<HashMap<String, Task<()>>>,
@@ -1198,15 +1311,14 @@ index 0000000..453def2
 +            ]);
 +        }
 +        if self.approval_decisions {
-+            capabilities.push("approval.respond");
-+        }
-+        if self.agent_settings {
-+            capabilities.push("thread.settings.update");
 +            capabilities.extend([
++                "approval.respond",
 +                "elicitation.respond",
-+                "thread.queue.clear",
 +                "thread.edit_review.respond",
 +            ]);
++        }
++        if self.agent_settings {
++            capabilities.extend(["thread.settings.update", "thread.queue.clear"]);
 +        }
 +        if self.terminal_read {
 +            capabilities.extend(["terminal.list", "terminal.snapshot"]);
@@ -1244,7 +1356,14 @@ index 0000000..453def2
 +            | "thread.unexpose" => self.session_creation,
 +            "thread.rewind_image" | "thread.rewind" => self.attachments,
 +            "thread.send"
-+                if params.get("context_paths").is_some() || params.get("uploads").is_some() =>
++                if params
++                    .get("context_paths")
++                    .and_then(Value::as_array)
++                    .is_some_and(|items| !items.is_empty())
++                    || params
++                        .get("uploads")
++                        .and_then(Value::as_array)
++                        .is_some_and(|items| !items.is_empty()) =>
 +            {
 +                self.attachments
 +            }
@@ -1312,6 +1431,7 @@ index 0000000..453def2
 +struct HistoryOpenRecord {
 +    history_id: String,
 +    thread_id: Option<String>,
++    failed: bool,
 +}
 +
 +enum DiffRecord {
@@ -1371,15 +1491,9 @@ index 0000000..453def2
 +        let policy = if !raw_root.is_absolute() {
 +            Err(anyhow!("project root must be absolute"))
 +        } else {
-+            fs::canonicalize(raw_root)
++            canonical_dir_path(&raw_root)
 +                .context("project root unavailable")
-+                .and_then(|root| {
-+                    if root.is_dir() {
-+                        Ok(WorkspacePolicy::from_env(root))
-+                    } else {
-+                        Err(anyhow!("project root is not a directory"))
-+                    }
-+                })
++                .map(WorkspacePolicy::from_env)
 +        };
 +        Some((dir, policy))
 +    };
@@ -1416,21 +1530,23 @@ index 0000000..453def2
 +                permissions: Cell::new(permissions),
 +                instance_id: uuid::Uuid::new_v4().to_string(),
 +                epoch: uuid::Uuid::new_v4().to_string(),
-+                submissions: RefCell::new(HashMap::new()),
-+                creations: RefCell::new(HashMap::new()),
-+                history_opens: RefCell::new(HashMap::new()),
++                submissions: RefCell::new(BoundedMap::new(256)),
++                creations: RefCell::new(BoundedMap::new(64)),
++                history_opens: RefCell::new(BoundedMap::new(64)),
++                pending_subscriptions: RefCell::new(HashMap::new()),
 +                setting_updates: RefCell::new(HashSet::new()),
++                active_image_jobs: Rc::new(Cell::new(0)),
 +                exposed_threads: RefCell::new(HashSet::new()),
 +                unexposed_threads: RefCell::new(HashSet::new()),
 +                subscriptions: RefCell::new(HashMap::new()),
 +                events: RefCell::new(HashMap::new()),
 +                diffs: RefCell::new(HashMap::new()),
-+                searches: RefCell::new(HashMap::new()),
-+                change_operations: RefCell::new(HashMap::new()),
-+                terminal_operations: RefCell::new(HashMap::new()),
-+                terminal_creations: RefCell::new(HashMap::new()),
-+                clipboard_operations: RefCell::new(HashMap::new()),
-+                resolved_elicitations: RefCell::new(HashMap::new()),
++                searches: RefCell::new(BoundedMap::new(32)),
++                change_operations: RefCell::new(BoundedMap::new(128)),
++                terminal_operations: RefCell::new(BoundedMap::new(256)),
++                terminal_creations: RefCell::new(BoundedMap::new(256)),
++                clipboard_operations: RefCell::new(BoundedMap::new(256)),
++                resolved_elicitations: RefCell::new(BoundedMap::new(256)),
 +                draft_subscriptions: RefCell::new(HashMap::new()),
 +                draft_revisions: RefCell::new(HashMap::new()),
 +                draft_debounce_tasks: RefCell::new(HashMap::new()),
@@ -1498,34 +1614,49 @@ index 0000000..453def2
 +                command.request.method.as_str(),
 +                "thread.image" | "project.image"
 +            ) {
-+                let request = &command.request;
++                let request = command.request;
++                let response_tx = command.response;
 +                let source = cx.update(|cx| {
 +                    auto_expose_loaded_threads(&state, cx);
-+                    image_source(request, &state, cx)
++                    image_source(&request, &state, cx)
 +                });
-+                let result = match source {
-+                    Err(code) => error(&request.request_id, code),
-+                    Ok(source) => {
-+                        let thumbnail = request.params["thumbnail"].as_bool().unwrap_or(false);
-+                        let (source, encoded) = cx
-+                            .background_executor()
-+                            .spawn(async move {
-+                                let result = encode_image(&source, thumbnail);
-+                                (source, result)
-+                            })
-+                            .await;
-+                        // Exposure, file permissions or the transcript can change during decoding.
-+                        match cx.update(|cx| image_source(request, &state, cx)) {
-+                            Ok(current) if current == source => match encoded {
-+                                Ok(data) => success(&request.request_id, data),
-+                                Err(code) => error(&request.request_id, code),
-+                            },
-+                            _ => error(&request.request_id, "RESYNC_REQUIRED"),
-+                        }
++                match source {
++                    Err(code) => {
++                        let _ = response_tx.send(error(&request.request_id, code));
 +                    }
-+                };
-+                if command.response.send(result).is_err() {
-+                    log::debug!("ZedLink image request expired");
++                    Ok(source) => {
++                        let active = state.active_image_jobs.get();
++                        if active >= 4 {
++                            let _ = response_tx.send(error(&request.request_id, "RATE_LIMITED"));
++                            continue;
++                        }
++                        state.active_image_jobs.set(active + 1);
++                        let job_guard = ActiveImageJobGuard(state.active_image_jobs.clone());
++                        let state = state.clone();
++                        let thumbnail = request.params["thumbnail"].as_bool().unwrap_or(false);
++                        cx.spawn(async move |cx| {
++                            let _job_guard = job_guard;
++                            let (source, encoded) = cx
++                                .background_executor()
++                                .spawn(async move {
++                                    let result = encode_image(&source, thumbnail);
++                                    (source, result)
++                                })
++                                .await;
++                            // Exposure, file permissions or the transcript can change during decoding.
++                            let result = match cx.update(|cx| image_source(&request, &state, cx)) {
++                                Ok(current) if current == source => match encoded {
++                                    Ok(data) => success(&request.request_id, data),
++                                    Err(code) => error(&request.request_id, code),
++                                },
++                                _ => error(&request.request_id, "RESYNC_REQUIRED"),
++                            };
++                            if response_tx.send(result).is_err() {
++                                log::debug!("ZedLink image request expired");
++                            }
++                        })
++                        .detach();
++                    }
 +                }
 +                continue;
 +            }
@@ -1552,6 +1683,7 @@ index 0000000..453def2
 +        state.draft_debounce_tasks.borrow_mut().remove(&id);
 +        state.draft_revisions.borrow_mut().remove(&id);
 +        state.last_remote_draft.borrow_mut().remove(&id);
++        state.setting_updates.borrow_mut().remove(&id);
 +        state.unexposed_threads.borrow_mut().insert(id);
 +        Some(false)
 +    } else {
@@ -1999,7 +2131,7 @@ index 0000000..453def2
 +        let path = request.params["path"].as_str().ok_or("INVALID_REQUEST")?;
 +        let (_, project_root) = exposed_worktree(request, state, cx)?;
 +        let absolute = safe_project_entry(path, request, state, cx)?;
-+        if absolute != project_root.join(path) {
++        if absolute != join_unix_relative(&project_root, path) {
 +            return Err("FILE_UNAVAILABLE");
 +        }
 +        return Ok(ImageSource::Project(absolute));
@@ -2506,7 +2638,26 @@ index 0000000..453def2
 +    {
 +        if let Ok(raw) = fs::read_to_string(&socket) {
 +            if let Ok(existing) = serde_json::from_str::<WindowsProbeDescriptor>(&raw) {
-+                if TcpStream::connect(("127.0.0.1", existing.port)).is_ok() {
++                let addr = std::net::SocketAddr::from(([127, 0, 0, 1], existing.port));
++                let alive = TcpStream::connect_timeout(&addr, Duration::from_millis(400))
++                    .ok()
++                    .is_some_and(|mut stream| {
++                        let _ = stream.set_read_timeout(Some(Duration::from_millis(400)));
++                        let _ = stream.set_write_timeout(Some(Duration::from_millis(400)));
++                        let ping = format!(
++                            "{}\n{{\"version\":1,\"request_id\":\"liveness\",\"method\":\"instance.info\",\"params\":{{}}}}\n",
++                            existing.token
++                        );
++                        if stream.write_all(ping.as_bytes()).is_err() {
++                            return false;
++                        }
++                        let mut line = String::new();
++                        BufReader::new(stream).read_line(&mut line).is_ok()
++                            && serde_json::from_str::<Value>(&line)
++                                .ok()
++                                .is_some_and(|v| v.get("version").and_then(Value::as_u64) == Some(1))
++                    });
++                if alive {
 +                    return Err(anyhow!("probe listener is already active"));
 +                }
 +            }
@@ -2539,6 +2690,8 @@ index 0000000..453def2
 +    std::thread::Builder::new()
 +        .name("zedlink-probe".into())
 +        .spawn(move || {
++            let active_workers = Arc::new(AtomicUsize::new(0));
++            const MAX_WORKERS: usize = 16;
 +            #[cfg(unix)]
 +            {
 +                for incoming in listener.listener.incoming() {
@@ -2546,19 +2699,51 @@ index 0000000..453def2
 +                        log::warn!("ZedLink local probe listener stopped");
 +                        break;
 +                    };
-+                    if handle_stream(stream, &sender).is_err() {
++                    if active_workers.load(Ordering::Acquire) < MAX_WORKERS {
++                        active_workers.fetch_add(1, Ordering::AcqRel);
++                        let guard = ActiveWorkerGuard(active_workers.clone());
++                        let sender = sender.clone();
++                        let spawned = std::thread::Builder::new()
++                            .name("zedlink-probe-req".into())
++                            .spawn(move || {
++                                let _guard = guard;
++                                if handle_stream(stream, &sender).is_err() {
++                                    log::debug!("ZedLink local probe request failed");
++                                }
++                            });
++                        if spawned.is_err() {
++                            log::debug!("ZedLink local probe worker spawn failed");
++                        }
++                    } else if handle_stream(stream, &sender).is_err() {
 +                        log::debug!("ZedLink local probe request failed");
 +                    }
 +                }
 +            }
 +            #[cfg(windows)]
 +            {
++                let token = Arc::new(listener.token);
 +                for incoming in listener.listener.incoming() {
 +                    let Ok(stream) = incoming else {
 +                        log::warn!("ZedLink local probe listener stopped");
 +                        break;
 +                    };
-+                    if handle_windows_stream(stream, &listener.token, &sender).is_err() {
++                    if active_workers.load(Ordering::Acquire) < MAX_WORKERS {
++                        active_workers.fetch_add(1, Ordering::AcqRel);
++                        let guard = ActiveWorkerGuard(active_workers.clone());
++                        let sender = sender.clone();
++                        let token = token.clone();
++                        let spawned = std::thread::Builder::new()
++                            .name("zedlink-probe-req".into())
++                            .spawn(move || {
++                                let _guard = guard;
++                                if handle_windows_stream(stream, &token, &sender).is_err() {
++                                    log::debug!("ZedLink local probe request failed");
++                                }
++                            });
++                        if spawned.is_err() {
++                            log::debug!("ZedLink local probe worker spawn failed");
++                        }
++                    } else if handle_windows_stream(stream, &token, &sender).is_err() {
 +                        log::debug!("ZedLink local probe request failed");
 +                    }
 +                }
@@ -3231,9 +3416,6 @@ index 0000000..453def2
 +            }
 +            return creation_result(&request.request_id, previous);
 +        }
-+        if creations.len() >= 64 {
-+            return error(&request.request_id, "RATE_LIMITED");
-+        }
 +    }
 +
 +    let allowed_panels = loaded_project_workspaces(state, cx)
@@ -3250,7 +3432,7 @@ index 0000000..453def2
 +    let default_root = state.workspace_policy.borrow().default_project_root.clone();
 +    let requested_canonical = requested_project_root
 +        .as_deref()
-+        .and_then(|root| fs::canonicalize(root).ok());
++        .and_then(|root| canonical_dir_path(Path::new(root)));
 +    let selected = if let Some(ref target_ws) = requested_workspace_id {
 +        allowed_panels
 +            .into_iter()
@@ -3326,13 +3508,17 @@ index 0000000..453def2
 +        finish_thread_creation(&request.request_id, &probe_state, &thread, cx);
 +    } else {
 +        let request_id = request.request_id.clone();
-+        cx.observe(&conversation, move |conversation, cx| {
++        let sub_key = format!("create:{request_id}");
++        let subscription = cx.observe(&conversation, move |conversation, cx| {
 +            let Some(thread) = conversation.read(cx).root_thread(cx) else {
 +                return;
 +            };
 +            finish_thread_creation(&request_id, &probe_state, &thread, cx);
-+        })
-+        .detach();
++        });
++        state
++            .pending_subscriptions
++            .borrow_mut()
++            .insert(sub_key, subscription);
 +    }
 +
 +    let creations = state.creations.borrow();
@@ -3421,7 +3607,7 @@ index 0000000..453def2
 +        {
 +            return Some(found);
 +        }
-+        if let Ok(canonical) = fs::canonicalize(path) {
++        if let Some(canonical) = canonical_dir_path(path) {
 +            if let Some(found) = open_workspaces
 +                .iter()
 +                .find(|(_, root, _, _)| root.as_path() == canonical.as_path())
@@ -3599,9 +3785,6 @@ index 0000000..453def2
 +            }
 +            return history_open_result(&request.request_id, previous);
 +        }
-+        if opens.len() >= 64 {
-+            return error(&request.request_id, "RATE_LIMITED");
-+        }
 +    }
 +
 +    let Some(meta) = ThreadMetadataStore::try_global(cx)
@@ -3626,6 +3809,7 @@ index 0000000..453def2
 +                HistoryOpenRecord {
 +                    history_id: history_id.to_string(),
 +                    thread_id: Some(expected_sid.clone()),
++                    failed: false,
 +                },
 +            );
 +            return success(
@@ -3687,15 +3871,17 @@ index 0000000..453def2
 +            HistoryOpenRecord {
 +                history_id: history_id.to_string(),
 +                thread_id: None,
++                failed: false,
 +            },
 +        );
 +        observe_history_conversation(request.request_id.clone(), state.clone(), conversation, cx);
 +    } else {
 +        let policy = state.workspace_policy.borrow().clone();
-+        if !folder_paths
-+            .paths()
-+            .iter()
-+            .any(|path| policy.canonical_worktree_root(path).is_some())
++        if folder_paths.paths().is_empty()
++            || !folder_paths
++                .paths()
++                .iter()
++                .all(|path| policy.canonical_worktree_root(path).is_some())
 +        {
 +            return error(&request.request_id, "THREAD_NOT_EXPOSED");
 +        }
@@ -3715,6 +3901,7 @@ index 0000000..453def2
 +            HistoryOpenRecord {
 +                history_id: history_id.to_string(),
 +                thread_id: None,
++                failed: false,
 +            },
 +        );
 +        let request_id = request.request_id.clone();
@@ -3732,6 +3919,7 @@ index 0000000..453def2
 +            window
 +                .spawn(cx, async move |cx| {
 +                    let Ok(workspace) = open_task.await else {
++                        let _ = cx.update(|_, _| mark_history_open_failed(&probe_state, &request_id));
 +                        return;
 +                    };
 +                    let existing_panel = workspace
@@ -3741,6 +3929,7 @@ index 0000000..453def2
 +                    } else {
 +                        let Ok(loaded) = AgentPanel::load(workspace.downgrade(), cx.clone()).await
 +                        else {
++                            let _ = cx.update(|_, _| mark_history_open_failed(&probe_state, &request_id));
 +                            return;
 +                        };
 +                        let Ok(panel) = workspace.update_in(cx, |workspace, window, cx| {
@@ -3749,6 +3938,7 @@ index 0000000..453def2
 +                                loaded.clone()
 +                            })
 +                        }) else {
++                            let _ = cx.update(|_, _| mark_history_open_failed(&probe_state, &request_id));
 +                            return;
 +                        };
 +                        panel
@@ -3768,6 +3958,7 @@ index 0000000..453def2
 +                            .conversation_view_for_id(&parsed_thread_id, cx)
 +                            .cloned()
 +                    }) else {
++                        let _ = cx.update(|_, _| mark_history_open_failed(&probe_state, &request_id));
 +                        return;
 +                    };
 +                    let _ = cx.update(|_window, cx| {
@@ -3791,6 +3982,18 @@ index 0000000..453def2
 +    )
 +}
 +
++fn mark_history_open_failed(state: &ProbeState, request_id: &str) {
++    if let Some(record) = state.history_opens.borrow_mut().get_mut(request_id) {
++        if record.thread_id.is_none() {
++            record.failed = true;
++        }
++    }
++    state
++        .pending_subscriptions
++        .borrow_mut()
++        .remove(&format!("history:{request_id}"));
++}
++
 +fn observe_history_conversation(
 +    request_id: String,
 +    state: Rc<ProbeState>,
@@ -3800,13 +4003,18 @@ index 0000000..453def2
 +    if let Some(thread) = conversation.read(cx).root_thread(cx) {
 +        finish_history_open(&request_id, &state, &thread, cx);
 +    } else {
-+        cx.observe(&conversation, move |conversation, cx| {
++        let sub_key = format!("history:{request_id}");
++        let observe_state = state.clone();
++        let subscription = cx.observe(&conversation, move |conversation, cx| {
 +            let Some(thread) = conversation.read(cx).root_thread(cx) else {
 +                return;
 +            };
-+            finish_history_open(&request_id, &state, &thread, cx);
-+        })
-+        .detach();
++            finish_history_open(&request_id, &observe_state, &thread, cx);
++        });
++        state
++            .pending_subscriptions
++            .borrow_mut()
++            .insert(sub_key, subscription);
 +    }
 +}
 +
@@ -3816,26 +4024,38 @@ index 0000000..453def2
 +    thread: &Entity<AcpThread>,
 +    cx: &mut App,
 +) {
-+    if !thread_belongs_to_allowed_workspace(thread, state, cx) {
-+        return;
-+    }
-+    let thread_id = thread.read(cx).session_id().to_string();
 +    let should_expose = state
 +        .history_opens
 +        .borrow()
 +        .get(request_id)
-+        .is_some_and(|record| record.thread_id.is_none());
++        .is_some_and(|record| record.thread_id.is_none() && !record.failed);
 +    if !should_expose {
++        state
++            .pending_subscriptions
++            .borrow_mut()
++            .remove(&format!("history:{request_id}"));
 +        return;
 +    }
++    if !thread_belongs_to_allowed_workspace(thread, state, cx) {
++        mark_history_open_failed(state, request_id);
++        return;
++    }
++    let thread_id = thread.read(cx).session_id().to_string();
 +    state.unexposed_threads.borrow_mut().remove(&thread_id);
 +    expose_thread(state, thread, cx);
 +    if let Some(record) = state.history_opens.borrow_mut().get_mut(request_id) {
 +        record.thread_id = Some(thread_id);
 +    }
++    state
++        .pending_subscriptions
++        .borrow_mut()
++        .remove(&format!("history:{request_id}"));
 +}
 +
 +fn history_open_result(request_id: &str, record: &HistoryOpenRecord) -> Value {
++    if record.failed {
++        return error(request_id, "INSTANCE_UNAVAILABLE");
++    }
 +    match record.thread_id.as_deref() {
 +        Some(thread_id) => success(
 +            request_id,
@@ -3906,6 +4126,7 @@ index 0000000..453def2
 +        .borrow_mut()
 +        .insert(thread_id.to_string());
 +    state.subscriptions.borrow_mut().remove(thread_id);
++    state.setting_updates.borrow_mut().remove(thread_id);
 +    state.draft_subscriptions.borrow_mut().remove(thread_id);
 +    state.draft_debounce_tasks.borrow_mut().remove(thread_id);
 +    state.draft_revisions.borrow_mut().remove(thread_id);
@@ -3923,21 +4144,29 @@ index 0000000..453def2
 +    thread: &Entity<AcpThread>,
 +    cx: &mut App,
 +) {
++    let (should_expose, title) = {
++        let creation = state.creations.borrow();
++        let Some(record) = creation.get(request_id) else {
++            state
++                .pending_subscriptions
++                .borrow_mut()
++                .remove(&format!("create:{request_id}"));
++            return;
++        };
++        (record.thread_id.is_none(), record.title.clone())
++    };
++    if !should_expose {
++        state
++            .pending_subscriptions
++            .borrow_mut()
++            .remove(&format!("create:{request_id}"));
++        return;
++    }
 +    if !thread_belongs_to_allowed_workspace(thread, state, cx) {
 +        return;
 +    }
 +    let thread_id = thread.read(cx).session_id().to_string();
 +    state.unexposed_threads.borrow_mut().remove(&thread_id);
-+    let creation = state.creations.borrow();
-+    let Some(record) = creation.get(request_id) else {
-+        return;
-+    };
-+    let should_expose = record.thread_id.is_none();
-+    let title = record.title.clone();
-+    drop(creation);
-+    if !should_expose {
-+        return;
-+    }
 +    if let Some(title) = title {
 +        thread
 +            .update(cx, |thread, cx| thread.set_title(title.into(), cx))
@@ -3947,6 +4176,10 @@ index 0000000..453def2
 +    if let Some(record) = state.creations.borrow_mut().get_mut(request_id) {
 +        record.thread_id = Some(thread_id);
 +    }
++    state
++        .pending_subscriptions
++        .borrow_mut()
++        .remove(&format!("create:{request_id}"));
 +}
 +
 +fn creation_result(request_id: &str, record: &CreationRecord) -> Value {
@@ -4490,9 +4723,6 @@ index 0000000..453def2
 +        }
 +        return change_operation_result(&request.request_id, &operation.state);
 +    }
-+    if state.change_operations.borrow().len() >= 128 {
-+        return error(&request.request_id, "RATE_LIMITED");
-+    }
 +    if thread.read(cx).status() != ThreadStatus::Idle {
 +        return error(&request.request_id, "THREAD_BUSY");
 +    }
@@ -4582,9 +4812,6 @@ index 0000000..453def2
 +            return error(&request.request_id, "REQUEST_CONFLICT");
 +        }
 +        return change_operation_result(&request.request_id, &operation.state);
-+    }
-+    if state.change_operations.borrow().len() >= 128 {
-+        return error(&request.request_id, "RATE_LIMITED");
 +    }
 +    if thread.read(cx).status() != ThreadStatus::Idle {
 +        return error(&request.request_id, "THREAD_BUSY");
@@ -4974,22 +5201,39 @@ index 0000000..453def2
 +            let response_tx = response_tx.clone();
 +            let state = state.clone();
 +            state.setting_updates.borrow_mut().insert(thread_id.clone());
++            let guard = SettingUpdateGuard {
++                state: state.clone(),
++                thread_id: thread_id.clone(),
++            };
 +            cx.spawn(async move |cx| {
++                let _guard = guard;
 +                for (config_id, value) in validated {
 +                    let task = cx.update(|cx| provider.set_config_option(config_id, value, cx));
-+                    if task.await.is_err() {
-+                        cx.update(|_| {
-+                            state.setting_updates.borrow_mut().remove(&thread_id);
-+                        });
-+                        let _ = response_tx.send(error(&request_id, "UNSUPPORTED_CAPABILITY"));
++                    let timer = cx.background_executor().timer(Duration::from_secs(15));
++                    let result = match futures::future::select(
++                        std::pin::pin!(task),
++                        std::pin::pin!(timer),
++                    )
++                    .await
++                    {
++                        futures::future::Either::Left((Ok(_), _)) => Ok(()),
++                        futures::future::Either::Left((Err(_), _)) => Err("UNSUPPORTED_CAPABILITY"),
++                        futures::future::Either::Right(_) => Err("INSTANCE_UNAVAILABLE"),
++                    };
++                    if let Err(code) = result {
++                        let _ = response_tx.send(error(&request_id, code));
 +                        return;
 +                    }
 +                }
-+                let payload = cx.update(|cx| {
-+                    state.setting_updates.borrow_mut().remove(&thread_id);
-+                    thread_settings_value(&thread_id, &thread, &view, None, cx)
++                let response = cx.update(|cx| {
++                    if !state.exposed_threads.borrow().contains(&thread_id) {
++                        return error(&request_id, "THREAD_NOT_EXPOSED");
++                    }
++                    let payload = thread_settings_value(&thread_id, &thread, &view, None, cx);
++                    success(&request_id, payload)
 +                });
-+                let _ = response_tx.send(success(&request_id, payload));
++                drop(_guard);
++                let _ = response_tx.send(response);
 +            })
 +            .detach();
 +            return None;
@@ -5017,20 +5261,37 @@ index 0000000..453def2
 +            let response_tx = response_tx.clone();
 +            let state = state.clone();
 +            state.setting_updates.borrow_mut().insert(thread_id.clone());
++            let guard = SettingUpdateGuard {
++                state: state.clone(),
++                thread_id: thread_id.clone(),
++            };
 +            cx.spawn(async move |cx| {
++                let _guard = guard;
 +                let task = cx.update(|cx| modes.set_mode(matched.value, cx));
-+                if task.await.is_err() {
-+                    cx.update(|_| {
-+                        state.setting_updates.borrow_mut().remove(&thread_id);
-+                    });
-+                    let _ = response_tx.send(error(&request_id, "UNSUPPORTED_CAPABILITY"));
++                let timer = cx.background_executor().timer(Duration::from_secs(15));
++                let result = match futures::future::select(
++                    std::pin::pin!(task),
++                    std::pin::pin!(timer),
++                )
++                .await
++                {
++                    futures::future::Either::Left((Ok(_), _)) => Ok(()),
++                    futures::future::Either::Left((Err(_), _)) => Err("UNSUPPORTED_CAPABILITY"),
++                    futures::future::Either::Right(_) => Err("INSTANCE_UNAVAILABLE"),
++                };
++                if let Err(code) = result {
++                    let _ = response_tx.send(error(&request_id, code));
 +                    return;
 +                }
-+                let payload = cx.update(|cx| {
-+                    state.setting_updates.borrow_mut().remove(&thread_id);
-+                    thread_settings_value(&thread_id, &thread, &view, None, cx)
++                let response = cx.update(|cx| {
++                    if !state.exposed_threads.borrow().contains(&thread_id) {
++                        return error(&request_id, "THREAD_NOT_EXPOSED");
++                    }
++                    let payload = thread_settings_value(&thread_id, &thread, &view, None, cx);
++                    success(&request_id, payload)
 +                });
-+                let _ = response_tx.send(success(&request_id, payload));
++                drop(_guard);
++                let _ = response_tx.send(response);
 +            })
 +            .detach();
 +            return None;
@@ -5403,9 +5664,6 @@ index 0000000..453def2
 +    }
 +    if let Some(action_name) = action {
 +        let mut resolved = state.resolved_elicitations.borrow_mut();
-+        if resolved.len() >= 128 {
-+            resolved.clear();
-+        }
 +        resolved.insert(
 +            elicitation_id.to_string(),
 +            json!({
@@ -5595,9 +5853,6 @@ index 0000000..453def2
 +        }
 +        return change_operation_result(&request.request_id, &operation.state);
 +    }
-+    if state.change_operations.borrow().len() >= 128 {
-+        return error(&request.request_id, "RATE_LIMITED");
-+    }
 +    let Some(expected_sequence) = request
 +        .params
 +        .get("expected_last_sequence")
@@ -5653,9 +5908,12 @@ index 0000000..453def2
 +        })
 +        .detach();
 +    }
++    let ops = state.change_operations.borrow();
 +    change_operation_result(
 +        &request.request_id,
-+        &state.change_operations.borrow()[&request.request_id].state,
++        &ops.get(&request.request_id)
++            .expect("change operation record inserted")
++            .state,
 +    )
 +}
 +
@@ -5756,7 +6014,7 @@ index 0000000..453def2
 +        return Err("FILE_UNAVAILABLE");
 +    }
 +    let candidate =
-+        fs::canonicalize(project_root.join(relative)).map_err(|_| "FILE_UNAVAILABLE")?;
++        canonical_path(&join_unix_relative(&project_root, path)).ok_or("FILE_UNAVAILABLE")?;
 +    if !candidate.starts_with(&project_root) || !candidate.is_file() {
 +        return Err("FILE_UNAVAILABLE");
 +    }
@@ -5792,9 +6050,9 @@ index 0000000..453def2
 +                    && !entry.is_fifo
 +                    && !entry.is_ignored
 +            });
-+            let absolute = fs::canonicalize(project_root.join(path));
++            let absolute = canonical_path(&join_unix_relative(&project_root, path));
 +            if !allowed
-+                || !absolute.is_ok_and(|path| path.starts_with(&project_root) && path.is_dir())
++                || !absolute.is_some_and(|path| path.starts_with(&project_root) && path.is_dir())
 +            {
 +                return error(&request.request_id, "FILE_UNAVAILABLE");
 +            }
@@ -5904,7 +6162,7 @@ index 0000000..453def2
 +            truncated = true;
 +            break;
 +        }
-+        let Ok(absolute) = fs::canonicalize(project_root.join(&path)) else {
++        let Some(absolute) = canonical_path(&join_unix_relative(&project_root, &path)) else {
 +            continue;
 +        };
 +        if !absolute.starts_with(&project_root) || !absolute.is_file() {
@@ -5925,6 +6183,9 @@ index 0000000..453def2
 +        }
 +        if bytes.len() > limit {
 +            bytes.truncate(limit);
++            while std::str::from_utf8(&bytes).is_err() && !bytes.is_empty() {
++                bytes.pop();
++            }
 +            truncated = true;
 +        }
 +        scanned_bytes = scanned_bytes.saturating_add(bytes.len());
@@ -6001,9 +6262,6 @@ index 0000000..453def2
 +                json!({"outcome": "ready", "matches": matches, "truncated": truncated, "provisional": false}),
 +            ),
 +        };
-+    }
-+    if state.searches.borrow().len() >= 32 {
-+        return error(&request.request_id, "RATE_LIMITED");
 +    }
 +    let mut paths = worktree
 +        .read(cx)
@@ -6103,8 +6361,7 @@ index 0000000..453def2
 +        .cached_status()
 +        .filter(|entry| !entry.status.is_ignored())
 +        .filter(|entry| {
-+            repository
-+                .repo_path_to_abs_path(&entry.repo_path)
++            strip_verbatim_prefix(repository.repo_path_to_abs_path(&entry.repo_path))
 +                .starts_with(&thread_project_root)
 +        })
 +        .map(|entry| {
@@ -6255,9 +6512,6 @@ index 0000000..453def2
 +        }
 +        return change_operation_result(&request.request_id, &operation.state);
 +    }
-+    if state.change_operations.borrow().len() >= 128 {
-+        return error(&request.request_id, "RATE_LIMITED");
-+    }
 +    let Some(expected_revision) = request.params.get("revision").and_then(Value::as_str) else {
 +        return error(&request.request_id, "INVALID_REQUEST");
 +    };
@@ -6301,8 +6555,7 @@ index 0000000..453def2
 +            else {
 +                return error(&request.request_id, "STALE_REVISION");
 +            };
-+            if !repository
-+                .repo_path_to_abs_path(&entry.repo_path)
++            if !strip_verbatim_prefix(repository.repo_path_to_abs_path(&entry.repo_path))
 +                .starts_with(&thread_project_root)
 +                || (stage && entry.status.staging() == StageStatus::Staged)
 +                || (!stage && entry.status.staging() == StageStatus::Unstaged)
@@ -6534,9 +6787,6 @@ index 0000000..453def2
 +    }
 +    if state.setting_updates.borrow().contains(thread_id) {
 +        return error(&request.request_id, "THREAD_BUSY");
-+    }
-+    if submissions.len() >= 256 {
-+        return error(&request.request_id, "RATE_LIMITED");
 +    }
 +    drop(submissions);
 +
@@ -6860,9 +7110,6 @@ index 0000000..453def2
 +            error(&request.request_id, "REQUEST_ID_CONFLICT")
 +        };
 +    }
-+    if state.terminal_creations.borrow().len() >= 256 {
-+        return error(&request.request_id, "RATE_LIMITED");
-+    }
 +    let thread_project_id = thread.read(cx).project().entity_id();
 +    let workspaces = loaded_project_workspaces(state, cx);
 +    let Some((workspace, working_directory)) = workspaces
@@ -7020,9 +7267,6 @@ index 0000000..453def2
 +        } else {
 +            error(&request.request_id, "REQUEST_ID_CONFLICT")
 +        };
-+    }
-+    if state.clipboard_operations.borrow().len() >= 256 {
-+        return error(&request.request_id, "CLIPBOARD_WRITE_LIMIT");
 +    }
 +    cx.write_to_clipboard(ClipboardItem::new_string(text.to_owned()));
 +    state
@@ -7293,9 +7537,6 @@ index 0000000..453def2
 +            error(&request.request_id, "REQUEST_ID_CONFLICT")
 +        };
 +    }
-+    if state.terminal_operations.borrow().len() >= 256 {
-+        return error(&request.request_id, "RATE_LIMITED");
-+    }
 +    let Some((workspace, source, task)) = configured_tasks(state, cx)
 +        .into_iter()
 +        .find(|(_, _, task)| task.id.0 == task_id)
@@ -7372,9 +7613,6 @@ index 0000000..453def2
 +        } else {
 +            error(&request.request_id, "REQUEST_ID_CONFLICT")
 +        };
-+    }
-+    if state.terminal_operations.borrow().len() >= 256 {
-+        return error(&request.request_id, "RATE_LIMITED");
 +    }
 +    let Some((workspace, source, scenario, context)) = configured_debug_scenarios(state, cx)
 +        .into_iter()
@@ -7516,9 +7754,6 @@ index 0000000..453def2
 +        } else {
 +            error(&request.request_id, "REQUEST_ID_CONFLICT")
 +        };
-+    }
-+    if state.terminal_operations.borrow().len() >= 256 {
-+        return error(&request.request_id, "RATE_LIMITED");
 +    }
 +    let debug_session = loaded_debug_panels(state, cx)
 +        .into_iter()

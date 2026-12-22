@@ -343,8 +343,12 @@ elif [[ "$EXPOSURE" == "zrok" ]]; then
     default_zrok_name="zedlink-$(python3 -c 'import secrets,string; print("".join(secrets.choice(string.ascii_lowercase+string.digits) for _ in range(8)))')"
     ZROK_NAME="$(prompt_line 'Enter reserved zrok2 name (subdomain under .shares.zrok.io)' "$default_zrok_name")"
   fi
+  if [[ ! "$ZROK_NAME" =~ ^[a-zA-Z0-9:_-]+$ ]]; then
+    printf 'ERROR: Invalid zrok2 name (allowed: letters, digits, :, _, -): %s\n' "$ZROK_NAME" >&2
+    exit 1
+  fi
   zrok_plain="${ZROK_NAME#*:}"
-  if ! "$ZROK_BIN" list names 2>/dev/null | grep -Fq "$zrok_plain"; then
+  if ! "$ZROK_BIN" list names 2>/dev/null | grep -Eq "(^|[[:space:]])${zrok_plain}([[:space:]]|$)"; then
     printf 'Reserving permanent zrok2 name "%s"...\n' "$zrok_plain"
     "$ZROK_BIN" create name "$zrok_plain"
   fi
@@ -362,10 +366,14 @@ else
 fi
 
 PUBLIC_URL="${PUBLIC_URL%/}"
+if [[ ! "$LISTEN_ADDR" =~ ^[0-9a-zA-Z.:[\]-]+:[0-9]+$ ]]; then
+  printf 'ERROR: Invalid listen address: %s\n' "$LISTEN_ADDR" >&2
+  exit 1
+fi
 
 # --- Configure ~/.config/zed/settings.json safely ---
-mkdir -p "$STATE_DIR" "$CONFIG_DIR"
-chmod 700 "$STATE_DIR" "$CONFIG_DIR"
+mkdir -p "$STATE_DIR" "$STATE_DIR/probe" "$CONFIG_DIR"
+chmod 700 "$STATE_DIR" "$STATE_DIR/probe" "$CONFIG_DIR"
 
 ZED_SETTINGS="${XDG_CONFIG_HOME:-$HOME/.config}/zed/settings.json"
 python3 - "$ZED_SETTINGS" "$STATE_DIR" "$WORKSPACES_MODE" "$ALLOWED_ROOTS" <<'PY'
@@ -427,19 +435,19 @@ else:
 PY
 
 # --- Write runtime.env ---
-cat > "$CONFIG_DIR/runtime.env" <<EOF
-ZEDLINK_ZED_BIN="$ZED_BIN"
-ZEDLINK_GATEWAY_BIN="$GW_BIN"
-ZEDLINK_STATE_DIR="$STATE_DIR"
-ZEDLINK_PROBE_SOCK="$STATE_DIR/probe/zedlink.sock"
-ZEDLINK_LISTEN_ADDR="$LISTEN_ADDR"
-ZEDLINK_LAN_PORT="${ZEDLINK_LAN_PORT:-5791}"
-ZEDLINK_PUBLIC_URL="$PUBLIC_URL"
-ZEDLINK_EXPOSURE="$EXPOSURE"
-ZEDLINK_ZROK_BIN="$ZROK_BIN"
-ZEDLINK_ZROK_NAME="$ZROK_NAME"
-ZEDLINK_GITHUB_REPO="$GITHUB_REPO"
-EOF
+{
+  printf 'ZEDLINK_ZED_BIN=%q\n' "$ZED_BIN"
+  printf 'ZEDLINK_GATEWAY_BIN=%q\n' "$GW_BIN"
+  printf 'ZEDLINK_STATE_DIR=%q\n' "$STATE_DIR"
+  printf 'ZEDLINK_PROBE_SOCK=%q\n' "$STATE_DIR/probe/zedlink.sock"
+  printf 'ZEDLINK_LISTEN_ADDR=%q\n' "$LISTEN_ADDR"
+  printf 'ZEDLINK_LAN_PORT=%q\n' "${ZEDLINK_LAN_PORT:-5791}"
+  printf 'ZEDLINK_PUBLIC_URL=%q\n' "$PUBLIC_URL"
+  printf 'ZEDLINK_EXPOSURE=%q\n' "$EXPOSURE"
+  printf 'ZEDLINK_ZROK_BIN=%q\n' "$ZROK_BIN"
+  printf 'ZEDLINK_ZROK_NAME=%q\n' "$ZROK_NAME"
+  printf 'ZEDLINK_GITHUB_REPO=%q\n' "$GITHUB_REPO"
+} > "$CONFIG_DIR/runtime.env"
 chmod 600 "$CONFIG_DIR/runtime.env"
 if [[ -n "$INSTALLED_RELEASE_TAG" ]]; then
   printf '%s\n' "$INSTALLED_RELEASE_TAG" > "$STATE_DIR/release-version"
@@ -449,11 +457,12 @@ fi
 LOCAL_BIN="$HOME/.local/bin"
 mkdir -p "$LOCAL_BIN"
 
+escaped_zed_bin="$(printf '%q' "$ZED_BIN")"
 cat > "$LOCAL_BIN/zedlink-zed" <<EOF
 #!/usr/bin/env bash
 set -euo pipefail
 
-ZED_BIN="$ZED_BIN"
+ZED_BIN=$escaped_zed_bin
 ZED_CLI=""
 
 for candidate in \\

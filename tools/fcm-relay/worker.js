@@ -97,9 +97,14 @@ function timingSafeEqualString(a, b) {
 }
 
 function checkRateLimit(key, limit, nowMs) {
-  if (rateBuckets.size > 4096) {
+  if (rateBuckets.size >= 4096) {
     for (const [k, v] of rateBuckets.entries()) {
       if (v.resetAtMs <= nowMs) rateBuckets.delete(k);
+    }
+    while (rateBuckets.size >= 4096) {
+      const oldestKey = rateBuckets.keys().next().value;
+      if (oldestKey === undefined) break;
+      rateBuckets.delete(oldestKey);
     }
   }
   const existing = rateBuckets.get(key);
@@ -110,6 +115,40 @@ function checkRateLimit(key, limit, nowMs) {
   if (existing.count >= limit) return false;
   existing.count += 1;
   return true;
+}
+
+async function readBodyWithLimit(request, maxBytes) {
+  if (!request.body || typeof request.body.getReader !== "function") {
+    const raw = await request.text();
+    if (new TextEncoder().encode(raw).byteLength > maxBytes) {
+      return null;
+    }
+    return raw;
+  }
+  const reader = request.body.getReader();
+  const chunks = [];
+  let total = 0;
+  try {
+    while (true) {
+      const { done, value } = await reader.read();
+      if (done) break;
+      total += value.byteLength;
+      if (total > maxBytes) {
+        await reader.cancel().catch(() => {});
+        return null;
+      }
+      chunks.push(value);
+    }
+  } finally {
+    reader.releaseLock();
+  }
+  const combined = new Uint8Array(total);
+  let offset = 0;
+  for (const chunk of chunks) {
+    combined.set(chunk, offset);
+    offset += chunk.byteLength;
+  }
+  return new TextDecoder().decode(combined);
 }
 
 function base64UrlEncode(bytes) {
@@ -267,13 +306,19 @@ export default {
       }
     }
 
+    const nowMs = Date.now();
+    const clientIp = request.headers.get("cf-connecting-ip") || "unknown";
+    if (!checkRateLimit(`ip:${clientIp}`, IP_RATE_LIMIT_PER_MIN, nowMs)) {
+      return jsonResponse({ error: "RATE_LIMITED" }, 429);
+    }
+
     const contentLength = Number(request.headers.get("content-length") || "0");
     if (contentLength > MAX_BODY_BYTES) {
       return jsonResponse({ error: "PAYLOAD_TOO_LARGE" }, 413);
     }
 
-    const rawBody = await request.text();
-    if (new TextEncoder().encode(rawBody).byteLength > MAX_BODY_BYTES) {
+    const rawBody = await readBodyWithLimit(request, MAX_BODY_BYTES);
+    if (rawBody === null) {
       return jsonResponse({ error: "PAYLOAD_TOO_LARGE" }, 413);
     }
 
@@ -313,11 +358,6 @@ export default {
       return jsonResponse({ error: "INVALID_THREAD_ID" }, 400);
     }
 
-    const nowMs = Date.now();
-    const clientIp = request.headers.get("cf-connecting-ip") || "unknown";
-    if (!checkRateLimit(`ip:${clientIp}`, IP_RATE_LIMIT_PER_MIN, nowMs)) {
-      return jsonResponse({ error: "RATE_LIMITED" }, 429);
-    }
     if (!checkRateLimit(`tok:${token.slice(-32)}`, TOKEN_RATE_LIMIT_PER_MIN, nowMs)) {
       return jsonResponse({ error: "RATE_LIMITED" }, 429);
     }

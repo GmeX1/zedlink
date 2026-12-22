@@ -62,7 +62,11 @@ function Find-LocalFile($Candidates) {
 
 function Set-PrivateAcl($Directory) {
     New-Item -ItemType Directory -Force -Path $Directory | Out-Null
-    & icacls $Directory /inheritance:r /grant:r "$($env:USERNAME):(OI)(CI)F" /grant:r "SYSTEM:(OI)(CI)F" | Out-Null
+    $userSid = [System.Security.Principal.WindowsIdentity]::GetCurrent().User.Value
+    & icacls $Directory /inheritance:r /grant:r "*${userSid}:(OI)(CI)F" /grant:r "*S-1-5-18:(OI)(CI)F" | Out-Null
+    if ($LASTEXITCODE -ne 0) {
+        throw "icacls failed for '$Directory' (exit $LASTEXITCODE)"
+    }
 }
 
 function Install-FromZip($ZipPath) {
@@ -107,24 +111,21 @@ function Download-ReleaseZip {
         $sumsFile = Join-Path $tmp "SHA256SUMS"
         Write-Host "Downloading $baseUrl/zedlink-windows-x86_64.zip ..."
         Invoke-WebRequest -Uri "$baseUrl/zedlink-windows-x86_64.zip" -OutFile $zipFile -UseBasicParsing
-        $sumsDownloaded = $false
         try {
             Invoke-WebRequest -Uri "$baseUrl/SHA256SUMS" -OutFile $sumsFile -UseBasicParsing
-            $sumsDownloaded = $true
         } catch {
-            Write-Warning "Could not download SHA256SUMS ($($_.Exception.Message)); continuing without checksum verification."
+            throw "Failed to download SHA256SUMS ($($_.Exception.Message)); aborting installation."
         }
-        if ($sumsDownloaded) {
-            $expectedLine = Get-Content $sumsFile | Where-Object { $_ -match "zedlink-windows-x86_64\.zip" } | Select-Object -First 1
-            if ($expectedLine) {
-                $expectedHash = ($expectedLine -split "\s+")[0].ToLower()
-                $actualHash = (Get-FileHash -Algorithm SHA256 -Path $zipFile).Hash.ToLower()
-                if ($expectedHash -ne $actualHash) {
-                    throw "SHA256 mismatch! Expected $expectedHash, got $actualHash"
-                }
-                Write-Host "SHA256 verified OK."
-            }
+        $expectedLine = Get-Content $sumsFile | Where-Object { $_ -match "^[0-9a-fA-F]{64}\s+\*?zedlink-windows-x86_64\.zip$" } | Select-Object -First 1
+        if (-not $expectedLine) {
+            throw "SHA256SUMS does not contain a valid checksum for zedlink-windows-x86_64.zip."
         }
+        $expectedHash = ($expectedLine -split "\s+")[0].ToLower()
+        $actualHash = (Get-FileHash -Algorithm SHA256 -Path $zipFile).Hash.ToLower()
+        if ($expectedHash -ne $actualHash) {
+            throw "SHA256 mismatch! Expected $expectedHash, got $actualHash"
+        }
+        Write-Host "SHA256 verified OK."
         Install-FromZip $zipFile
     } finally {
         $ProgressPreference = $prevProgress
@@ -224,8 +225,11 @@ if ($Exposure -eq "tailscale-funnel") {
             throw "tailscale.exe not found. Install Tailscale for Windows or choose -Exposure zrok / cloudflare / custom-proxy."
         }
         $ts = (& tailscale status --json) | ConvertFrom-Json
-        $dns = ($ts.Self.DNSName).TrimEnd(".")
-        if (-not $dns) { throw "Could not determine Tailscale MagicDNS hostname. Sign into Tailscale first." }
+        $rawDns = if ($ts -and $ts.Self) { $ts.Self.DNSName } else { $null }
+        if ([string]::IsNullOrWhiteSpace($rawDns)) {
+            throw "Could not determine Tailscale MagicDNS hostname. Sign into Tailscale and enable MagicDNS first."
+        }
+        $dns = "$rawDns".TrimEnd(".")
         $PublicUrl = "https://$dns"
     }
     if (-not $NoRestart) {
@@ -253,6 +257,9 @@ if ($Exposure -eq "tailscale-funnel") {
         $rand = -join ((97..122) + (48..57) | Get-Random -Count 8 | ForEach-Object { [char]$_ })
         $ZrokName = Prompt-Text "Enter reserved zrok2 name (subdomain under .shares.zrok.io)" "zedlink-$rand"
     }
+    if ($ZrokName -notmatch "^[a-zA-Z0-9:_-]+$") {
+        throw "Invalid zrok2 name (allowed: letters, digits, :, _, -): $ZrokName"
+    }
     $zrokPlain = ($ZrokName -split ":")[-1]
     $prevEap = $ErrorActionPreference
     $ErrorActionPreference = "Continue"
@@ -261,7 +268,7 @@ if ($Exposure -eq "tailscale-funnel") {
     } finally {
         $ErrorActionPreference = $prevEap
     }
-    if ($existingNames -notmatch [Regex]::Escape($zrokPlain)) {
+    if ($existingNames -notmatch "(?m)(^|\s)$([Regex]::Escape($zrokPlain))(\s|$)") {
         Write-Host "Reserving permanent zrok2 name '$zrokPlain'..."
         & $ZrokBin create name $zrokPlain
     }
@@ -336,7 +343,11 @@ if ($canWriteSettings) {
     if (Test-Path $ZedSettingsPath) {
         Copy-Item -Force $ZedSettingsPath "$ZedSettingsPath.zedlink-bak"
     }
-    $settingsObj | ConvertTo-Json -Depth 8 | Set-Content -Encoding UTF8 -Path $ZedSettingsPath
+    [System.IO.File]::WriteAllText(
+        $ZedSettingsPath,
+        ($settingsObj | ConvertTo-Json -Depth 8) + "`n",
+        [System.Text.UTF8Encoding]::new($false)
+    )
     Write-Host "Updated Zed settings: $ZedSettingsPath"
 }
 
