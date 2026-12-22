@@ -16,8 +16,10 @@ import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
 import androidx.compose.ui.platform.LocalContext
+import androidx.compose.ui.text.font.FontFamily
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.input.KeyboardType
+import androidx.compose.ui.text.style.TextAlign
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 import androidx.lifecycle.Lifecycle
@@ -47,7 +49,7 @@ import androidx.lifecycle.compose.LocalLifecycleOwner
         SettingsValue("Active route", if (state.live) (if (state.isDirectLan) "Direct LAN (pinned TLS)" else "Remote HTTPS") else "Offline")
         if (state.activeEndpoint.isNotBlank()) SettingsValue("Active endpoint", state.activeEndpoint)
         state.profile?.let { profile ->
-            SettingsValue("Gateway identity", profile.gatewayId)
+            SettingsValue("Gateway identity", profile.gatewayId, mono = true)
             SettingsValue("LAN discovery pin", if (profile.lanTlsSha256 != null) "${profile.lanTlsSha256.take(16)}… · port ${profile.lanPort ?: "?"}" else "Not advertised by gateway")
         }
         SettingsValue("Workspace", state.targets.firstOrNull { it.id == state.targetId }?.label ?: "Not selected")
@@ -74,9 +76,9 @@ import androidx.lifecycle.compose.LocalLifecycleOwner
         SettingsValue("Version", "${BuildConfig.VERSION_NAME} (${BuildConfig.VERSION_CODE})")
         SettingsValue("Interface revision", BuildConfig.UI_REVISION)
         TextButton(onClick = { help = false; model.openWhatsNew() }) { Text("What's new") }
-        TextButton(onClick = { context.startActivity(Intent(Intent.ACTION_VIEW, android.net.Uri.parse("https://github.com/${AppUpdater.GITHUB_REPO}/releases"))) }) { Text("GitHub Releases") }
-        TextButton(onClick = { context.startActivity(Intent(Intent.ACTION_VIEW, android.net.Uri.parse("https://github.com/${AppUpdater.GITHUB_REPO}/blob/main/SETUP.md"))) }) { Text("Setup & pairing") }
-        TextButton(onClick = { context.startActivity(Intent(Intent.ACTION_VIEW, android.net.Uri.parse("https://github.com/${AppUpdater.GITHUB_REPO}/blob/main/LICENSE"))) }) { Text("License") }
+        TextButton(onClick = { runCatching { context.startActivity(Intent(Intent.ACTION_VIEW, android.net.Uri.parse("https://github.com/${AppUpdater.GITHUB_REPO}/releases"))) }.onFailure { feedback = "No browser app found." } }) { Text("GitHub Releases") }
+        TextButton(onClick = { runCatching { context.startActivity(Intent(Intent.ACTION_VIEW, android.net.Uri.parse("https://github.com/${AppUpdater.GITHUB_REPO}/blob/main/SETUP.md"))) }.onFailure { feedback = "No browser app found." } }) { Text("Setup & pairing") }
+        TextButton(onClick = { runCatching { context.startActivity(Intent(Intent.ACTION_VIEW, android.net.Uri.parse("https://github.com/${AppUpdater.GITHUB_REPO}/blob/main/LICENSE"))) }.onFailure { feedback = "No browser app found." } }) { Text("License") }
     }
     Column(Modifier.fillMaxSize().verticalScroll(rememberScrollState()).padding(horizontal = 16.dp)) {
         Text("Settings", fontSize = 28.sp, fontWeight = FontWeight.SemiBold, modifier = Modifier.padding(vertical = 18.dp))
@@ -85,7 +87,8 @@ import androidx.lifecycle.compose.LocalLifecycleOwner
         Row(Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.spacedBy(8.dp)) {
             listOf("system", "dark", "light").forEach { value ->
                 FilterChip(selected = state.appearance == value, onClick = { model.setAppearance(value) },
-                    label = { Text(value.replaceFirstChar { it.uppercase() }) }, modifier = Modifier.weight(1f),
+                    label = { Text(value.replaceFirstChar { it.uppercase() }, modifier = Modifier.fillMaxWidth(), textAlign = TextAlign.Center, maxLines = 1) },
+                    modifier = Modifier.weight(1f),
                     shape = RoundedCornerShape(12.dp))
             }
         }
@@ -101,7 +104,9 @@ import androidx.lifecycle.compose.LocalLifecycleOwner
             if (state.notificationsEnabled) TextButton(onClick = { model.disableNotifications() }) { Text("Disable alerts") }
         }
         TextButton(onClick = {
-            context.startActivity(Intent(Settings.ACTION_APP_NOTIFICATION_SETTINGS).putExtra(Settings.EXTRA_APP_PACKAGE, context.packageName))
+            runCatching {
+                context.startActivity(Intent(Settings.ACTION_APP_NOTIFICATION_SETTINGS).putExtra(Settings.EXTRA_APP_PACKAGE, context.packageName))
+            }.onFailure { feedback = "Could not open system notification settings." }
         }) { Text("System notification settings") }
         if (feedback.isNotBlank()) Text(feedback, fontSize = 12.sp)
         if (model.notificationMessage.isNotBlank()) Text(model.notificationMessage, color = MaterialTheme.colorScheme.error, fontSize = 12.sp)
@@ -151,7 +156,7 @@ import androidx.lifecycle.compose.LocalLifecycleOwner
                 FilterChip(
                     selected = state.updateCheckMode == mode,
                     onClick = { model.setUpdateCheckMode(mode) },
-                    label = { Text(mode.label, maxLines = 1) },
+                    label = { Text(mode.label, modifier = Modifier.fillMaxWidth(), textAlign = TextAlign.Center, maxLines = 1) },
                     modifier = Modifier.weight(1f),
                     shape = RoundedCornerShape(12.dp),
                 )
@@ -214,7 +219,9 @@ import androidx.lifecycle.compose.LocalLifecycleOwner
                 ) { Text("Install v${state.availableUpdate.version}") }
                 TextButton(
                     onClick = {
-                        context.startActivity(Intent(Intent.ACTION_VIEW, android.net.Uri.parse(state.availableUpdate.releaseUrl)))
+                        runCatching {
+                            context.startActivity(Intent(Intent.ACTION_VIEW, android.net.Uri.parse(state.availableUpdate.releaseUrl)))
+                        }.onFailure { feedback = "No browser app found." }
                     },
                     enabled = !state.updateDownloading,
                 ) { Text("Release page") }
@@ -249,11 +256,16 @@ import androidx.lifecycle.compose.LocalLifecycleOwner
     Text(title.uppercase(), color = Muted, fontSize = 11.sp, fontWeight = FontWeight.SemiBold,
         modifier = Modifier.padding(top = 22.dp, bottom = 8.dp))
 }
-@Composable private fun SettingsValue(label: String, value: String) {
+@Composable private fun SettingsValue(label: String, value: String, mono: Boolean = false) {
     Column(Modifier.fillMaxWidth().padding(vertical = 4.dp).clip(RoundedCornerShape(14.dp)).background(Surface)
         .padding(horizontal = 14.dp, vertical = 12.dp)) {
         Text(label, fontWeight = FontWeight.Medium)
-        Text(value, color = Muted, fontSize = 13.sp)
+        Text(
+            value,
+            color = Muted,
+            fontSize = if (mono) 12.sp else 13.sp,
+            fontFamily = if (mono) FontFamily.Monospace else FontFamily.Default,
+        )
     }
 }
 @Composable private fun SettingsDetailDialog(title: String, close: () -> Unit, content: @Composable ColumnScope.() -> Unit) {

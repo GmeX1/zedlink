@@ -40,6 +40,33 @@ object WhatsNew {
 
     val releases: List<WhatsNewRelease> = listOf(
         WhatsNewRelease(
+            versionCode = 41,
+            versionName = "0.5.3",
+            summary = "Full security & reliability audit fixes, Android 15 dialog bounds, file browser overhaul, and UI polish.",
+            items = listOf(
+                WhatsNewItem(
+                    title = "Android 15 fullscreen dialogs & file browser",
+                    detail = "Fixed bottom cutoff in Project Files, History, Subagents, and Connections; text previews now highlight off the main thread with timeouts and cancellation.",
+                ),
+                WhatsNewItem(
+                    title = "Larger images & steady ImageViewer toolbar",
+                    detail = "Raised RPC response cap to 4 MiB so images up to 2 MiB load reliably, hoisted viewers out of scrolling lists, and fixed Zoom/Fit button shift.",
+                ),
+                WhatsNewItem(
+                    title = "Smoother composer & failover recovery",
+                    detail = "Stopped IME cursor jumps during fast typing, fixed send deadlock across Direct LAN/Remote failover, and preserved drafts typed while sending.",
+                ),
+                WhatsNewItem(
+                    title = "Fail-closed security & diagnostics",
+                    detail = "Enforced SHA-256 checksums in the updater, verified gateway identity before push title fetches, and redacted private hostnames and IPv6 in logs.",
+                ),
+                WhatsNewItem(
+                    title = "Interface polish",
+                    detail = "Material 3 Agent history dialog, icons in Session actions menu, single-line session search, centered empty terminal copy, and monospace Gateway ID.",
+                ),
+            ),
+        ),
+        WhatsNewRelease(
             versionCode = 38,
             versionName = "0.5.0",
             summary = "Zed v1.33.0 bridge, scoped image viewer, durable delivery receipts, and live turn timer.",

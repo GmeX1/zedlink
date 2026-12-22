@@ -143,6 +143,7 @@ class LanDiscovery(context: Context) {
         val done = CompletableDeferred<Unit>()
         val foundChannel = Channel<NsdServiceInfo>(Channel.UNLIMITED)
         val callbacks34 = mutableListOf<NsdManager.ServiceInfoCallback>()
+        var stopped = false
         val executor34 = if (Build.VERSION.SDK_INT >= 34) Dispatchers.IO.asExecutor() else null
 
         fun emitResolved(resolved: NsdServiceInfo) {
@@ -181,8 +182,12 @@ class LanDiscovery(context: Context) {
                         override fun onServiceLost() {}
                         override fun onServiceInfoCallbackUnregistered() {}
                     }
-                    synchronized(callbacks34) { callbacks34.add(cb) }
-                    runCatching { nsd.registerServiceInfoCallback(serviceInfo, executor34, cb) }
+                    synchronized(callbacks34) {
+                        if (stopped) return
+                        callbacks34.add(cb)
+                        runCatching { nsd.registerServiceInfoCallback(serviceInfo, executor34, cb) }
+                            .onFailure { callbacks34.remove(cb) }
+                    }
                 } else {
                     foundChannel.trySend(serviceInfo)
                 }
@@ -220,6 +225,7 @@ class LanDiscovery(context: Context) {
             runCatching { nsd.stopServiceDiscovery(listener) }
             if (Build.VERSION.SDK_INT >= 34) {
                 synchronized(callbacks34) {
+                    stopped = true
                     callbacks34.forEach { cb -> runCatching { nsd.unregisterServiceInfoCallback(cb) } }
                     callbacks34.clear()
                 }

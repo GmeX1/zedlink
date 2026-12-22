@@ -5,17 +5,17 @@ import org.junit.Test
 
 class WhatsNewTest {
     @Test fun doesNotShowOnFreshInstall() {
-        assertFalse(WhatsNew.shouldShowForState(lastSeenCode = 0, hasExistingUserData = false, latestReleaseCode = 38))
+        assertFalse(WhatsNew.shouldShowForState(lastSeenCode = 0, hasExistingUserData = false, latestReleaseCode = 41))
     }
 
     @Test fun showsWhenUpgradingFromPreTrackerVersionWithExistingData() {
-        assertTrue(WhatsNew.shouldShowForState(lastSeenCode = 0, hasExistingUserData = true, latestReleaseCode = 38))
+        assertTrue(WhatsNew.shouldShowForState(lastSeenCode = 0, hasExistingUserData = true, latestReleaseCode = 41))
     }
 
     @Test fun showsWhenVersionCodeIncreasesAndHidesAfterSeen() {
-        assertTrue(WhatsNew.shouldShowForState(lastSeenCode = 37, hasExistingUserData = true, latestReleaseCode = 38))
-        assertFalse(WhatsNew.shouldShowForState(lastSeenCode = 38, hasExistingUserData = true, latestReleaseCode = 38))
-        assertFalse(WhatsNew.shouldShowForState(lastSeenCode = 39, hasExistingUserData = true, latestReleaseCode = 38))
+        assertTrue(WhatsNew.shouldShowForState(lastSeenCode = 40, hasExistingUserData = true, latestReleaseCode = 41))
+        assertFalse(WhatsNew.shouldShowForState(lastSeenCode = 41, hasExistingUserData = true, latestReleaseCode = 41))
+        assertFalse(WhatsNew.shouldShowForState(lastSeenCode = 42, hasExistingUserData = true, latestReleaseCode = 41))
     }
 
     @Test fun supportsExpectedImageExtensionsAndDurationFormatting() {
@@ -34,6 +34,7 @@ class WhatsNewTest {
 
     @Test fun catalogStartsWithLatestRelease() {
         assertTrue(WhatsNew.releases.isNotEmpty())
+        assertEquals(41, WhatsNew.releases.first().versionCode)
         assertTrue(WhatsNew.releases.first().items.isNotEmpty())
         val codes = WhatsNew.releases.map { it.versionCode }
         assertEquals(codes.sortedDescending(), codes)

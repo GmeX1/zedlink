@@ -20,6 +20,18 @@ class DiagnosticLogTest {
         assertTrue(clean.contains("<hex>"))
     }
 
+    @Test fun sanitizesHostsAndIpv6WithoutRedactingTimestamps() {
+        val raw = "2026-12-22T14:55:00Z failed connecting to my-node.shares.zrok.io, laptop.tail123.ts.net, host.local, fd7a:115c:a1e0::53 and ::1"
+        val clean = DiagnosticLog.sanitize(raw)
+        assertTrue(clean.contains("2026-12-22T14:55:00Z"))
+        assertFalse(clean.contains("zrok.io"))
+        assertFalse(clean.contains("ts.net"))
+        assertFalse(clean.contains("host.local"))
+        assertFalse(clean.contains("fd7a:115c"))
+        assertTrue(clean.contains("<host>"))
+        assertTrue(clean.contains("<ip>"))
+    }
+
     @Test fun formatsReportWithHeadersEventsAndOptionalCrash() {
         val report = DiagnosticLog.buildReportText(
             headerLines = listOf("App version: 0.4.3 (35)", "Route kind: direct_lan"),

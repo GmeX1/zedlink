@@ -215,16 +215,14 @@ data class ConnectionDraft(
         letterSpacing = 1.sp, modifier = Modifier.padding(top = 16.dp, bottom = 6.dp))
 }
 @Composable private fun ConnectionPage(title: String, close: () -> Unit, content: @Composable ColumnScope.() -> Unit) {
-    Dialog(onDismissRequest = close, properties = DialogProperties(usePlatformDefaultWidth = false)) {
-        Surface(Modifier.fillMaxSize().safeDrawingPadding()) {
-            Column {
-                Row(Modifier.fillMaxWidth().padding(8.dp)) {
-                    IconButton(onClick = close) { Icon(Icons.Default.ArrowBack, "Back") }
-                    Text(title, fontWeight = FontWeight.SemiBold, modifier = Modifier.padding(12.dp))
-                }
-                HorizontalDivider(color = Line)
-                Column(Modifier.weight(1f).fillMaxWidth().verticalScroll(rememberScrollState()).imePadding().padding(16.dp), verticalArrangement = Arrangement.spacedBy(8.dp), content = content)
+    FullscreenDialog(onDismissRequest = close) {
+        Column(Modifier.fillMaxSize()) {
+            Row(Modifier.fillMaxWidth().padding(8.dp)) {
+                IconButton(onClick = close) { Icon(Icons.Default.ArrowBack, "Back") }
+                Text(title, fontWeight = FontWeight.SemiBold, modifier = Modifier.padding(12.dp))
             }
+            HorizontalDivider(color = Line)
+            Column(Modifier.weight(1f).fillMaxWidth().verticalScroll(rememberScrollState()).imePadding().padding(16.dp), verticalArrangement = Arrangement.spacedBy(8.dp), content = content)
         }
     }
 }

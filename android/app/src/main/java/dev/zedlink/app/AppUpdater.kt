@@ -320,21 +320,20 @@ object AppUpdater {
         cleanupOldApks(context, keepFileName = update.assetName)
 
         val client = PinnedTls.standardClient(connectTimeoutMs = 12_000L, readTimeoutMs = 45_000L)
-        val expectedHash = update.sha256SumsUrl?.let { sumsUrl ->
-            executeTrustedGet(client, sumsUrl).use { resp ->
-                if (resp.isSuccessful) {
-                    val text = resp.body?.string().orEmpty().take(65_536)
-                    parseExpectedSha256(text, update.assetName)
-                } else null
+        val sumsUrl = update.sha256SumsUrl
+            ?: throw IllegalStateException("Missing SHA256SUMS URL for ${update.assetName}.")
+        val expectedHash = executeTrustedGet(client, sumsUrl).use { resp ->
+            if (!resp.isSuccessful) {
+                throw IllegalStateException("Could not download SHA256SUMS (HTTP ${resp.code}).")
             }
-        }
+            val text = resp.body?.string().orEmpty().take(65_536)
+            parseExpectedSha256(text, update.assetName)
+        } ?: throw IllegalStateException("Missing SHA-256 checksum for ${update.assetName}.")
 
         // Reuse already downloaded & SHA-256 verified APK (e.g. after returning from install permission settings).
-        if (targetFile.isFile && targetFile.length() > 0L && expectedHash != null) {
-            if (sha256File(targetFile) == expectedHash) {
-                onProgress(1f)
-                return@withContext targetFile
-            }
+        if (targetFile.isFile && targetFile.length() > 0L && sha256File(targetFile) == expectedHash) {
+            onProgress(1f)
+            return@withContext targetFile
         }
 
         executeTrustedGet(client, update.downloadUrl).use { resp ->
@@ -367,7 +366,7 @@ object AppUpdater {
                 }
             }
             val actualHash = digest.digest().joinToString("") { "%02x".format(it.toInt() and 255) }
-            if (expectedHash != null && actualHash != expectedHash) {
+            if (actualHash != expectedHash) {
                 tempFile.delete()
                 throw IllegalStateException("SHA-256 checksum mismatch. Update aborted for safety.")
             }

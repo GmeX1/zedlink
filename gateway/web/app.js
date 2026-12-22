@@ -1,7 +1,7 @@
 "use strict";
 
 const $ = (id) => document.getElementById(id);
-const UI_BUILD = "2026.12.22.1";
+const UI_BUILD = "2026.12.22.4";
 const state = {
   gatewayId: null,
   token: null,
@@ -20,6 +20,7 @@ const state = {
   polling: false,
   live: false,
   pending: null,
+  pendingSending: false,
   lastCommandsAt: 0,
   activitySignature: null,
   activityCollapsed: false,
@@ -937,6 +938,7 @@ async function rpc(method, params = {}, requestId = crypto.randomUUID()) {
   } finally { clearTimeout(timeout); }
   if (response.status === 401) {
     closeEventStream();
+    resetImages();
     state.token = null;
     state.instanceId = null;
     state.epoch = null;
@@ -1254,9 +1256,22 @@ function renderTargets() {
   $("connection-target").textContent = selected?.label || "Not selected";
 }
 
+function resetHistoryPanel() {
+  historyRequestSeq += 1;
+  historyEntries = [];
+  historyLoading = false;
+  historyOpeningId = null;
+  state.historyOpen = false;
+  $("toggle-history")?.setAttribute("aria-pressed", "false");
+  $("history-panel")?.classList.add("hidden");
+  $("thread-list")?.classList.remove("hidden");
+  $("history-list")?.replaceChildren();
+}
+
 function resetTargetSession() {
   saveWorkspaceView();
   closeEventStream();
+  resetHistoryPanel();
   state.instanceId = null;
   state.epoch = null;
   state.capabilities = [];
@@ -1528,8 +1543,12 @@ async function createSession(agentId) {
         closeAgentPicker();
         await loadThreads();
         if (scope !== agentPickerScope()) return;
-        await selectThread(result.thread_id);
-        notice("");
+        if (state.threads.some((t) => t.thread_id === result.thread_id)) {
+          await selectThread(result.thread_id);
+          notice("");
+        } else {
+          notice("The saved chat opened in Zed, but is not exposed yet. Refresh Sessions to check.");
+        }
         return;
       }
       if (result.outcome !== "creating") throw new Error("Zed returned an invalid creation state.");
@@ -1997,7 +2016,7 @@ function renderThreads() {
     const activityMs = Number(thread.updated_at_ms) || seenAt || 0;
     const ageLabel = activityMs ? formatRelativeTime(activityMs) : "";
     const displayTag = [projectLabel, tags[id], ageLabel].filter(Boolean).join(" · ");
-    const runningElapsed = activity.running && state.live && Number.isFinite(Number(thread.running_observed_ms)) && Number(thread.running_observed_ms) >= 0
+    const runningElapsed = activity.running && state.live && typeof thread.running_observed_ms === "number" && Number.isFinite(thread.running_observed_ms) && thread.running_observed_ms >= 0
       ? formatRunningElapsed(thread.running_observed_ms) : "";
     groups[group].sessions.push({
       id, title: thread.title || "Untitled Agent thread", agent: agent.name, agentImage: agentImage(agent),
@@ -2147,7 +2166,7 @@ async function selectThread(threadId) {
   $("prompt").value = safeStore.read(promptDraftKey()) || "";
   $("prompt").dispatchEvent(new Event("input", { bubbles: true }));
   state.draftSync.suppressInput = false;
-  state.draftSync.lastSyncedText = $("prompt").value;
+  state.draftSync.lastSyncedText = "";
   const scope = searchIdentity();
   try {
     await loadThreads();
@@ -3557,12 +3576,23 @@ function renderElicitations(items) {
         form.append(label);
       }
     } else if (typeof item.request?.url === "string") {
-      const link = document.createElement("a");
-      link.href = item.request.url;
-      link.target = "_blank";
-      link.rel = "noopener noreferrer";
-      link.textContent = "Open secure input page";
-      form.append(link);
+      let safeUrl = null;
+      try {
+        const parsed = new URL(item.request.url);
+        if (parsed.protocol === "https:" || parsed.protocol === "http:") safeUrl = parsed.href;
+      } catch { /* Ignore invalid URLs. */ }
+      if (safeUrl) {
+        const link = document.createElement("a");
+        link.href = safeUrl;
+        link.target = "_blank";
+        link.rel = "noopener noreferrer";
+        link.textContent = "Open secure input page";
+        form.append(link);
+      } else {
+        const raw = document.createElement("p");
+        raw.textContent = item.request.url;
+        form.append(raw);
+      }
     }
     const actions = document.createElement("div");
     actions.className = "approval-actions";
@@ -3865,9 +3895,10 @@ function renderAcpConfigOptions(options, editable) {
         input.checked = option.current_value === true;
         input.dataset.acpConfigId = option.id;
         input.dataset.acpConfigKind = "boolean";
+        input.dataset.acpReadOnly = option.read_only ? "true" : "";
         row.append(textWrap, input);
         container.append(row);
-      } else if (option.kind === "select") {
+      } else if (option.kind === "select" || option.kind === "mode") {
         const field = document.createElement("div");
         field.className = "setting-field";
         const label = document.createElement("label");
@@ -3877,7 +3908,8 @@ function renderAcpConfigOptions(options, editable) {
         const select = document.createElement("select");
         select.id = inputId;
         select.dataset.acpConfigId = option.id;
-        select.dataset.acpConfigKind = "select";
+        select.dataset.acpConfigKind = option.kind;
+        select.dataset.acpReadOnly = option.read_only ? "true" : "";
         const groups = Array.isArray(option.groups) ? option.groups : [];
         const flat = Array.isArray(option.options) ? option.options : [];
         if (groups.length) {
@@ -3912,7 +3944,7 @@ function renderAcpConfigOptions(options, editable) {
     }
   }
   for (const control of container.querySelectorAll("[data-acp-config-id]")) {
-    control.disabled = !editable;
+    control.disabled = !editable || control.dataset.acpReadOnly === "true";
   }
 }
 
@@ -3976,7 +4008,7 @@ function renderThreadSettings() {
     for (const item of nativeEfforts) {
       if (typeof item?.id !== "string" || typeof item?.name !== "string") continue;
       const option = new Option(item.name, item.id);
-      option.selected = item.id === settings?.thinking_effort;
+      option.selected = item.id === settings?.thinking_effort || (!settings?.thinking_effort && item.default === true);
       effortSelect.add(option);
     }
   }
@@ -4082,7 +4114,8 @@ async function saveThreadSettings(event) {
       params.thinking_enabled = thinkingEnabled;
     }
     const effortValue = $("zed-thinking-effort")?.value;
-    if (Array.isArray(state.threadSettings.thinking_efforts) && state.threadSettings.thinking_efforts.length && effortValue) {
+    if (Array.isArray(state.threadSettings.thinking_efforts) && state.threadSettings.thinking_efforts.length && effortValue
+        && (!state.threadSettings.thinking_can_disable || thinkingEnabled)) {
       params.thinking_effort = effortValue;
     }
     successMessage = "Native Zed session settings updated.";
@@ -4841,7 +4874,7 @@ async function openImage(source) {
   const status = $("viewer-status");
   $("viewer-title").textContent = source.path?.split("/").pop() || `Message ${source.entry_index + 1}`;
   status.textContent = "Loading image…";
-  dialog.showModal();
+  if (!dialog.open) dialog.showModal();
   try {
     const blob = await fetchRemoteImage(source, false);
     if (activeImage !== source || !dialog.open) return;
@@ -5202,8 +5235,8 @@ async function snapshot() {
   if (transcriptChanged) state.lastTranscriptChangeAt = Date.now();
   state.transcriptObservedAt = Date.now();
   if (state.renderedThreadId !== result.thread_id) {
-    container.replaceChildren();
     resetImages();
+    container.replaceChildren();
     state.renderedEntries = [];
     state.renderedThreadId = result.thread_id;
     state.renderedEntryStart = pageStart;
@@ -5425,9 +5458,9 @@ async function poll() {
 
 async function sendPrompt(event) {
   event.preventDefault();
-  if (!state.threadId || !state.token || state.pending) return;
+  if (!state.threadId || !state.token || state.pending || state.pendingSending) return;
   const text = $("prompt").value.trim();
-  if (!text) return;
+  if (!text && !state.contextPaths.length && !state.uploads.length) return;
   let localConfirmed = false;
   if (text.startsWith("/")) {
     const name = text.slice(1).split(/\s/, 1)[0];
@@ -5451,9 +5484,14 @@ async function sendPrompt(event) {
       localConfirmed = true;
     }
   }
+  const effectiveText = text || (state.uploads.length === 1
+    ? "Attached image."
+    : state.uploads.length > 1
+      ? `Attached ${state.uploads.length} images.`
+      : "Attached context.");
   $("command-menu").classList.add("hidden");
   const pending = { id: crypto.randomUUID(), instanceId: state.instanceId,
-    epoch: state.epoch, threadId: state.threadId, text, localConfirmed,
+    epoch: state.epoch, threadId: state.threadId, text: effectiveText, rawText: text, localConfirmed,
     contextPaths: [...state.contextPaths], uploads: [...state.uploads] };
   state.pending = pending;
   savePending();
@@ -5462,53 +5500,72 @@ async function sendPrompt(event) {
 }
 async function sendPending() {
   const pending = state.pending;
-  if (!pending?.text || pending.instanceId !== state.instanceId || pending.epoch !== state.epoch) return;
+  if (state.pendingSending) return;
+  if (!pending || (!pending.text && !pending.contextPaths?.length && !pending.uploads?.length)
+      || pending.instanceId !== state.instanceId || pending.epoch !== state.epoch) return;
+  state.pendingSending = true;
+  if ($("retry")) $("retry").disabled = true;
   try {
-    const result = await rpc("thread.send", {
-      instance_id: pending.instanceId, epoch: pending.epoch,
-      thread_id: pending.threadId, text: pending.text,
-      ...(pending.localConfirmed ? { local_confirmed: true } : {}),
-      ...(pending.contextPaths?.length ? { context_paths: pending.contextPaths } : {}),
-      ...(pending.uploads?.length ? { uploads: pending.uploads } : {}),
-    }, pending.id);
-    const sentText = pending.text;
-    const sentThreadId = pending.threadId;
-    if (state.draftSync?.timer) clearTimeout(state.draftSync.timer);
-    if (state.draftSync) {
-      state.draftSync.timer = null;
-      state.draftSync.lastSyncedText = "";
-      state.draftSync.lastSentText = sentText;
-      state.draftSync.lastSentAt = Date.now();
-      state.draftSync.lastLocalEditAt = Date.now();
+    let result;
+    try {
+      result = await rpc("thread.send", {
+        instance_id: pending.instanceId, epoch: pending.epoch,
+        thread_id: pending.threadId, text: pending.text,
+        ...(pending.localConfirmed ? { local_confirmed: true } : {}),
+        ...(pending.contextPaths?.length ? { context_paths: pending.contextPaths } : {}),
+        ...(pending.uploads?.length ? { uploads: pending.uploads } : {}),
+      }, pending.id);
+      const sentText = pending.text;
+      const sentThreadId = pending.threadId;
+      safeStore.remove(promptDraftKey(sentThreadId));
+      if (state.threadId === sentThreadId) {
+        const currentTrimmed = $("prompt").value.trim();
+        const shouldClearComposer = currentTrimmed === sentText
+          || (!pending.rawText && !currentTrimmed);
+        if (state.draftSync?.timer) clearTimeout(state.draftSync.timer);
+        if (state.draftSync) {
+          state.draftSync.timer = null;
+          state.draftSync.lastSyncedText = "";
+          state.draftSync.lastSentText = sentText;
+          state.draftSync.lastSentAt = Date.now();
+          state.draftSync.lastLocalEditAt = Date.now();
+        }
+        if (shouldClearComposer) {
+          state.draftSync && (state.draftSync.suppressInput = true);
+          $("prompt").value = "";
+          if (state.draftSync) state.draftSync.suppressInput = false;
+          $("prompt").style.height = "auto";
+          clearRemoteDraft(sentThreadId);
+        }
+        state.contextPaths = [];
+        state.uploads = [];
+        renderAttachmentStrip();
+      }
+      if (result.outcome === "local_completed" || result.outcome === "desktop_review_required") {
+        settledDelivery(result.outcome === "desktop_review_required" ? "Complete the feedback form in desktop Zed." : "Desktop action completed.");
+        if (pending.text === "/remote-control") { closeEventStream(); await loadThreads(); showMobileView("sessions"); return; }
+      } else settledDelivery(result.outcome === "queued"
+        ? "Queued in desktop Zed."
+        : "Request reached Zed. Watch the native conversation for execution.");
+    } catch (error) {
+      if (error.probeRejection || (error.httpStatus >= 400 && error.httpStatus < 500)) {
+        clearPending();
+        notice(`Zed rejected the message: ${error.message}`);
+      } else {
+        delivery(`Could not confirm delivery. ${error.message} Check the conversation before continuing.`, true);
+      }
+      return;
     }
-    state.draftSync && (state.draftSync.suppressInput = true);
-    $("prompt").value = "";
-    safeStore.remove(promptDraftKey());
-    if (state.draftSync) state.draftSync.suppressInput = false;
-    $("prompt").style.height = "auto";
-    clearRemoteDraft(sentThreadId);
-    state.contextPaths = [];
-    state.uploads = [];
-    renderAttachmentStrip();
-    if (result.outcome === "local_completed" || result.outcome === "desktop_review_required") {
-      settledDelivery(result.outcome === "desktop_review_required" ? "Complete the feedback form in desktop Zed." : "Desktop action completed.");
-      if (pending.text === "/remote-control") { closeEventStream(); await loadThreads(); showMobileView("sessions"); return; }
-    } else settledDelivery(result.outcome === "queued"
-      ? "Queued in desktop Zed."
-      : "Request reached Zed. Watch the native conversation for execution.");
-  } catch (error) {
-    if (error.probeRejection || (error.httpStatus >= 400 && error.httpStatus < 500)) {
-      clearPending();
-      notice(`Zed rejected the message: ${error.message}`);
-    } else {
-      delivery(`Could not confirm delivery. ${error.message} Check the conversation before continuing.`, true);
-    }
-    return;
+    try {
+      if (state.threadId === pending.threadId) {
+        await refreshSnapshot();
+        $("messages").scrollTop = $("messages").scrollHeight;
+      }
+    } catch (error) { notice(`Request reached Zed; conversation refresh failed: ${error.message}`); }
+  } finally {
+    state.pendingSending = false;
+    if ($("retry")) $("retry").disabled = false;
   }
-  try {
-    if (state.threadId === pending.threadId) await refreshSnapshot();
-    $("messages").scrollTop = $("messages").scrollHeight;
-  } catch (error) { notice(`Request reached Zed; conversation refresh failed: ${error.message}`); }
 }
 
 async function cancelCurrentTurn() {
@@ -5749,8 +5806,12 @@ async function openHistorySession(entry) {
         setHistoryOpen(false);
         await loadThreads();
         if (scope !== agentPickerScope()) return;
-        await selectThread(result.thread_id);
-        notice("");
+        if (state.threads.some((t) => t.thread_id === result.thread_id)) {
+          await selectThread(result.thread_id);
+          notice("");
+        } else {
+          notice("The saved chat opened in Zed, but is not exposed yet. Refresh Sessions to check.");
+        }
         return;
       }
       if (result.outcome !== "loading") throw new Error("Zed returned an invalid history open state.");
@@ -5777,12 +5838,16 @@ $("session-search").addEventListener("input", () => {
 $("session-search").addEventListener("keydown", (event) => {
   if (event.isComposing) return;
   if (event.key === "ArrowDown" || event.key === "Enter") {
-    const first = $("thread-list").querySelector(".thread-item");
+    const list = $(state.historyOpen ? "history-list" : "thread-list");
+    const first = list?.querySelector(".thread-item");
     if (first) { event.preventDefault(); if (event.key === "Enter") first.click(); else first.focus(); }
   } else if (event.key === "Escape") {
     event.preventDefault();
-    if ($("session-search").value) { $("session-search").value = ""; renderThreads(); }
-    else $("session-search").blur();
+    if ($("session-search").value) {
+      $("session-search").value = "";
+      renderThreads();
+      if (state.historyOpen) renderHistoryList();
+    } else $("session-search").blur();
   }
 });
 $("thread-list").addEventListener("keydown", (event) => {
@@ -6028,7 +6093,8 @@ function resetDraftSync(threadId = null) {
     revision: 0,
     lastLocalEditAt: 0,
     timer: null,
-    inFlight: false,
+    inFlightCount: 0,
+    pushSeq: 0,
     suppressInput: false,
   };
 }
@@ -6063,7 +6129,8 @@ function applyRemoteDraft(threadId, text, revision = 0, hasMentions = false) {
     if (Number.isFinite(revision)) state.draftSync.revision = revision;
     return;
   }
-  const activelyTyping = state.draftSync.inFlight || Boolean(state.draftSync.timer)
+  if (text === "" && revision === 0 && current && !state.draftSync.lastSyncedText) return;
+  const activelyTyping = state.draftSync.inFlightCount > 0 || Boolean(state.draftSync.timer)
     || (Date.now() - state.draftSync.lastLocalEditAt < 2000);
   if (activelyTyping) return;
   const hasUnsyncedLocal = Boolean(current) && current !== state.draftSync.lastSyncedText && state.draftSync.lastLocalEditAt > 0;
@@ -6077,6 +6144,7 @@ function applyRemoteDraft(threadId, text, revision = 0, hasMentions = false) {
   resizePrompt();
   updatePromptStarters();
   renderCommands();
+  updateComposerAction();
   state.draftSync.suppressInput = false;
   state.draftSync.lastSyncedText = text;
   if (Number.isFinite(revision)) state.draftSync.revision = revision;
@@ -6102,7 +6170,8 @@ function scheduleDraftPush() {
     if (!state.draftSync || state.draftSync.threadId !== threadId) return;
     state.draftSync.timer = null;
     if (state.threadId !== threadId || text === state.draftSync.lastSyncedText) return;
-    state.draftSync.inFlight = true;
+    const seq = ++state.draftSync.pushSeq;
+    state.draftSync.inFlightCount += 1;
     try {
       const result = await rpc("thread.draft.set", {
         instance_id: state.instanceId,
@@ -6111,7 +6180,9 @@ function scheduleDraftPush() {
         text,
       });
       if (state.draftSync && state.draftSync.threadId === threadId) {
-        state.draftSync.lastSyncedText = text;
+        if (state.draftSync.pushSeq === seq) {
+          state.draftSync.lastSyncedText = text;
+        }
         if (Number.isFinite(Number(result?.revision))) {
           state.draftSync.revision = Math.max(state.draftSync.revision, Number(result.revision));
         }
@@ -6120,7 +6191,7 @@ function scheduleDraftPush() {
       /* Draft sync is best-effort; do not disrupt typing with error banners. */
     } finally {
       if (state.draftSync && state.draftSync.threadId === threadId) {
-        state.draftSync.inFlight = false;
+        state.draftSync.inFlightCount = Math.max(0, state.draftSync.inFlightCount - 1);
       }
     }
   }, 450);
@@ -6609,6 +6680,7 @@ $("prompt").addEventListener("keydown", (event) => {
 async function signOut() {
   try { await disableNotifications(false); } catch { /* Revoking the paired device remains authoritative. */ }
   closeEventStream();
+  resetHistoryPanel();
   safeStore.remove(tokenKey());
   safeStore.remove(pendingKey());
   safeStore.remove(selectedThreadKey());
@@ -6662,6 +6734,17 @@ $("sign-out").addEventListener("click", signOut);
 $("enable-notifications").addEventListener("click", enableNotifications);
 $("test-notifications").addEventListener("click", testNotifications);
 $("native-settings-form").addEventListener("submit", saveThreadSettings);
+$("zed-thinking")?.addEventListener("change", () => {
+  const effortSelect = $("zed-thinking-effort");
+  const settings = state.threadSettings;
+  if (!effortSelect || !settings) return;
+  const external = normalizeAgent(settings.agent).kind === "external_acp";
+  const hasEfforts = !external && Array.isArray(settings.thinking_efforts) && settings.thinking_efforts.length > 0;
+  const busy = state.threadStatus && state.threadStatus !== "Idle";
+  const editable = state.capabilities.includes("thread.settings") && state.capabilities.includes("thread.settings.update")
+    && settings.editable !== false && !external && !busy && !state.settingsBusy;
+  effortSelect.disabled = !editable || !hasEfforts || (settings.thinking_can_disable && !$("zed-thinking").checked);
+});
 $("rename-session").addEventListener("click", () => renameSelectedSession().catch((error) => notice(error.message)));
 $("unexpose-session").addEventListener("click", () => unexposeSelectedSession().catch((error) => notice(error.message)));
 function selectSettingsCategory(name, focus = false) {
@@ -6934,7 +7017,7 @@ $("file-preview-back").addEventListener("click", () => {
 });
 
 function terminalRecoveryKey() { return `zedlink.terminal.${state.gatewayId}.${state.targetId}.${state.instanceId}.${state.epoch}.${state.threadId}`; }
-function promptDraftKey() { return `zedlink.draft.${state.gatewayId}.${state.targetId}.${state.threadId}`; }
+function promptDraftKey(threadId = state.threadId) { return `zedlink.draft.${state.gatewayId}.${state.targetId}.${threadId}`; }
 let terminalWrap = safeStore.read("zedlink.terminalWrap") === null ? matchMedia("(max-width: 760px)").matches : safeStore.read("zedlink.terminalWrap") === "true";
 function renderTerminalWrap() {
   $("terminal-output").classList.toggle("wrap-output", terminalWrap);

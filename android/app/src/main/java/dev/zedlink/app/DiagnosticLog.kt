@@ -11,6 +11,7 @@ import java.text.SimpleDateFormat
 import java.util.Date
 import java.util.Locale
 import java.util.TimeZone
+import java.util.concurrent.Executors
 
 /**
  * Local-only, strictly sanitized ring-buffer diagnostic log and crash capture.
@@ -31,9 +32,19 @@ object DiagnosticLog {
     private val PRIVATE_IP_RE = Regex(
         "\\b(?:10\\.\\d{1,3}\\.\\d{1,3}\\.\\d{1,3}|192\\.168\\.\\d{1,3}\\.\\d{1,3}|172\\.(?:1[6-9]|2\\d|3[0-1])\\.\\d{1,3}\\.\\d{1,3}|100\\.(?:6[4-9]|[7-9]\\d|1[0-1]\\d|12[0-7])\\.\\d{1,3}\\.\\d{1,3})\\b",
     )
+    private val PRIVATE_HOST_RE = Regex(
+        "(?i)\\b[a-z0-9-]+(?:\\.[a-z0-9-]+)*\\.(?:shares\\.zrok\\.io|zrok\\.io|ts\\.net|local)\\b",
+    )
+    // Match IPv6 literals (>= 3 colons, compressed "::", or hex-letter groups) without touching HH:MM:SS timestamps.
+    private val IPV6_RE = Regex(
+        "(?i)(?<![0-9a-f:])(?:(?:[0-9a-f]{1,4}:){3,7}[0-9a-f]{1,4}|(?:[0-9a-f]{1,4}:){1,7}:|:(?::[0-9a-f]{1,4}){1,7}|(?:[0-9a-f]{1,4}:){1,6}:[0-9a-f]{1,4}|(?:[0-9a-f]{1,4}:){1,5}(?::[0-9a-f]{1,4}){1,2}|(?:[0-9a-f]{1,4}:){1,4}(?::[0-9a-f]{1,4}){1,3}|(?:[0-9a-f]{1,4}:){1,3}(?::[0-9a-f]{1,4}){1,4}|(?:[0-9a-f]{1,4}:){1,2}(?::[0-9a-f]{1,4}){1,5}|[0-9a-f]{1,4}:(?::[0-9a-f]{1,4}){1,6}|::1)(?![0-9a-f:])",
+    )
 
     private val lock = Any()
     private val memoryRing = ArrayDeque<String>(MAX_LINES)
+    private val writeExecutor = Executors.newSingleThreadExecutor { runnable ->
+        Thread(runnable, "zedlink-diag-log").apply { isDaemon = true }
+    }
     @Volatile private var appContext: Context? = null
     @Volatile private var crashHandlerInstalled = false
 
@@ -47,6 +58,8 @@ object DiagnosticLog {
             .replace(BEARER_RE, "Bearer <redacted>")
             .replace(URL_RE, "<url>")
             .replace(LONG_HEX_RE, "<hex>")
+            .replace(PRIVATE_HOST_RE, "<host>")
+            .replace(IPV6_RE, "<ip>")
             .replace(PRIVATE_IP_RE, "<ip>")
         return if (redacted.length <= MAX_LINE_CHARS) redacted else redacted.take(MAX_LINE_CHARS - 1) + "…"
     }
@@ -85,13 +98,16 @@ object DiagnosticLog {
     fun record(category: String, message: String, nowMs: Long = System.currentTimeMillis()) {
         val entry = "${formatTimestamp(nowMs)} [$category] ${sanitize(message)}"
         val ctx = appContext
-        synchronized(lock) {
+        val snapshot = synchronized(lock) {
             while (memoryRing.size >= MAX_LINES) memoryRing.removeFirst()
             memoryRing.addLast(entry)
-            if (ctx != null) {
+            if (ctx != null) memoryRing.joinToString("\n") + "\n" else null
+        }
+        if (ctx != null && snapshot != null) {
+            writeExecutor.execute {
                 runCatching {
                     val dir = File(ctx.cacheDir, LOG_DIR).apply { mkdirs() }
-                    File(dir, LOG_FILE).writeText(memoryRing.joinToString("\n") + "\n", Charsets.UTF_8)
+                    File(dir, LOG_FILE).writeText(snapshot, Charsets.UTF_8)
                 }
             }
         }

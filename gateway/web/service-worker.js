@@ -1,6 +1,6 @@
 "use strict";
 
-const SHELL_CACHE = "zedlink-shell-v103";
+const SHELL_CACHE = "zedlink-shell-v104";
 const SHELL = [
   "/",
   "/style.css",
@@ -28,7 +28,7 @@ self.addEventListener("fetch", (event) => {
   const url = new URL(event.request.url);
   if (event.request.method !== "GET" || url.origin !== self.location.origin || url.pathname.startsWith("/v1/")) return;
   event.respondWith(fetch(event.request).then((response) => {
-    if (response.ok && SHELL.includes(url.pathname)) {
+    if (response.ok && SHELL.includes(url.pathname) && !url.search) {
       const copy = response.clone();
       event.waitUntil(caches.open(SHELL_CACHE).then((cache) => cache.put(event.request, copy)));
     }

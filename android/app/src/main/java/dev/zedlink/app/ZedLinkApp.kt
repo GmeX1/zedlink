@@ -67,6 +67,7 @@ import androidx.compose.ui.text.AnnotatedString
 import androidx.compose.ui.text.TextStyle
 import androidx.compose.ui.text.font.FontFamily
 import androidx.compose.ui.text.font.FontWeight
+import androidx.compose.ui.text.style.TextAlign
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.text.input.ImeAction
 import androidx.compose.ui.text.input.KeyboardCapitalization
@@ -256,7 +257,7 @@ private fun SessionsScreen(
             }
             if (state.issue.isNotBlank()) Notice(state.issue)
             OutlinedTextField(query, { query = it }, modifier = Modifier.fillMaxWidth().padding(horizontal = 16.dp, vertical = 8.dp),
-                label = { Text("Search sessions, projects or agents") }, leadingIcon = { Icon(Icons.Default.Search, null) },
+                label = { Text("Search sessions or projects", maxLines = 1, overflow = TextOverflow.Ellipsis) }, leadingIcon = { Icon(Icons.Default.Search, null) },
                 trailingIcon = {
                     if (query.isNotEmpty()) IconButton(onClick = { query = "" }) { Icon(Icons.Default.Close, "Clear search") }
                 },
@@ -337,28 +338,31 @@ private fun HistoryDialog(state: AppState, model: ZedLinkViewModel, dismiss: () 
     val filtered = state.historyThreads.filter { entry ->
         search.isBlank() || "${entry.title} ${entry.projectName.orEmpty()} ${entry.projectRoot.orEmpty()}".contains(search, true)
     }
-    Dialog(onDismissRequest = dismiss, properties = DialogProperties(usePlatformDefaultWidth = false)) {
-        Surface(Modifier.fillMaxSize().safeDrawingPadding(), color = Black) {
-            Column(Modifier.fillMaxSize()) {
-                Row(Modifier.fillMaxWidth().padding(horizontal = 8.dp, vertical = 8.dp), verticalAlignment = Alignment.CenterVertically) {
-                    IconButton(onClick = dismiss) { Icon(Icons.Default.Close, "Close history", tint = Ink) }
-                    Text("Saved chat history", fontWeight = FontWeight.SemiBold, fontSize = 18.sp, modifier = Modifier.weight(1f))
-                    IconButton(onClick = model::loadHistoryList, enabled = !state.historyLoading) {
-                        Icon(Icons.Default.Refresh, "Refresh history", tint = Ink)
-                    }
+    FullscreenDialog(onDismissRequest = dismiss) {
+        Column(Modifier.fillMaxSize()) {
+            Row(Modifier.fillMaxWidth().padding(horizontal = 8.dp, vertical = 8.dp), verticalAlignment = Alignment.CenterVertically) {
+                IconButton(onClick = dismiss) { Icon(Icons.Default.Close, "Close history", tint = Ink) }
+                Text("Saved chat history", fontWeight = FontWeight.SemiBold, fontSize = 18.sp, modifier = Modifier.weight(1f))
+                IconButton(onClick = model::loadHistoryList, enabled = !state.historyLoading) {
+                    Icon(Icons.Default.Refresh, "Refresh history", tint = Ink)
                 }
-                HorizontalDivider(color = Line)
-                OutlinedTextField(
-                    search, { search = it },
-                    modifier = Modifier.fillMaxWidth().padding(horizontal = 16.dp, vertical = 8.dp),
-                    label = { Text("Search saved chats or projects") },
-                    leadingIcon = { Icon(Icons.Default.Search, null) },
-                    trailingIcon = { if (search.isNotEmpty()) IconButton(onClick = { search = "" }) { Icon(Icons.Default.Close, "Clear") } },
-                    singleLine = true, shape = RoundedCornerShape(14.dp),
-                )
-                if (state.historyError.isNotBlank()) Notice(state.historyError)
-                if (state.historyLoading || state.historyOpeningId != null) LinearProgressIndicator(Modifier.fillMaxWidth())
-                LazyColumn(Modifier.weight(1f).fillMaxWidth(), contentPadding = PaddingValues(16.dp), verticalArrangement = Arrangement.spacedBy(8.dp)) {
+            }
+            HorizontalDivider(color = Line)
+            OutlinedTextField(
+                search, { search = it },
+                modifier = Modifier.fillMaxWidth().padding(horizontal = 16.dp, vertical = 8.dp),
+                label = { Text("Search saved chats or projects") },
+                leadingIcon = { Icon(Icons.Default.Search, null) },
+                trailingIcon = { if (search.isNotEmpty()) IconButton(onClick = { search = "" }) { Icon(Icons.Default.Close, "Clear") } },
+                singleLine = true, shape = RoundedCornerShape(14.dp),
+            )
+            if (state.historyError.isNotBlank()) Notice(state.historyError)
+            if (state.historyLoading || state.historyOpeningId != null) LinearProgressIndicator(Modifier.fillMaxWidth())
+            LazyColumn(
+                Modifier.weight(1f).fillMaxWidth(),
+                contentPadding = PaddingValues(start = 16.dp, top = 16.dp, end = 16.dp, bottom = 24.dp),
+                verticalArrangement = Arrangement.spacedBy(8.dp),
+            ) {
                     if (!state.historyLoading && filtered.isEmpty()) {
                         item {
                             Text(
@@ -389,7 +393,6 @@ private fun HistoryDialog(state: AppState, model: ZedLinkViewModel, dismiss: () 
                             }
                             if (meta.isNotBlank()) Text(meta, color = Muted, fontSize = 12.sp)
                         }
-                    }
                 }
             }
         }
@@ -523,9 +526,13 @@ private fun ConversationScreen(state: AppState, model: ZedLinkViewModel) {
     val snapshot = state.snapshot?.takeIf { it.threadId == state.selectedThreadId }
     val context = LocalContext.current
     val imageScope = rememberCoroutineScope()
-    var showImages by remember(projectAccessScope(state), state.live) { mutableStateOf(false) }
+    var showImages by remember(projectAccessScope(state)) { mutableStateOf(false) }
+    var viewingImage by remember(projectAccessScope(state)) { mutableStateOf<ImageSource?>(null) }
     if (showImages && snapshot != null && "thread.image" in state.capabilities) {
         ConversationImages(snapshot, model) { showImages = false }
+    }
+    viewingImage?.let { source ->
+        ImageViewer(source, model) { viewingImage = null }
     }
     var imageToReview by remember(state.selectedThreadId) { mutableStateOf<Bitmap?>(null) }
     var imageLoading by remember { mutableStateOf(false) }
@@ -565,7 +572,7 @@ private fun ConversationScreen(state: AppState, model: ZedLinkViewModel) {
         confirmButton = { TextButton(onClick = model::confirmLocalCommand) { Text("Run /${command.name}") } },
         dismissButton = { TextButton(onClick = model::dismissLocalCommand) { Text("Cancel") } }) }
     var showClipboard by remember(state.selectedThreadId) { mutableStateOf(false) }
-    if (showClipboard) RemoteClipboardDialog(state, model, model::setDraft, { showClipboard = false }, "prompt")
+    if (showClipboard) RemoteClipboardDialog(state, model, model::replaceDraft, { showClipboard = false }, "prompt")
     var showActions by remember(state.selectedThreadId) { mutableStateOf(false) }
     var searchOpen by rememberSaveable(state.selectedThreadId) { mutableStateOf(false) }
     var showRename by remember(state.selectedThreadId) { mutableStateOf(false) }
@@ -586,20 +593,31 @@ private fun ConversationScreen(state: AppState, model: ZedLinkViewModel) {
             else -> model.closeThread()
         }
     }
-    if (showAgentHistory) Dialog(onDismissRequest = { showAgentHistory = false }) {
-        Column(Modifier.fillMaxWidth().heightIn(max = 600.dp).background(Black)) {
-            Row(Modifier.fillMaxWidth().padding(12.dp), verticalAlignment = Alignment.CenterVertically) {
-                Text("Agent history", modifier = Modifier.weight(1f)); TextButton(onClick = { showAgentHistory = false }) { Text("Close") }
-            }
-            LazyColumn { items(snapshot?.subagents.orEmpty(), key = { it.id }) { child ->
-                TextButton(onClick = { historyChildId = child.id; showAgentHistory = false }, modifier = Modifier.fillMaxWidth()) {
-                    Column(Modifier.fillMaxWidth()) { Text(child.title); Text(child.status, color = Muted, style = monoLabel()) }
+    if (showAgentHistory) AlertDialog(
+        onDismissRequest = { showAgentHistory = false },
+        title = { Text("Agent history") },
+        text = {
+            LazyColumn(Modifier.fillMaxWidth().heightIn(max = 460.dp)) {
+                items(snapshot?.subagents.orEmpty(), key = { it.id }) { child ->
+                    TextButton(
+                        onClick = { historyChildId = child.id; showAgentHistory = false },
+                        modifier = Modifier.fillMaxWidth(),
+                        contentPadding = PaddingValues(horizontal = 4.dp, vertical = 8.dp),
+                    ) {
+                        Column(Modifier.fillMaxWidth()) {
+                            Text(child.title)
+                            Text(child.status, color = Muted, style = monoLabel())
+                        }
+                    }
+                }
+                if (snapshot?.subagents.isNullOrEmpty()) item {
+                    Text("No parallel agents in this conversation yet.", color = Muted)
                 }
             }
-                if (snapshot?.subagents.isNullOrEmpty()) item { Text("No parallel agents in this conversation yet.", modifier = Modifier.padding(16.dp), color = Muted) }
-            }
-        }
-    }
+        },
+        confirmButton = { TextButton(onClick = { showAgentHistory = false }) { Text("Close") } },
+        containerColor = Surface,
+    )
     historyChildId?.let { id -> SubagentReader(id, model) { historyChildId = null } }
     var showAgentSettings by remember(state.selectedThreadId) { mutableStateOf(false) }
     if (showAgentSettings) AgentSettingsDialog(state, model) { showAgentSettings = false }
@@ -628,8 +646,8 @@ private fun ConversationScreen(state: AppState, model: ZedLinkViewModel) {
                             onClick = { showActions = false; showImages = true },
                         )
                     }
-                    DropdownMenuItem(text = { Text("Agent history") }, onClick = { showActions = false; showAgentHistory = true })
-                    DropdownMenuItem(text = { Text("Agent settings") }, onClick = { showActions = false; showAgentSettings = true })
+                    DropdownMenuItem(text = { Text("Agent history") }, leadingIcon = { Icon(Icons.Default.History, null) }, onClick = { showActions = false; showAgentHistory = true })
+                    DropdownMenuItem(text = { Text("Agent settings") }, leadingIcon = { Icon(Icons.Default.Tune, null) }, onClick = { showActions = false; showAgentSettings = true })
                     if (state.pendingReview && !state.sending) {
                         DropdownMenuItem(text = { Text("Check delivery") }, onClick = { showActions = false; model.restoreReceipt() })
                         DropdownMenuItem(text = { Text("I checked Zed · clear locally") }, onClick = { showActions = false; model.acknowledgeReceipt() })
@@ -657,7 +675,7 @@ private fun ConversationScreen(state: AppState, model: ZedLinkViewModel) {
             else Messages(snapshot, model, searchOpen, { searchOpen = false }, {
                 showContextPage = "Changes"
                 model.loadProjectContext(openDiff = true)
-            }, Modifier.fillMaxSize())
+            }, onOpenImage = { viewingImage = it }, modifier = Modifier.fillMaxSize())
             if (state.issue.isNotBlank()) {
                 Notice(
                     text = state.issue,
@@ -852,7 +870,11 @@ internal fun ProjectContextScreen(state: AppState, model: ZedLinkViewModel, init
                     when (page) {
                         "Files" -> {
                             Text("PROJECT FILES", style = monoLabel(), modifier = Modifier.padding(top = 12.dp))
-                            TextButton(onClick = { fullFiles = true }) { Icon(Icons.Default.FolderOpen, null); Text("Browse files and folders") }
+                            TextButton(onClick = { fullFiles = true }) {
+                                Icon(Icons.Default.FolderOpen, null)
+                                Spacer(Modifier.width(8.dp))
+                                Text("Browse files and folders")
+                            }
                         }
                         "Changes" -> {
                             if (state.live) state.editReview?.let { EditReviewCard(it, model) }
@@ -1021,7 +1043,7 @@ private fun ConversationPhase(state: AppState, snapshot: ThreadSnapshot?) {
 }
 
 @Composable
-private fun Messages(snapshot: ThreadSnapshot, model: ZedLinkViewModel, searchOpen: Boolean, closeSearch: () -> Unit, openChanges: () -> Unit, modifier: Modifier = Modifier) {
+private fun Messages(snapshot: ThreadSnapshot, model: ZedLinkViewModel, searchOpen: Boolean, closeSearch: () -> Unit, openChanges: () -> Unit, onOpenImage: (ImageSource) -> Unit, modifier: Modifier = Modifier) {
     var selectedChildId by remember(snapshot.threadId) { mutableStateOf<String?>(null) }
     val list = rememberLazyListState()
     val scrollScope = rememberCoroutineScope()
@@ -1145,7 +1167,8 @@ private fun Messages(snapshot: ThreadSnapshot, model: ZedLinkViewModel, searchOp
                 }
                 if (model.state.live && "thread.image" in model.state.capabilities) {
                     meta?.imageIds?.forEach { id ->
-                        ImageThumbnail(ImageSource(projectAccessScope(model.state), absoluteIndex, id), model)
+                        val imageSource = ImageSource(projectAccessScope(model.state), absoluteIndex, id)
+                        ImageThumbnail(imageSource, model, onOpen = { onOpenImage(imageSource) })
                     }
                 }
                 snapshot.rewindPoints.firstOrNull { it.entryIndex == absoluteIndex }?.let { point ->
@@ -1614,7 +1637,7 @@ private fun Composer(
             }
         }
         val finish: @Composable () -> Unit = {
-            VoiceDraftButton(draft, "${state.targetId}.${state.instanceId}.${state.epoch}.${state.selectedThreadId}", model::setDraft)
+            VoiceDraftButton(draft, "${state.targetId}.${state.instanceId}.${state.epoch}.${state.selectedThreadId}", model::replaceDraft)
             if (canCancel && sendEnabled) {
                 IconButton(
                     onClick = { confirmStop = false; submit() },
@@ -1689,9 +1712,11 @@ private fun ComposerDraftField(
         }
     }
     // Sync from ViewModel only on external changes (remote draft sync, clear after send, voice/command insert).
-    LaunchedEffect(modelDraft) {
-        if (textFieldState.text.toString() != modelDraft) {
-            textFieldState.setTextAndPlaceCursorAtEnd(modelDraft)
+    val externalRevision = model.externalDraftRevision
+    LaunchedEffect(threadKey, externalRevision) {
+        val target = model.draftText
+        if (textFieldState.text.toString() != target) {
+            textFieldState.setTextAndPlaceCursorAtEnd(target)
         }
     }
     val latestOnReceiveImageUri by rememberUpdatedState(onReceiveImageUri)
@@ -1956,7 +1981,11 @@ private fun TerminalScreen(state: AppState, model: ZedLinkViewModel) {
                         Text("No terminals open", fontWeight = FontWeight.SemiBold)
                         if ("terminal.create" in state.capabilities) TextButton(onClick = { model.createTerminal() }, enabled = state.live && !state.creatingTerminal) {
                             Text(if (state.creatingTerminal) "Starting terminal…" else "New terminal")
-                        } else Text("Open a terminal in desktop Zed. Remote creation requires an updated bridge and terminal viewing/input permissions.", color = Muted)
+                        } else Text(
+                            "Open a terminal in desktop Zed. Remote creation requires an updated bridge and terminal viewing/input permissions.",
+                            color = Muted,
+                            textAlign = TextAlign.Center,
+                        )
                     } else BoxWithConstraints(Modifier.fillMaxSize()) {
                         val columns = (((maxWidth.value - 20f) / (terminalFontSize * 0.62f)).toInt()).coerceIn(24, 120)
                         val rows = (((maxHeight.value - 20f) / (terminalFontSize + 4f)).toInt()).coerceIn(8, 80)
@@ -2061,8 +2090,8 @@ private fun SubagentReader(childId: String, model: ZedLinkViewModel, dismiss: ()
     var following by remember(childId) { mutableStateOf(true) }
     LaunchedEffect(list) { snapshotFlow { list.isScrollInProgress to list.canScrollForward }.collect { (scrolling, canScroll) -> if (scrolling) following = !canScroll } }
     LaunchedEffect(child?.entries, following) { if (following && list.layoutInfo.totalItemsCount > 0) list.scrollToItem(list.layoutInfo.totalItemsCount - 1) }
-    Dialog(onDismissRequest = dismiss, properties = DialogProperties(usePlatformDefaultWidth = false, decorFitsSystemWindows = false)) {
-        Column(Modifier.fillMaxSize().background(Black).windowInsetsPadding(WindowInsets.safeDrawing)) {
+    FullscreenDialog(onDismissRequest = dismiss) {
+        Column(Modifier.fillMaxSize()) {
             Row(Modifier.fillMaxWidth().padding(horizontal = 12.dp), verticalAlignment = Alignment.CenterVertically) {
                 TextButton(onClick = dismiss) { Text("← Back") }
                 Text(child?.title ?: "Agent unavailable", modifier = Modifier.weight(1f), maxLines = 2, overflow = TextOverflow.Ellipsis)
@@ -2085,7 +2114,7 @@ private fun SubagentReader(childId: String, model: ZedLinkViewModel, dismiss: ()
                 if (!following) TextButton(onClick = { following = true }, modifier = Modifier.fillMaxWidth()) { Text("Latest ↓") }
                 HorizontalDivider(color = Line)
                 Row(Modifier.fillMaxWidth().padding(horizontal = 12.dp), horizontalArrangement = Arrangement.SpaceBetween) {
-                    TextButton(onClick = { model.setDraft("Use the native spawn_agent tool with session_id \"${child.id}\" to continue this existing child agent. Return its result in this conversation:\n\nTask: "); dismiss() }) { Text("Continue agent") }
+                    TextButton(onClick = { model.replaceDraft("Use the native spawn_agent tool with session_id \"${child.id}\" to continue this existing child agent. Return its result in this conversation:\n\nTask: "); dismiss() }) { Text("Continue agent") }
                     if (child.currentTurnId != null && "subagent.cancel" in model.state.capabilities) TextButton(onClick = { model.cancelSubagent(child) }) { Text("Stop agent", color = Warning) }
                 }
             } else Spacer(Modifier.weight(1f))

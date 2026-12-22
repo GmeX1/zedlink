@@ -18,6 +18,7 @@ import androidx.compose.foundation.gestures.detectDragGestures
 import androidx.compose.foundation.layout.*
 import androidx.compose.material3.*
 import androidx.compose.runtime.*
+import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.geometry.Offset
 import androidx.compose.ui.graphics.Color
@@ -29,6 +30,7 @@ import java.io.ByteArrayOutputStream
 import kotlin.math.max
 import kotlin.math.roundToInt
 import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
 
 internal data class ExifTransform(val degrees: Float, val scaleX: Float = 1f, val scaleY: Float = 1f) {
@@ -116,71 +118,98 @@ internal suspend fun loadPromptBitmap(context: Context, uri: Uri): Bitmap? = wit
 }
 
 internal fun promptJpeg(bitmap: Bitmap, strokes: List<List<Offset>> = emptyList()): ByteArray? {
-    val result = bitmap.copy(Bitmap.Config.ARGB_8888, true)
-    if (strokes.isNotEmpty()) {
-        val canvas = AndroidCanvas(result)
-        val paint = Paint(Paint.ANTI_ALIAS_FLAG).apply {
-            color = AndroidColor.rgb(255, 93, 104)
-            style = Paint.Style.STROKE
-            strokeCap = Paint.Cap.ROUND
-            strokeJoin = Paint.Join.ROUND
-            strokeWidth = max(4f, result.width / 120f)
-        }
-        strokes.forEach { points ->
-            points.zipWithNext().forEach { (from, to) ->
-                canvas.drawLine(from.x * result.width, from.y * result.height, to.x * result.width, to.y * result.height, paint)
+    val result = bitmap.copy(Bitmap.Config.ARGB_8888, true) ?: return null
+    try {
+        if (strokes.isNotEmpty()) {
+            val canvas = AndroidCanvas(result)
+            val paint = Paint(Paint.ANTI_ALIAS_FLAG).apply {
+                color = AndroidColor.rgb(255, 93, 104)
+                style = Paint.Style.STROKE
+                strokeCap = Paint.Cap.ROUND
+                strokeJoin = Paint.Join.ROUND
+                strokeWidth = max(4f, result.width / 120f)
+            }
+            strokes.forEach { points ->
+                points.zipWithNext().forEach { (from, to) ->
+                    canvas.drawLine(from.x * result.width, from.y * result.height, to.x * result.width, to.y * result.height, paint)
+                }
             }
         }
+        for (quality in listOf(88, 78, 68, 58, 48, 36)) {
+            val output = ByteArrayOutputStream()
+            result.compress(Bitmap.CompressFormat.JPEG, quality, output)
+            if (output.size() <= 1024 * 1024) return output.toByteArray()
+        }
+        return null
+    } finally {
+        result.recycle()
     }
-    for (quality in listOf(88, 78, 68, 58, 48, 36)) {
-        val output = ByteArrayOutputStream()
-        result.compress(Bitmap.CompressFormat.JPEG, quality, output)
-        if (output.size() <= 1024 * 1024) return output.toByteArray()
-    }
-    return null
 }
 
 @Composable
 internal fun ImageAnnotationDialog(bitmap: Bitmap, close: () -> Unit, attach: (ByteArray) -> Unit) {
     val strokes = remember(bitmap) { mutableStateListOf<List<Offset>>() }
     var active by remember(bitmap) { mutableStateOf<List<Offset>>(emptyList()) }
+    var encoding by remember(bitmap) { mutableStateOf(false) }
+    var encodeError by remember(bitmap) { mutableStateOf("") }
+    val scope = rememberCoroutineScope()
     AlertDialog(
         onDismissRequest = close,
         title = { Text("Review image") },
         text = {
             Column(verticalArrangement = Arrangement.spacedBy(10.dp)) {
                 Text("Draw to mark an area, or attach the image as it is.", color = Muted, style = MaterialTheme.typography.bodySmall)
-                Box(Modifier.fillMaxWidth().aspectRatio(bitmap.width.toFloat() / bitmap.height.coerceAtLeast(1)).background(Color.Black)) {
-                    Image(bitmap.asImageBitmap(), null, Modifier.fillMaxSize(), contentScale = ContentScale.FillBounds)
-                    Canvas(Modifier.fillMaxSize().pointerInput(bitmap, strokes.size) {
-                        detectDragGestures(
-                            onDragStart = { point -> active = listOf(Offset(point.x / size.width, point.y / size.height)) },
-                            onDrag = { change, _ ->
-                                change.consume()
-                                active = active + Offset(change.position.x / size.width, change.position.y / size.height)
-                            },
-                            onDragEnd = { if (active.size > 1) strokes += active; active = emptyList() },
-                            onDragCancel = { active = emptyList() },
-                        )
-                    }) {
-                        (strokes.toList() + listOf(active)).filter { it.size > 1 }.forEach { points ->
-                            points.zipWithNext().forEach { (from, to) ->
-                                drawLine(Color(0xffff5d68), Offset(from.x * size.width, from.y * size.height),
-                                    Offset(to.x * size.width, to.y * size.height), strokeWidth = 4.dp.toPx())
+                Box(Modifier.fillMaxWidth().heightIn(max = 360.dp), contentAlignment = Alignment.Center) {
+                    Box(Modifier.aspectRatio(bitmap.width.toFloat() / bitmap.height.coerceAtLeast(1)).background(Color.Black)) {
+                        Image(bitmap.asImageBitmap(), null, Modifier.fillMaxSize(), contentScale = ContentScale.FillBounds)
+                        Canvas(Modifier.fillMaxSize().pointerInput(bitmap, strokes.size) {
+                            detectDragGestures(
+                                onDragStart = { point -> active = listOf(Offset(point.x / size.width, point.y / size.height)) },
+                                onDrag = { change, _ ->
+                                    change.consume()
+                                    active = active + Offset(change.position.x / size.width, change.position.y / size.height)
+                                },
+                                onDragEnd = { if (active.size > 1) strokes += active; active = emptyList() },
+                                onDragCancel = { active = emptyList() },
+                            )
+                        }) {
+                            (strokes.toList() + listOf(active)).filter { it.size > 1 }.forEach { points ->
+                                points.zipWithNext().forEach { (from, to) ->
+                                    drawLine(Color(0xffff5d68), Offset(from.x * size.width, from.y * size.height),
+                                        Offset(to.x * size.width, to.y * size.height), strokeWidth = 4.dp.toPx())
+                                }
                             }
                         }
                     }
                 }
+                if (encodeError.isNotBlank()) {
+                    Text(encodeError, color = MaterialTheme.colorScheme.error, style = MaterialTheme.typography.bodySmall)
+                }
                 Row(Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.End) {
-                    TextButton(onClick = { if (strokes.isNotEmpty()) strokes.removeAt(strokes.lastIndex) }, enabled = strokes.isNotEmpty()) { Text("Undo") }
-                    TextButton(onClick = { strokes.clear(); active = emptyList() }, enabled = strokes.isNotEmpty() || active.isNotEmpty()) { Text("Clear") }
+                    TextButton(onClick = { if (strokes.isNotEmpty()) strokes.removeAt(strokes.lastIndex) }, enabled = !encoding && strokes.isNotEmpty()) { Text("Undo") }
+                    TextButton(onClick = { strokes.clear(); active = emptyList() }, enabled = !encoding && (strokes.isNotEmpty() || active.isNotEmpty())) { Text("Clear") }
                 }
             }
         },
         confirmButton = {
-            Button(onClick = { promptJpeg(bitmap, strokes)?.let(attach) }, shape = androidx.compose.ui.graphics.RectangleShape) { Text("ATTACH") }
+            Button(
+                enabled = !encoding,
+                onClick = {
+                    if (encoding) return@Button
+                    encoding = true
+                    encodeError = ""
+                    val strokeSnapshot = strokes.map { it.toList() }
+                    scope.launch {
+                        val jpeg = withContext(Dispatchers.Default) { promptJpeg(bitmap, strokeSnapshot) }
+                        encoding = false
+                        if (jpeg != null) attach(jpeg)
+                        else encodeError = "Image is still larger than 1 MiB after compression. Crop or choose a smaller image."
+                    }
+                },
+                shape = androidx.compose.ui.graphics.RectangleShape,
+            ) { Text(if (encoding) "ENCODING…" else "ATTACH") }
         },
-        dismissButton = { TextButton(onClick = close) { Text("CANCEL") } },
+        dismissButton = { TextButton(onClick = close, enabled = !encoding) { Text("CANCEL") } },
         containerColor = Surface,
     )
 }

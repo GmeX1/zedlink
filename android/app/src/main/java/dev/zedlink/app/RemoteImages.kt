@@ -81,7 +81,7 @@ internal fun decodeImagePayload(response: JSONObject): ImagePayload {
 }
 
 @Composable
-private fun FullscreenDialog(onDismissRequest: () -> Unit, content: @Composable () -> Unit) {
+internal fun FullscreenDialog(onDismissRequest: () -> Unit, content: @Composable () -> Unit) {
     Dialog(
         onDismissRequest = onDismissRequest,
         properties = DialogProperties(usePlatformDefaultWidth = false, decorFitsSystemWindows = false),
@@ -113,32 +113,37 @@ private fun FullscreenDialog(onDismissRequest: () -> Unit, content: @Composable 
 @Composable
 internal fun ConversationImages(snapshot: ThreadSnapshot, model: ZedLinkViewModel, close: () -> Unit) {
     val scope = projectAccessScope(model.state)
+    var viewing by remember(scope) { mutableStateOf<ImageSource?>(null) }
     val images = remember(scope, snapshot.entryStartIndex, snapshot.entryMeta) {
         snapshot.entryMeta.flatMapIndexed { offset, meta ->
             meta?.imageIds.orEmpty().map { ImageSource(scope, snapshot.entryStartIndex + offset, it) }
         }.reversed()
     }
     FullscreenDialog(onDismissRequest = close) {
-        Column(Modifier.fillMaxSize().padding(12.dp)) {
+        Column(Modifier.fillMaxSize().padding(horizontal = 16.dp, vertical = 12.dp)) {
             Row(verticalAlignment = Alignment.CenterVertically) {
                 Text("Conversation images", Modifier.weight(1f), style = MaterialTheme.typography.titleLarge)
                 TextButton(onClick = close) { Text("Done") }
             }
             if (snapshot.hasOlderEntries) {
-                TextButton(onClick = { model.loadEarlierHistory() }) {
+                TextButton(
+                    onClick = { model.loadEarlierHistory() },
+                    contentPadding = PaddingValues(horizontal = 0.dp, vertical = 8.dp),
+                ) {
                     Text("Load earlier messages")
                 }
             }
             if (images.isEmpty()) {
-                Text("No images in loaded messages", color = Muted, modifier = Modifier.padding(12.dp))
+                Text("No images in loaded messages", color = Muted, modifier = Modifier.padding(vertical = 12.dp))
             }
             LazyVerticalGrid(columns = GridCells.Adaptive(144.dp)) {
                 items(images, key = { it.entryIndex.toString() + "-" + it.id }) { source ->
-                    ImageThumbnail(source, model)
+                    ImageThumbnail(source, model, onOpen = { viewing = source })
                 }
             }
         }
     }
+    viewing?.let { source -> ImageViewer(source, model) { viewing = null } }
 }
 
 @Composable
@@ -177,14 +182,16 @@ private fun LoadedImage(
 }
 
 @Composable
-internal fun ImageThumbnail(source: ImageSource, model: ZedLinkViewModel) {
+internal fun ImageThumbnail(source: ImageSource, model: ZedLinkViewModel, onOpen: (() -> Unit)? = null) {
     var viewing by remember(source) { mutableStateOf(false) }
     Surface(
         modifier = Modifier
             .padding(horizontal = 14.dp, vertical = 6.dp)
             .fillMaxWidth()
             .height(156.dp)
-            .clickable(onClickLabel = "Open image") { viewing = true },
+            .clickable(onClickLabel = "Open image") {
+                if (onOpen != null) onOpen() else viewing = true
+            },
         shape = MaterialTheme.shapes.medium,
         color = Surface,
     ) {
@@ -194,7 +201,7 @@ internal fun ImageThumbnail(source: ImageSource, model: ZedLinkViewModel) {
             }
         }
     }
-    if (viewing) ImageViewer(source, model) { viewing = false }
+    if (onOpen == null && viewing) ImageViewer(source, model) { viewing = false }
 }
 
 @Composable
@@ -245,17 +252,19 @@ internal fun ImageViewer(source: ImageSource, model: ZedLinkViewModel, close: ()
                         Surface(color = Surface, modifier = Modifier.fillMaxWidth()) {
                             Row(
                                 Modifier.fillMaxWidth().padding(horizontal = 8.dp, vertical = 6.dp),
-                                horizontalArrangement = Arrangement.SpaceEvenly,
                                 verticalAlignment = Alignment.CenterVertically,
                             ) {
-                                TextButton(onClick = { offset = Offset.Zero; scale = if (scale > 1) 1f else 2f }) {
+                                TextButton(
+                                    onClick = { offset = Offset.Zero; scale = if (scale > 1) 1f else 2f },
+                                    modifier = Modifier.weight(1f),
+                                ) {
                                     Icon(
                                         if (scale > 1) Icons.Default.ZoomOut else Icons.Default.ZoomIn,
                                         contentDescription = null,
                                         modifier = Modifier.size(18.dp),
                                     )
                                     Spacer(Modifier.width(6.dp))
-                                    Text(if (scale > 1) "Fit" else "Zoom")
+                                    Text(if (scale > 1) "Fit" else "Zoom", maxLines = 1)
                                 }
                                 ImageActions(image)
                             }
@@ -268,7 +277,7 @@ internal fun ImageViewer(source: ImageSource, model: ZedLinkViewModel, close: ()
 }
 
 @Composable
-private fun ImageActions(image: ImagePayload) {
+private fun RowScope.ImageActions(image: ImagePayload) {
     val context = LocalContext.current
     val scope = rememberCoroutineScope()
     val extension = image.mime.substringAfter('/')
@@ -291,32 +300,41 @@ private fun ImageActions(image: ImagePayload) {
             Toast.makeText(context, "Image saved", Toast.LENGTH_SHORT).show()
         }
     }
-    TextButton(onClick = { save.launch("zedlink-image." + extension) }) {
+    TextButton(
+        onClick = {
+            runCatching { save.launch("zedlink-image." + extension) }
+                .onFailure { Toast.makeText(context, "Could not export image", Toast.LENGTH_SHORT).show() }
+        },
+        modifier = Modifier.weight(1f),
+    ) {
         Icon(Icons.Default.Download, contentDescription = null, modifier = Modifier.size(18.dp))
         Spacer(Modifier.width(6.dp))
-        Text("Save")
+        Text("Save", maxLines = 1)
     }
-    TextButton(onClick = {
-        perform {
-            val uri = withContext(Dispatchers.IO) {
-                val folder = File(context.cacheDir, "shared-images")
-                check(folder.isDirectory || folder.mkdirs())
-                folder.listFiles()?.filter { it.lastModified() < System.currentTimeMillis() - 3_600_000L }
-                    ?.forEach { it.delete() }
-                val file = File.createTempFile("image-", "." + extension, folder)
-                file.writeBytes(image.bytes)
-                FileProvider.getUriForFile(context, context.packageName + ".fileprovider", file)
+    TextButton(
+        onClick = {
+            perform {
+                val uri = withContext(Dispatchers.IO) {
+                    val folder = File(context.cacheDir, "shared-images")
+                    check(folder.isDirectory || folder.mkdirs())
+                    folder.listFiles()?.filter { it.lastModified() < System.currentTimeMillis() - 3_600_000L }
+                        ?.forEach { it.delete() }
+                    val file = File.createTempFile("image-", "." + extension, folder)
+                    file.writeBytes(image.bytes)
+                    FileProvider.getUriForFile(context, context.packageName + ".fileprovider", file)
+                }
+                val intent = Intent(Intent.ACTION_SEND).apply {
+                    type = image.mime
+                    putExtra(Intent.EXTRA_STREAM, uri)
+                    addFlags(Intent.FLAG_GRANT_READ_URI_PERMISSION)
+                }
+                context.startActivity(Intent.createChooser(intent, "Share image"))
             }
-            val intent = Intent(Intent.ACTION_SEND).apply {
-                type = image.mime
-                putExtra(Intent.EXTRA_STREAM, uri)
-                addFlags(Intent.FLAG_GRANT_READ_URI_PERMISSION)
-            }
-            context.startActivity(Intent.createChooser(intent, "Share image"))
-        }
-    }) {
+        },
+        modifier = Modifier.weight(1f),
+    ) {
         Icon(Icons.Default.Share, contentDescription = null, modifier = Modifier.size(18.dp))
         Spacer(Modifier.width(6.dp))
-        Text("Share")
+        Text("Share", maxLines = 1)
     }
 }

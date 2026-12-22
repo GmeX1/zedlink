@@ -179,11 +179,11 @@ class GatewayClient(
                                 if (status in 300..399) throw GatewayException("Gateway redirects are not allowed.")
                                 val bytes = res.body?.use { responseBody ->
                                     val source = responseBody.source()
-                                    source.request(1_048_577L)
-                                    if (source.buffer.size > 1_048_576L) {
+                                    source.request(4_194_305L)
+                                    if (source.buffer.size > 4_194_304L) {
                                         throw GatewayException("Gateway response was too large.")
                                     }
-                                    source.buffer.clone().readByteArray()
+                                    source.buffer.readByteArray()
                                 } ?: ByteArray(0)
                                 val objectValue = runCatching { JSONObject(bytes.toString(Charsets.UTF_8)) }
                                     .getOrElse { throw GatewayException("Gateway returned an invalid response.") }

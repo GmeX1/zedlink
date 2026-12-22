@@ -143,6 +143,7 @@ object SessionTitleCache {
                     connectTimeoutMs = connectTimeoutMs,
                     readTimeoutMs = 1_400L,
                 )
+                client.verifyIdentity()
                 client.rpc("thread.list")
             }.getOrNull() ?: continue
 
