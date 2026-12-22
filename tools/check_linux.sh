@@ -2,7 +2,7 @@
 set -euo pipefail
 
 project_root="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
-pinned_zed_revision="53049128656d3c46bf910399794d78b2ae83c10e"
+pinned_zed_revision="3b41dc26161f439597e42a189131869c46775d8c"
 
 actual_revision="$(git -C "$project_root/zed-source" rev-parse HEAD)"
 if [[ "$actual_revision" != "$pinned_zed_revision" ]] &&

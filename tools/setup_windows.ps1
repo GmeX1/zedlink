@@ -370,7 +370,7 @@ foreach ($shortcutPath in @(
     $sc = $wsh.CreateShortcut($shortcutPath)
     $sc.TargetPath = $ZedBin
     $sc.WorkingDirectory = $env:USERPROFILE
-    $sc.Description = "Zed v1.32.0 with native ZedLink remote Agent bridge"
+    $sc.Description = "Zed v1.33.0 with native ZedLink remote Agent bridge"
     $sc.IconLocation = "$ZedBin,0"
     $sc.Save()
     Write-Host "Created shortcut: $shortcutPath"

@@ -1,8 +1,106 @@
+diff --git a/Cargo.lock b/Cargo.lock
+index b7fbdc6..f585fa5 100644
+--- a/Cargo.lock
++++ b/Cargo.lock
+@@ -482,7 +482,9 @@ dependencies = [
+  "command_palette_hooks",
+  "component",
+  "context_server",
++ "dap",
+  "db",
++ "debugger_ui",
+  "editor",
+  "eval_utils",
+  "extension",
+@@ -541,7 +543,9 @@ dependencies = [
+  "serde_json",
+  "serde_json_lenient",
+  "settings",
++ "sha2 0.10.9",
+  "shlex 2.0.1",
++ "smol",
+  "streaming_diff",
+  "task",
+  "telemetry",
+@@ -560,6 +564,7 @@ dependencies = [
+  "vim",
+  "watch",
+  "workspace",
++ "worktree",
+  "zed_actions",
+ ]
+ 
+@@ -17043,7 +17048,9 @@ dependencies = [
+  "serde_json",
+  "settings",
+  "shell_command_parser",
++ "smol",
+  "strum 0.28.0",
++ "task",
+  "telemetry",
+  "theme",
+  "theme_settings",
+diff --git a/README.md b/README.md
+index 9f641fb..24840ee 100644
+--- a/README.md
++++ b/README.md
+@@ -1,3 +1,6 @@
++> [!IMPORTANT]
++> Remove this line to confirm you've reviewed this PR before submitting.
++
+ # Zed
+ 
+ [![Zed](https://img.shields.io/endpoint?url=https://raw.githubusercontent.com/zed-industries/zed/main/assets/badge/v0.json)](https://zed.dev)
+diff --git a/assets/settings/default.json b/assets/settings/default.json
+index 6395cf2..dfc89f6 100644
+--- a/assets/settings/default.json
++++ b/assets/settings/default.json
+@@ -3006,6 +3006,40 @@
+   //   - "proxy": "socks5h://localhost:10808"
+   //   - "proxy": "http://127.0.0.1:10809"
+   "proxy": "",
++  // Configure the private local bridge used by ZedLink. Only Agent threads
++  // explicitly exposed with /remote-control become available remotely.
++  "zedlink": {
++    "enabled": false,
++    "state_directory": "",
++    "project_root": "",
++    "allowed_project_roots": [],
++    "allow_all_workspaces": false,
++    "auto_expose": false,
++    "start_gateway_on_launch": true,
++    "manager_path": "",
++    "allow_session_creation": true,
++    "allow_attachments": true,
++    "allow_project_context": true,
++    "allow_git_changes": true,
++    "allow_approval_decisions": true,
++    "allow_agent_settings": true,
++    "allow_terminal_read": false,
++    "allow_terminal_input": false,
++    "allow_task_control": false,
++    "allow_task_start": false,
++    "allow_debugger_read": false,
++    "allow_debugger_start": false,
++    "allow_debugger_control": false,
++    "connection_id": "",
++    "connection_label": "",
++    "connection_provider": "tailscale",
++    "connection_enabled": true,
++    "connection_bind": "",
++    "connection_url": "",
++    "connection_tls_certificate": "",
++    "connection_tls_private_key": "",
++    "connection_origin_tls_name": "",
++  },
+   // Set to configure aliases for the command palette.
+   // When typing a query which is a key of this object, the value will be used instead.
+   //
 diff --git a/crates/acp_thread/src/acp_thread.rs b/crates/acp_thread/src/acp_thread.rs
-index d2bf29b..b15253f 100644
+index 9e6cec6..7668a12 100644
 --- a/crates/acp_thread/src/acp_thread.rs
 +++ b/crates/acp_thread/src/acp_thread.rs
-@@ -4520,6 +4520,15 @@ impl AcpThread {
+@@ -4566,6 +4566,15 @@ impl AcpThread {
          }
      }
  
@@ -49,7 +147,7 @@ index e6be8b3..82fe43e 100644
  git_ui_core.workspace = true
  zed_actions.workspace = true
 diff --git a/crates/agent_ui/src/agent_ui.rs b/crates/agent_ui/src/agent_ui.rs
-index 07de28f..9c7888c 100644
+index 711b46c..4840249 100644
 --- a/crates/agent_ui/src/agent_ui.rs
 +++ b/crates/agent_ui/src/agent_ui.rs
 @@ -35,6 +35,8 @@ pub mod thread_worktree_archive;
@@ -61,7 +159,7 @@ index 07de28f..9c7888c 100644
  
  use std::rc::Rc;
  use std::sync::Arc;
-@@ -679,6 +681,10 @@ pub fn init(
+@@ -686,6 +688,10 @@ pub fn init(
          init_language_model_settings(cx);
      }
      agent_panel::init(cx);
@@ -73,7 +171,7 @@ index 07de28f..9c7888c 100644
      thread_metadata_store::init(cx);
      terminal_thread_metadata_store::init(cx);
 diff --git a/crates/agent_ui/src/completion_provider.rs b/crates/agent_ui/src/completion_provider.rs
-index 3f749bb..4ba4cd9 100644
+index cef5324..1881213 100644
 --- a/crates/agent_ui/src/completion_provider.rs
 +++ b/crates/agent_ui/src/completion_provider.rs
 @@ -199,6 +199,8 @@ impl PromptContextAction {
@@ -188,10 +286,10 @@ index 5984ffd..99980c1 100644
      /// instead of waiting for generation to fully complete. Only the front
      /// entry's value matters, since messages are delivered in FIFO order.
 diff --git a/crates/agent_ui/src/conversation_view/thread_view.rs b/crates/agent_ui/src/conversation_view/thread_view.rs
-index 7f61b57..79b7691 100644
+index 9a3703c..16838d3 100644
 --- a/crates/agent_ui/src/conversation_view/thread_view.rs
 +++ b/crates/agent_ui/src/conversation_view/thread_view.rs
-@@ -786,6 +786,8 @@ pub struct ThreadView {
+@@ -787,6 +787,8 @@ pub struct ThreadView {
      _sandbox_status_refresh_task: Option<Task<()>>,
      pub hovered_edited_file_buttons: Option<usize>,
      pub current_submission: Option<SubmissionId>,
@@ -200,7 +298,7 @@ index 7f61b57..79b7691 100644
      revealed_unsettled_submissions: HashSet<SubmissionId>,
      submission_reveal_tasks: HashMap<SubmissionId, Task<()>>,
      pub _subscriptions: Vec<Subscription>,
-@@ -1334,6 +1336,8 @@ impl ThreadView {
+@@ -1397,6 +1399,8 @@ impl ThreadView {
              _sandbox_status_refresh_task: None,
              hovered_edited_file_buttons: None,
              current_submission,
@@ -209,7 +307,7 @@ index 7f61b57..79b7691 100644
              revealed_unsettled_submissions,
              submission_reveal_tasks: HashMap::default(),
              message_editor,
-@@ -1453,6 +1457,88 @@ impl ThreadView {
+@@ -1518,6 +1522,88 @@ impl ThreadView {
          }
      }
  
@@ -298,7 +396,7 @@ index 7f61b57..79b7691 100644
      fn run_local_command(
          &mut self,
          command: PromptLocalCommand,
-@@ -1467,6 +1553,19 @@ impl ThreadView {
+@@ -1532,6 +1618,19 @@ impl ThreadView {
              PromptLocalCommand::ThumbsDown => {
                  self.handle_feedback_click(ThreadFeedback::Negative, window, cx);
              }
@@ -318,7 +416,7 @@ index 7f61b57..79b7691 100644
          }
      }
  
-@@ -2235,6 +2334,18 @@ impl ThreadView {
+@@ -2336,6 +2435,18 @@ impl ThreadView {
              return;
          }
  
@@ -334,10 +432,10 @@ index 7f61b57..79b7691 100644
 +            return;
 +        }
 +
+         let thread = &self.thread;
          let message_editor = self.message_editor.clone();
  
-         let is_editor_empty = message_editor.read(cx).is_empty(cx);
-@@ -2313,6 +2424,10 @@ impl ThreadView {
+@@ -2415,6 +2526,10 @@ impl ThreadView {
          self.send_impl(message_editor, window, cx)
      }
  
@@ -348,7 +446,7 @@ index 7f61b57..79b7691 100644
      /// Sends a bare `/command` turn and queues everything the user typed after
      /// it as a follow-up message. The queued remainder auto-processes when the
      /// command turn stops, so e.g. `/compact do X` compacts and then runs `do X`
-@@ -2424,6 +2539,58 @@ impl ThreadView {
+@@ -2526,6 +2641,58 @@ impl ThreadView {
          is_native_command: bool,
          window: &mut Window,
          cx: &mut Context<Self>,
@@ -407,7 +505,7 @@ index 7f61b57..79b7691 100644
      ) {
          let session_id = self.thread.read(cx).session_id().clone();
          let parent_session_id = self.thread.read(cx).parent_session_id().cloned();
-@@ -2512,7 +2679,8 @@ impl ThreadView {
+@@ -2614,7 +2781,8 @@ impl ThreadView {
              }
  
              let turn_start_time = Instant::now();
@@ -417,7 +515,7 @@ index 7f61b57..79b7691 100644
                  thread.action_log().update(cx, |action_log, cx| {
                      for buffer in tracked_buffers {
                          action_log.buffer_read(buffer, cx)
-@@ -2530,16 +2698,25 @@ impl ThreadView {
+@@ -2632,16 +2800,25 @@ impl ThreadView {
                      side = side
                  );
  
@@ -445,7 +543,7 @@ index 7f61b57..79b7691 100644
                  this.sync_generating_indicator(cx);
                  cx.notify();
              });
-@@ -2660,6 +2837,137 @@ impl ThreadView {
+@@ -2765,6 +2942,137 @@ impl ThreadView {
          cx.notify();
      }
  
@@ -583,7 +681,7 @@ index 7f61b57..79b7691 100644
      fn emit_thread_error_telemetry(&self, error: &ThreadError, cx: &mut Context<Self>) {
          let (error_kind, acp_error_code, message): (&str, Option<SharedString>, SharedString) =
              match error {
-@@ -2964,6 +3272,29 @@ impl ThreadView {
+@@ -3069,6 +3377,29 @@ impl ThreadView {
          window: &mut Window,
          cx: &mut Context<Self>,
      ) {
@@ -613,7 +711,7 @@ index 7f61b57..79b7691 100644
          // The ID must be allocated up front so the editor event subscription
          // can capture it before the entry (which owns the subscription) exists.
          let id = self.message_queue.next_id();
-@@ -2997,12 +3328,14 @@ impl ThreadView {
+@@ -3102,12 +3433,14 @@ impl ThreadView {
              id,
              content,
              tracked_buffers,
@@ -628,7 +726,7 @@ index 7f61b57..79b7691 100644
      }
  
      fn handle_queue_editor_event(
-@@ -3067,6 +3400,7 @@ impl ThreadView {
+@@ -3172,6 +3505,7 @@ impl ThreadView {
                      }
                      entry.content = content;
                      entry.tracked_buffers = tracked_buffers;
@@ -636,7 +734,7 @@ index 7f61b57..79b7691 100644
                  }
                  cx.notify();
              })?;
-@@ -3188,6 +3522,7 @@ impl ThreadView {
+@@ -3293,6 +3627,7 @@ impl ThreadView {
              }
          }
  
@@ -644,7 +742,7 @@ index 7f61b57..79b7691 100644
          // A queued message can itself be a built-in command (e.g. the user typed
          // `/compact` while a turn was generating). Detect that so we run it as a
          // command turn without echoing it as a user message, matching the
-@@ -3230,7 +3565,13 @@ impl ThreadView {
+@@ -3335,7 +3670,13 @@ impl ThreadView {
              Ok(Some((entry.content, entry.tracked_buffers)))
          });
  
@@ -659,7 +757,7 @@ index 7f61b57..79b7691 100644
      }
  
      pub fn move_queued_message_to_main_editor(
-@@ -8486,6 +8827,11 @@ impl ThreadView {
+@@ -8680,6 +9021,11 @@ impl ThreadView {
              commands.push(PromptLocalCommand::ThumbsDown);
          }
  
@@ -736,10 +834,10 @@ index 1f0d595..de2049f 100644
      /// Opening slash-command autocomplete must emit
 diff --git a/crates/agent_ui/src/zedlink_probe.rs b/crates/agent_ui/src/zedlink_probe.rs
 new file mode 100644
-index 0000000..f97e9b7
+index 0000000..5b39175
 --- /dev/null
 +++ b/crates/agent_ui/src/zedlink_probe.rs
-@@ -0,0 +1,6798 @@
+@@ -0,0 +1,6791 @@
 +use std::{
 +    cell::{Cell, RefCell},
 +    collections::{HashMap, HashSet, VecDeque},
@@ -3555,16 +3653,9 @@ index 0000000..f97e9b7
 +    else {
 +        return error(&request.request_id, "THREAD_NOT_EXPOSED");
 +    };
-+    let renamed = thread.update(cx, |thread, cx| {
-+        if !thread.can_set_title(cx) {
-+            return false;
-+        }
-+        thread.set_title(title.into(), cx).detach();
-+        true
-+    });
-+    if !renamed {
-+        return error(&request.request_id, "UNSUPPORTED_CAPABILITY");
-+    }
++    thread
++        .update(cx, |thread, cx| thread.set_title(title.into(), cx))
++        .detach();
 +    success(
 +        &request.request_id,
 +        json!({"thread_id": thread_id, "title": title, "outcome": "requested"}),
@@ -7602,10 +7693,10 @@ index 1dff248..141c16c 100644
          &mut self,
          scenario: DebugScenario,
 diff --git a/crates/settings/src/vscode_import.rs b/crates/settings/src/vscode_import.rs
-index 60dece0..b1b37a6 100644
+index 04757dd..f96a42c 100644
 --- a/crates/settings/src/vscode_import.rs
 +++ b/crates/settings/src/vscode_import.rs
-@@ -247,6 +247,7 @@ impl VsCodeSettings {
+@@ -248,6 +248,7 @@ impl VsCodeSettings {
              modeline_lines: None,
              feature_flags: None,
              instrumentation: None,
@@ -7614,10 +7705,10 @@ index 60dece0..b1b37a6 100644
      }
  
 diff --git a/crates/settings_content/src/settings_content.rs b/crates/settings_content/src/settings_content.rs
-index 8e587dc..fc3dee7 100644
+index 68e607f..f50b5ad 100644
 --- a/crates/settings_content/src/settings_content.rs
 +++ b/crates/settings_content/src/settings_content.rs
-@@ -336,6 +336,217 @@ pub struct SettingsContent {
+@@ -504,6 +504,217 @@ pub struct SettingsContent {
      /// Settings for developer-oriented instrumentation tools (profilers,
      /// tracers, etc.) that can be toggled at runtime.
      pub instrumentation: Option<InstrumentationSettingsContent>,
@@ -7835,15 +7926,15 @@ index 8e587dc..fc3dee7 100644
  }
  
  /// Configuration for developer-oriented instrumentation tools that collect
-@@ -413,7 +624,7 @@ fallible_options::flattened_deserialize!(SettingsContent {
+@@ -581,7 +792,7 @@ fallible_options::flattened_deserialize!(SettingsContent {
          journal, log, line_indicator_format, language_models, copilot, outline_panel, project_panel,
          node, proxy, reduce_motion, server_url, credentials_url, session, telemetry, terminal,
          title_bar, vim_mode, calls, which_key, vim, modeline_lines, feature_flags,
 -        instrumentation,
 +        instrumentation, zedlink,
      },
-     defaults: {},
- });
+     // A malformed permission policy must not be dropped in favor of default allowances.
+     defaults: { experimental },
 diff --git a/crates/settings_ui/Cargo.toml b/crates/settings_ui/Cargo.toml
 index 62865a2..3d3c1bb 100644
 --- a/crates/settings_ui/Cargo.toml
@@ -7859,7 +7950,7 @@ index 62865a2..3d3c1bb 100644
  theme.workspace = true
  theme_settings.workspace = true
 diff --git a/crates/settings_ui/src/page_data.rs b/crates/settings_ui/src/page_data.rs
-index f29bcdc..7e1f179 100644
+index f5af877..426a73b 100644
 --- a/crates/settings_ui/src/page_data.rs
 +++ b/crates/settings_ui/src/page_data.rs
 @@ -1,13 +1,22 @@
@@ -9567,7 +9658,7 @@ index f29bcdc..7e1f179 100644
      use feature_flags::FeatureFlagAppExt as _;
  
 diff --git a/crates/settings_ui/src/settings_ui.rs b/crates/settings_ui/src/settings_ui.rs
-index 483a9fe..f1c8e0f 100644
+index 86aab95..7197a7d 100644
 --- a/crates/settings_ui/src/settings_ui.rs
 +++ b/crates/settings_ui/src/settings_ui.rs
 @@ -640,6 +640,7 @@ fn init_renderers(cx: &mut App) {
@@ -9579,7 +9670,7 @@ index 483a9fe..f1c8e0f 100644
          .add_basic_renderer::<settings::StatusStyle>(render_dropdown)
          .add_basic_renderer::<settings::GitPanelClickBehavior>(render_dropdown)
 diff --git a/crates/terminal/src/alacritty.rs b/crates/terminal/src/alacritty.rs
-index 5f47be7..c3cc764 100644
+index 56803d6..21ae5d0 100644
 --- a/crates/terminal/src/alacritty.rs
 +++ b/crates/terminal/src/alacritty.rs
 @@ -18,7 +18,7 @@ use alacritty_terminal::{
@@ -9591,7 +9682,7 @@ index 5f47be7..c3cc764 100644
          search::{Match, RegexIter, RegexSearch},
      },
      tty,
-@@ -985,6 +985,73 @@ pub(super) fn make_content(term: &Term<ZedListener>, last_content: &Content) ->
+@@ -979,6 +979,73 @@ pub(super) fn make_content(term: &Term<ZedListener>, last_content: &Content) ->
      }
  }
  
@@ -9666,10 +9757,10 @@ index 5f47be7..c3cc764 100644
      let start = AlacPoint::new(term.topmost_line(), Column(0));
      let end = AlacPoint::new(term.bottommost_line(), term.last_column());
 diff --git a/crates/terminal/src/terminal.rs b/crates/terminal/src/terminal.rs
-index a2c7c3f..e0e06fd 100644
+index 9d62f87..d508480 100644
 --- a/crates/terminal/src/terminal.rs
 +++ b/crates/terminal/src/terminal.rs
-@@ -2510,6 +2510,11 @@ impl Terminal {
+@@ -2520,6 +2520,11 @@ impl Terminal {
          f(renderable_cells(&term))
      }
  

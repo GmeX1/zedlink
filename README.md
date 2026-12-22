@@ -6,11 +6,11 @@ Continue a desktop Zed Agent conversation from a browser or phone. Expose a thre
 
 ## About this fork (`GmeX1/zedlink`)
 
-This is a maintained fork of [`tjnull/zedlink`](https://github.com/tjnull/zedlink) focused on **Zed `v1.32.0`**, **external ACP agents** (e.g. Google Antigravity, Codex, Claude Code), a **native Android app with Direct LAN / Hotspot + FCM**, and a smooth **mobile PWA + Web Push** workflow.
+This is a maintained fork of [`tjnull/zedlink`](https://github.com/tjnull/zedlink) focused on **Zed `v1.33.0`**, **external ACP agents** (e.g. Google Antigravity, Codex, Claude Code), a **native Android app with Direct LAN / Hotspot + FCM**, and a smooth **mobile PWA + Web Push** workflow.
 
 ### Key differences from upstream
 
-- **Zed `v1.32.0` rebase:** bridge patch rebased cleanly onto Zed `v1.32.0` (`53049128656d`) with `MultiWorkspace` active-window ranking.
+- **Zed `v1.33.0` rebase:** bridge patch rebased cleanly onto Zed `v1.33.0` (`3b41dc26161f`) with `MultiWorkspace` active-window ranking.
 - **Native Android app (`foss` & `fcm` flavors):** full feature parity with the fork PWA — Direct LAN / Phone Hotspot over pinned TLS + mDNS (`_zedlink._tcp`, zero manual CA certificate installation) with automatic failover to remote HTTPS, optional **Firebase Cloud Messaging (FCM HTTP v1)** background push (`fcm` flavor) or zero-Google **`foss` flavor**, multi-workspace badges & picker, all-projects history, ACP settings & thinking-level display (`Gemini 4 Neon High`, etc.), two-way draft sync, clickable Markdown links, copyable code blocks, and native Gboard/IME + Back-gesture navigation.
 - **Zero-friction multi-workspace & auto-expose:** optional `zedlink.auto_expose`, `allow_all_workspaces` / `allowed_project_roots`, project badges on sessions, and a project selector when creating new chats.
 - **Full chat history across all projects:** browse and reopen closed Zed conversations from **History** — including chats from closed projects, loaded cleanly in the background (`OpenMode::Add`) without stealing desktop focus.
