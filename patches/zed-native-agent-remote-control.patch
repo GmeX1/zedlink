@@ -834,10 +834,10 @@ index 1f0d595..de2049f 100644
      /// Opening slash-command autocomplete must emit
 diff --git a/crates/agent_ui/src/zedlink_probe.rs b/crates/agent_ui/src/zedlink_probe.rs
 new file mode 100644
-index 0000000..5b39175
+index 0000000..453def2
 --- /dev/null
 +++ b/crates/agent_ui/src/zedlink_probe.rs
-@@ -0,0 +1,6791 @@
+@@ -0,0 +1,7103 @@
 +use std::{
 +    cell::{Cell, RefCell},
 +    collections::{HashMap, HashSet, VecDeque},
@@ -846,7 +846,7 @@ index 0000000..5b39175
 +    path::{Component, Path, PathBuf},
 +    rc::Rc,
 +    sync::mpsc,
-+    time::Duration,
++    time::{Duration, Instant},
 +};
 +#[cfg(unix)]
 +use std::{
@@ -1035,6 +1035,7 @@ index 0000000..5b39175
 +    submissions: RefCell<HashMap<String, SubmissionRecord>>,
 +    creations: RefCell<HashMap<String, CreationRecord>>,
 +    history_opens: RefCell<HashMap<String, HistoryOpenRecord>>,
++    setting_updates: RefCell<HashSet<String>>,
 +    exposed_threads: RefCell<HashSet<String>>,
 +    unexposed_threads: RefCell<HashSet<String>>,
 +    subscriptions: RefCell<HashMap<String, Subscription>>,
@@ -1149,6 +1150,7 @@ index 0000000..5b39175
 +            "thread.snapshot",
 +            "thread.snapshot.delta",
 +            "thread.history",
++            "thread.image",
 +            "thread.events",
 +            "thread.commands",
 +            "thread.settings",
@@ -1183,6 +1185,7 @@ index 0000000..5b39175
 +                "project.files",
 +                "project.directory",
 +                "project.file",
++                "project.image",
 +                "project.search",
 +            ]);
 +        }
@@ -1245,9 +1248,11 @@ index 0000000..5b39175
 +            {
 +                self.attachments
 +            }
-+            "project.files" | "project.directory" | "project.file" | "project.search" => {
-+                self.project_context
-+            }
++            "project.files"
++            | "project.directory"
++            | "project.file"
++            | "project.image"
++            | "project.search" => self.project_context,
 +            "changes.snapshot" | "changes.diff" | "changes.stage" | "changes.unstage" => {
 +                self.git_changes
 +            }
@@ -1274,6 +1279,7 @@ index 0000000..5b39175
 +struct ThreadEvents {
 +    last_sequence: u64,
 +    last_activity_ms: Option<u64>,
++    running_since: Option<Instant>,
 +    records: VecDeque<Value>,
 +}
 +
@@ -1413,6 +1419,7 @@ index 0000000..5b39175
 +                submissions: RefCell::new(HashMap::new()),
 +                creations: RefCell::new(HashMap::new()),
 +                history_opens: RefCell::new(HashMap::new()),
++                setting_updates: RefCell::new(HashSet::new()),
 +                exposed_threads: RefCell::new(HashSet::new()),
 +                unexposed_threads: RefCell::new(HashSet::new()),
 +                subscriptions: RefCell::new(HashMap::new()),
@@ -1487,6 +1494,41 @@ index 0000000..5b39175
 +
 +    cx.spawn(async move |cx| {
 +        while let Ok(command) = receiver.recv().await {
++            if matches!(
++                command.request.method.as_str(),
++                "thread.image" | "project.image"
++            ) {
++                let request = &command.request;
++                let source = cx.update(|cx| {
++                    auto_expose_loaded_threads(&state, cx);
++                    image_source(request, &state, cx)
++                });
++                let result = match source {
++                    Err(code) => error(&request.request_id, code),
++                    Ok(source) => {
++                        let thumbnail = request.params["thumbnail"].as_bool().unwrap_or(false);
++                        let (source, encoded) = cx
++                            .background_executor()
++                            .spawn(async move {
++                                let result = encode_image(&source, thumbnail);
++                                (source, result)
++                            })
++                            .await;
++                        // Exposure, file permissions or the transcript can change during decoding.
++                        match cx.update(|cx| image_source(request, &state, cx)) {
++                            Ok(current) if current == source => match encoded {
++                                Ok(data) => success(&request.request_id, data),
++                                Err(code) => error(&request.request_id, code),
++                            },
++                            _ => error(&request.request_id, "RESYNC_REQUIRED"),
++                        }
++                    }
++                };
++                if command.response.send(result).is_err() {
++                    log::debug!("ZedLink image request expired");
++                }
++                continue;
++            }
 +            let response_tx = command.response;
 +            let result = cx.update(|cx| handle_request(command.request, &state, &response_tx, cx));
 +            if let Some(result) = result {
@@ -1731,6 +1773,11 @@ index 0000000..5b39175
 +            };
 +            record.last_sequence = sequence;
 +            record.last_activity_ms = now_unix_ms();
++            if thread.read(cx).status() == ThreadStatus::Idle {
++                record.running_since = None;
++            } else {
++                record.running_since.get_or_insert_with(Instant::now);
++            }
 +            record.records.push_back(json!({
 +                "sequence": sequence,
 +                "kind": event_kind(event),
@@ -1755,7 +1802,15 @@ index 0000000..5b39175
 +            }
 +        }
 +    });
-+    state.events.borrow_mut().entry(id.clone()).or_default();
++    {
++        let mut events = state.events.borrow_mut();
++        let record = events.entry(id.clone()).or_default();
++        if thread.read(cx).status() == ThreadStatus::Idle {
++            record.running_since = None;
++        } else {
++            record.running_since.get_or_insert_with(Instant::now);
++        }
++    }
 +    state
 +        .subscriptions
 +        .borrow_mut()
@@ -1891,8 +1946,142 @@ index 0000000..5b39175
 +    )
 +}
 +
-+fn transcript_entry_meta(entry: &AgentThreadEntry, cx: &App) -> Value {
++const MAX_IMAGE_BYTES: usize = 2 * 1024 * 1024;
++
++fn entry_images(entry: &AgentThreadEntry) -> Vec<&std::sync::Arc<gpui::Image>> {
 +    match entry {
++        AgentThreadEntry::UserMessage(message) => message
++            .content
++            .blocks()
++            .filter_map(|block| block.image().map(|(image, _)| image))
++            .take(32)
++            .collect(),
++        AgentThreadEntry::AssistantMessage(message) => message
++            .chunks
++            .iter()
++            .filter_map(|chunk| match chunk {
++                AssistantMessageChunk::Message { block, .. } => Some(block),
++                AssistantMessageChunk::Thought { .. } => None,
++            })
++            .flat_map(|content| content.blocks())
++            .filter_map(|block| block.image().map(|(image, _)| image))
++            .take(32)
++            .collect(),
++        AgentThreadEntry::ToolCall(tool) => tool
++            .content()
++            .iter()
++            .filter_map(|block| block.image().map(|(image, _)| image))
++            .take(32)
++            .collect(),
++        _ => Vec::new(),
++    }
++}
++
++#[derive(PartialEq)]
++enum ImageSource {
++    Entry(std::sync::Arc<gpui::Image>),
++    Project(PathBuf),
++}
++
++fn image_source(
++    request: &ProbeRequest,
++    state: &ProbeState,
++    cx: &App,
++) -> std::result::Result<ImageSource, &'static str> {
++    if !state
++        .permissions
++        .get()
++        .allows(&request.method, &request.params)
++    {
++        return Err("UNSUPPORTED_CAPABILITY");
++    }
++    if request.method == "project.image" {
++        let path = request.params["path"].as_str().ok_or("INVALID_REQUEST")?;
++        let (_, project_root) = exposed_worktree(request, state, cx)?;
++        let absolute = safe_project_entry(path, request, state, cx)?;
++        if absolute != project_root.join(path) {
++            return Err("FILE_UNAVAILABLE");
++        }
++        return Ok(ImageSource::Project(absolute));
++    }
++    let thread = exposed_thread_for_request(request, state, cx)?;
++    let index = request.params["entry_index"]
++        .as_u64()
++        .and_then(|index| usize::try_from(index).ok())
++        .ok_or("INVALID_REQUEST")?;
++    let id = request.params["image_id"]
++        .as_str()
++        .ok_or("INVALID_REQUEST")?;
++    let entry = thread
++        .read(cx)
++        .entries()
++        .get(index)
++        .ok_or("RESYNC_REQUIRED")?;
++    entry_images(entry)
++        .into_iter()
++        .find(|image| image.id.to_string() == id)
++        .map(|image| ImageSource::Entry(image.clone()))
++        .ok_or("RESYNC_REQUIRED")
++}
++
++fn encode_image(source: &ImageSource, thumbnail: bool) -> std::result::Result<Value, &'static str> {
++    let mut file_data = Vec::new();
++    let bytes = match source {
++        ImageSource::Entry(image) => image.bytes.as_slice(),
++        ImageSource::Project(path) => {
++            fs::File::open(path)
++                .and_then(|file| {
++                    file.take((MAX_IMAGE_BYTES + 1) as u64)
++                        .read_to_end(&mut file_data)
++                })
++                .map_err(|_| "FILE_UNAVAILABLE")?;
++            file_data.as_slice()
++        }
++    };
++    if bytes.len() > MAX_IMAGE_BYTES {
++        return Err("IMAGE_TOO_LARGE");
++    }
++    let format = image::guess_format(bytes).map_err(|_| "UNSUPPORTED_FILE")?;
++    let mime = match format {
++        image::ImageFormat::Png => "image/png",
++        image::ImageFormat::Jpeg => "image/jpeg",
++        image::ImageFormat::WebP => "image/webp",
++        _ => return Err("UNSUPPORTED_FILE"),
++    };
++    let mut reader = image::ImageReader::with_format(std::io::Cursor::new(bytes), format);
++    let mut limits = image::Limits::default();
++    limits.max_image_width = Some(8192);
++    limits.max_image_height = Some(8192);
++    limits.max_alloc = Some(96 * 1024 * 1024);
++    reader.limits(limits);
++    use image::ImageDecoder as _;
++    let mut decoder = reader.into_decoder().map_err(|_| "UNSUPPORTED_FILE")?;
++    let (width, height) = decoder.dimensions();
++    if width == 0
++        || height == 0
++        || width.saturating_mul(height) > 16_000_000
++        || decoder.total_bytes() > 64 * 1024 * 1024
++    {
++        return Err("IMAGE_TOO_LARGE");
++    }
++    let orientation = decoder.orientation().map_err(|_| "UNSUPPORTED_FILE")?;
++    let mut decoded = image::DynamicImage::from_decoder(decoder).map_err(|_| "UNSUPPORTED_FILE")?;
++    let (mime, data) = if thumbnail && (width > 384 || height > 384 || bytes.len() > 128 * 1024) {
++        decoded.apply_orientation(orientation);
++        let mut output = std::io::Cursor::new(Vec::new());
++        decoded
++            .thumbnail(384, 384)
++            .write_to(&mut output, image::ImageFormat::Png)
++            .map_err(|_| "UNSUPPORTED_FILE")?;
++        ("image/png", STANDARD.encode(output.into_inner()))
++    } else {
++        (mime, STANDARD.encode(bytes))
++    };
++    Ok(json!({"mime_type": mime, "data": data, "width": width, "height": height}))
++}
++
++fn transcript_entry_meta(entry: &AgentThreadEntry, cx: &App) -> Value {
++    let mut meta = match entry {
 +        AgentThreadEntry::UserMessage(_) => json!({"kind": "user"}),
 +        AgentThreadEntry::AssistantMessage(message) => json!({
 +            "kind": "assistant",
@@ -1926,7 +2115,17 @@ index 0000000..5b39175
 +            "elicitation_id": id.0.as_ref(),
 +        }),
 +        _ => json!({"kind": "other"}),
++    };
++    let images = entry_images(entry);
++    if !images.is_empty() {
++        meta["image_ids"] = json!(
++            images
++                .iter()
++                .map(|image| image.id.to_string())
++                .collect::<Vec<_>>()
++        );
 +    }
++    meta
 +}
 +
 +fn truncate_utf8(text: &str, max_bytes: usize) -> String {
@@ -2575,11 +2774,22 @@ index 0000000..5b39175
 +                                .updated_at
 +                                .or(info.created_at)
 +                                .and_then(|dt| u64::try_from(dt.timestamp_millis()).ok());
-+                            let event_activity_ms = state
-+                                .events
-+                                .borrow()
-+                                .get(&id)
-+                                .and_then(|events| events.last_activity_ms);
++                            let (last_sequence, event_activity_ms, running_observed_ms) = {
++                                let mut events = state.events.borrow_mut();
++                                let record = events.entry(id.clone()).or_default();
++                                if thread.status() == ThreadStatus::Idle {
++                                    record.running_since = None;
++                                } else {
++                                    record.running_since.get_or_insert_with(Instant::now);
++                                }
++                                (
++                                    record.last_sequence,
++                                    record.last_activity_ms,
++                                    record
++                                        .running_since
++                                        .and_then(|start| u64::try_from(start.elapsed().as_millis()).ok()),
++                                )
++                            };
 +                            let updated_at_ms = [
 +                                session_updated_ms,
 +                                conversation_updated_at_ms,
@@ -2594,6 +2804,9 @@ index 0000000..5b39175
 +                                "project_name": project_root.file_name().and_then(|name| name.to_str()),
 +                                "project_root": project_root.to_string_lossy(),
 +                                "updated_at_ms": updated_at_ms,
++                                "last_sequence": last_sequence,
++                                "last_activity_ms": event_activity_ms,
++                                "running_observed_ms": running_observed_ms,
 +                                "agent": thread_agent_value(&view, cx),
 +                                "title": thread.title().map(|title| title.to_string()),
 +                                "status": format!("{:?}", thread.status()),
@@ -2759,43 +2972,57 @@ index 0000000..5b39175
 +                    activity_entries.reverse();
 +                    (activity_entries, activity_truncated)
 +                };
-+            success(
-+                &request.request_id,
-+                json!({
-+                    "instance_id": state.instance_id,
-+                    "epoch": state.epoch,
-+                    "thread_id": id,
-+                    "agent": thread_agent_value(&view, cx),
-+                    "title": thread.title().map(|title| title.to_string()),
-+                    "status": format!("{:?}", thread.status()),
-+                    "current_turn_id": thread.current_turn_id(),
-+                    "active_request_id": active_request_id,
-+                    "active_request_entry_index": active_request_entry_index,
-+                    "had_error": thread.had_error(),
-+                    "agent_error": agent_error,
-+                    "image_recovery": image_recovery,
-+                    "rewind_points": rewind_points,
-+                    "retry_status": retry_status,
-+                    "activity": thread_activity_value(thread),
-+                    "pending_approvals": pending_approvals(thread, cx),
-+                    "subagents": subagent_snapshots(thread, server_view.as_ref(), Some(state), cx),
-+                    "entries_markdown": entries,
-+                    "delta": delta_used,
-+                    "entries_meta": entry_meta,
-+                    "entry_start_index": entry_start_index,
-+                    "entry_end_index": entry_end_index,
-+                    "total_entries": total_entries,
-+                    "has_older_entries": entry_start_index > 0,
-+                    "truncated": truncated,
-+                    "activity_entries_markdown": activity_entries,
-+                    "activity_truncated": activity_truncated,
-+                    "draft_text": draft_text,
-+                    "draft_revision": draft_revision,
-+                    "draft_has_mentions": draft_has_mentions,
-+                    "provisional": true,
-+                    "last_sequence": state.events.borrow().get(id).map_or(0, |events| events.last_sequence),
-+                }),
-+            )
++            let (last_sequence, running_observed_ms) = {
++                let mut events = state.events.borrow_mut();
++                let record = events.entry(id.to_string()).or_default();
++                if thread.status() == ThreadStatus::Idle {
++                    record.running_since = None;
++                } else {
++                    record.running_since.get_or_insert_with(Instant::now);
++                }
++                let observed = record
++                    .running_since
++                    .and_then(|start| u64::try_from(start.elapsed().as_millis()).ok());
++                (record.last_sequence, observed)
++            };
++            let mut payload = json!({
++                "instance_id": state.instance_id,
++                "epoch": state.epoch,
++                "thread_id": id,
++                "agent": thread_agent_value(&view, cx),
++                "title": thread.title().map(|title| title.to_string()),
++                "status": format!("{:?}", thread.status()),
++                "current_turn_id": thread.current_turn_id(),
++                "active_request_id": active_request_id,
++                "active_request_entry_index": active_request_entry_index,
++                "had_error": thread.had_error(),
++                "agent_error": agent_error,
++                "image_recovery": image_recovery,
++                "rewind_points": rewind_points,
++                "retry_status": retry_status,
++                "activity": thread_activity_value(thread),
++                "pending_approvals": pending_approvals(thread, cx),
++                "subagents": subagent_snapshots(thread, server_view.as_ref(), Some(state), cx),
++                "entries_markdown": entries,
++                "delta": delta_used,
++                "entries_meta": entry_meta,
++                "entry_start_index": entry_start_index,
++                "entry_end_index": entry_end_index,
++                "total_entries": total_entries,
++                "has_older_entries": entry_start_index > 0,
++                "truncated": truncated,
++                "activity_entries_markdown": activity_entries,
++                "activity_truncated": activity_truncated,
++                "provisional": true,
++            });
++            if let Some(map) = payload.as_object_mut() {
++                map.insert("draft_text".into(), json!(draft_text));
++                map.insert("draft_revision".into(), json!(draft_revision));
++                map.insert("draft_has_mentions".into(), json!(draft_has_mentions));
++                map.insert("last_sequence".into(), json!(last_sequence));
++                map.insert("running_observed_ms".into(), json!(running_observed_ms));
++            }
++            success(&request.request_id, payload)
 +        }
 +        "thread.history" => {
 +            let Some(id) = request.params.get("thread_id").and_then(Value::as_str) else {
@@ -4642,7 +4869,7 @@ index 0000000..5b39175
 +
 +fn update_thread_settings(
 +    request: &ProbeRequest,
-+    state: &ProbeState,
++    state: &Rc<ProbeState>,
 +    response_tx: &mpsc::Sender<Value>,
 +    cx: &mut App,
 +) -> Option<Value> {
@@ -4665,6 +4892,7 @@ index 0000000..5b39175
 +                | "thread_id"
 +                | "profile_id"
 +                | "thinking_enabled"
++                | "thinking_effort"
 +                | "model_id"
 +                | "provider_id"
 +                | "config_options"
@@ -4675,12 +4903,16 @@ index 0000000..5b39175
 +    let Some((thread, view)) = exposed_thread_view(thread_id, state, cx) else {
 +        return Some(error(&request.request_id, "THREAD_NOT_EXPOSED"));
 +    };
++    if state.setting_updates.borrow().contains(thread_id) {
++        return Some(error(&request.request_id, "THREAD_BUSY"));
++    }
 +    let native_thread = view.read(cx).as_native_thread(cx);
 +
 +    if let Some(config_updates) = parameters.get("config_options") {
 +        if native_thread.is_some()
 +            || parameters.contains_key("profile_id")
 +            || parameters.contains_key("thinking_enabled")
++            || parameters.contains_key("thinking_effort")
 +            || parameters.contains_key("model_id")
 +            || parameters.contains_key("provider_id")
 +        {
@@ -4740,15 +4972,21 @@ index 0000000..5b39175
 +            let request_id = request.request_id.clone();
 +            let thread_id = thread_id.to_string();
 +            let response_tx = response_tx.clone();
++            let state = state.clone();
++            state.setting_updates.borrow_mut().insert(thread_id.clone());
 +            cx.spawn(async move |cx| {
 +                for (config_id, value) in validated {
 +                    let task = cx.update(|cx| provider.set_config_option(config_id, value, cx));
 +                    if task.await.is_err() {
++                        cx.update(|_| {
++                            state.setting_updates.borrow_mut().remove(&thread_id);
++                        });
 +                        let _ = response_tx.send(error(&request_id, "UNSUPPORTED_CAPABILITY"));
 +                        return;
 +                    }
 +                }
 +                let payload = cx.update(|cx| {
++                    state.setting_updates.borrow_mut().remove(&thread_id);
 +                    thread_settings_value(&thread_id, &thread, &view, None, cx)
 +                });
 +                let _ = response_tx.send(success(&request_id, payload));
@@ -4777,13 +5015,19 @@ index 0000000..5b39175
 +            let request_id = request.request_id.clone();
 +            let thread_id = thread_id.to_string();
 +            let response_tx = response_tx.clone();
++            let state = state.clone();
++            state.setting_updates.borrow_mut().insert(thread_id.clone());
 +            cx.spawn(async move |cx| {
 +                let task = cx.update(|cx| modes.set_mode(matched.value, cx));
 +                if task.await.is_err() {
++                    cx.update(|_| {
++                        state.setting_updates.borrow_mut().remove(&thread_id);
++                    });
 +                    let _ = response_tx.send(error(&request_id, "UNSUPPORTED_CAPABILITY"));
 +                    return;
 +                }
 +                let payload = cx.update(|cx| {
++                    state.setting_updates.borrow_mut().remove(&thread_id);
 +                    thread_settings_value(&thread_id, &thread, &view, None, cx)
 +                });
 +                let _ = response_tx.send(success(&request_id, payload));
@@ -4807,6 +5051,13 @@ index 0000000..5b39175
 +        Some(Value::Bool(enabled)) => Some(*enabled),
 +        _ => return Some(error(&request.request_id, "INVALID_REQUEST")),
 +    };
++    let thinking_effort = match parameters.get("thinking_effort") {
++        None => None,
++        Some(Value::String(effort)) if !effort.is_empty() && effort.len() <= 128 => {
++            Some(effort.clone())
++        }
++        _ => return Some(error(&request.request_id, "INVALID_REQUEST")),
++    };
 +    let requested_model = match (parameters.get("provider_id"), parameters.get("model_id")) {
 +        (None, None) => None,
 +        (Some(Value::String(provider_id)), Some(Value::String(model_id)))
@@ -4819,7 +5070,11 @@ index 0000000..5b39175
 +        }
 +        _ => return Some(error(&request.request_id, "INVALID_REQUEST")),
 +    };
-+    if profile_id.is_none() && thinking_enabled.is_none() && requested_model.is_none() {
++    if profile_id.is_none()
++        && thinking_enabled.is_none()
++        && thinking_effort.is_none()
++        && requested_model.is_none()
++    {
 +        return Some(error(&request.request_id, "INVALID_REQUEST"));
 +    }
 +    let Some(native_thread) = native_thread else {
@@ -4833,15 +5088,6 @@ index 0000000..5b39175
 +    {
 +        return Some(error(&request.request_id, "INVALID_REQUEST"));
 +    }
-+    if let Some(enabled) = thinking_enabled {
-+        let native = native_thread.read(cx);
-+        let Some(model) = native.model() else {
-+            return Some(error(&request.request_id, "UNSUPPORTED_CAPABILITY"));
-+        };
-+        if !model.supports_thinking() || (!enabled && !model.supports_disabling_thinking()) {
-+            return Some(error(&request.request_id, "UNSUPPORTED_CAPABILITY"));
-+        }
-+    }
 +    let selected_model = requested_model.and_then(|(provider_id, model_id)| {
 +        LanguageModelRegistry::read_global(cx)
 +            .available_models(cx)
@@ -4852,15 +5098,50 @@ index 0000000..5b39175
 +    if parameters.get("model_id").is_some() && selected_model.is_none() {
 +        return Some(error(&request.request_id, "INVALID_REQUEST"));
 +    }
++    {
++        let native = native_thread.read(cx);
++        let active_model = selected_model.as_ref().or_else(|| native.model());
++        let effective_effort = thinking_effort
++            .as_deref()
++            .or_else(|| native.thinking_effort().map(String::as_str));
++        if let Some(effort) = thinking_effort.as_deref() {
++            let Some(model) = active_model else {
++                return Some(error(&request.request_id, "UNSUPPORTED_CAPABILITY"));
++            };
++            if !model.supports_thinking() {
++                return Some(error(&request.request_id, "UNSUPPORTED_CAPABILITY"));
++            }
++            let levels = model.supported_effort_levels();
++            if levels.is_empty() {
++                return Some(error(&request.request_id, "UNSUPPORTED_CAPABILITY"));
++            }
++            if !levels.iter().any(|level| level.value.as_ref() == effort) {
++                return Some(error(&request.request_id, "INVALID_REQUEST"));
++            }
++        }
++        if let Some(enabled) = thinking_enabled {
++            let Some(model) = active_model else {
++                return Some(error(&request.request_id, "UNSUPPORTED_CAPABILITY"));
++            };
++            if !model.supports_thinking()
++                || (!enabled && !model.supports_disabling_thinking_at_effort(effective_effort))
++            {
++                return Some(error(&request.request_id, "UNSUPPORTED_CAPABILITY"));
++            }
++        }
++    }
 +    native_thread.update(cx, |thread, cx| {
++        if let Some(model) = selected_model {
++            thread.set_model(model, cx);
++        }
 +        if let Some(profile_id) = profile_id {
 +            thread.set_profile(profile_id, cx);
 +        }
++        if let Some(effort) = thinking_effort {
++            thread.set_thinking_effort(Some(effort), cx);
++        }
 +        if let Some(enabled) = thinking_enabled {
 +            thread.set_thinking_enabled(enabled, cx);
-+        }
-+        if let Some(model) = selected_model {
-+            thread.set_model(model, cx);
 +        }
 +    });
 +    Some(success(
@@ -4965,6 +5246,31 @@ index 0000000..5b39175
 +    };
 +    let native = native_thread.read(cx);
 +    let model = native.model();
++    let mut can_disable = false;
++    let mut thinking_effort: Option<String> = None;
++    let mut thinking_efforts: Vec<Value> = Vec::new();
++    if let Some(model) = model.as_ref().filter(|model| model.supports_thinking()) {
++        let effort = native.thinking_effort().map(String::as_str);
++        can_disable = model.supports_disabling_thinking_at_effort(effort);
++        let levels = model.supported_effort_levels();
++        if !levels.is_empty() {
++            let current = levels
++                .iter()
++                .find(|level| Some(level.value.as_ref()) == effort)
++                .or_else(|| levels.iter().find(|level| level.is_default));
++            thinking_effort = current.map(|level| level.value.to_string());
++            thinking_efforts = levels
++                .iter()
++                .map(|level| {
++                    json!({
++                        "id": level.value.to_string(),
++                        "name": level.name.to_string(),
++                        "is_default": level.is_default,
++                    })
++                })
++                .collect();
++        }
++    }
 +    let token_usage = native.latest_token_usage();
 +    let models = LanguageModelRegistry::read_global(cx)
 +        .available_models(cx)
@@ -5001,10 +5307,13 @@ index 0000000..5b39175
 +        })),
 +        "profile_id": native.profile().as_str(),
 +        "profiles": profiles,
-+        "thinking_enabled": native.thinking_enabled(),
++        "thinking_enabled": native.thinking_enabled()
++            || (!can_disable && model.is_some_and(|model| model.supports_thinking())),
++        "thinking_effort": thinking_effort,
++        "thinking_efforts": thinking_efforts,
 +        "supports_images": model.is_some_and(|model| model.supports_images()),
 +        "thinking_supported": model.is_some_and(|model| model.supports_thinking()),
-+        "thinking_can_disable": model.is_some_and(|model| model.supports_disabling_thinking()),
++        "thinking_can_disable": can_disable,
 +        "editable": true,
 +        "configuration_owner": "zed",
 +        "provisional": true,
@@ -6222,6 +6531,9 @@ index 0000000..5b39175
 +            previous.outcome,
 +            previous.queue_entry_id,
 +        );
++    }
++    if state.setting_updates.borrow().contains(thread_id) {
++        return error(&request.request_id, "THREAD_BUSY");
 +    }
 +    if submissions.len() >= 256 {
 +        return error(&request.request_id, "RATE_LIMITED");

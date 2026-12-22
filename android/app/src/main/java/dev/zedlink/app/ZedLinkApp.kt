@@ -148,6 +148,9 @@ fun ZedLinkApp(model: ZedLinkViewModel) {
                     PrimaryBar(tab, ::selectTab)
                 }
             }
+            if (state.showWhatsNew) {
+                WhatsNewDialog(WhatsNew.releases, BuildConfig.VERSION_CODE, model::dismissWhatsNew)
+            }
         }
         }
     }
@@ -499,8 +502,16 @@ internal fun ThreadRow(thread: NativeThread, live: Boolean, pinned: Boolean, upd
                 Text("${if (live) "" else "Last known · "}${activity.label}$count", color = tint, fontSize = 11.sp, modifier = Modifier.widthIn(max = 150.dp))
             }
             Text(thread.title, fontWeight = FontWeight.SemiBold, fontSize = 16.sp)
-            val metaLine = listOfNotNull(thread.projectName, formatRelativeTime(thread.updatedAtMs, nowMs)).joinToString(" · ")
-            if (metaLine.isNotBlank()) Text(metaLine, color = Muted, fontSize = 12.sp, maxLines = 1, overflow = TextOverflow.Ellipsis)
+            val runningLabel = if (activity.running) formatElapsedDuration(thread.runningObservedMs)?.let { "Running · $it" } else null
+            val ageLabel = runningLabel ?: formatRelativeTime(thread.updatedAtMs ?: thread.lastActivityMs, nowMs)
+            val metaLine = listOfNotNull(thread.projectName, ageLabel).joinToString(" · ")
+            if (metaLine.isNotBlank()) Text(
+                metaLine,
+                color = if (live && runningLabel != null) Blue else Muted,
+                fontSize = 12.sp,
+                maxLines = 1,
+                overflow = TextOverflow.Ellipsis,
+            )
             if (updated) Text("New activity", color = Blue, fontSize = 12.sp)
         }
         IconButton(onClick = togglePin) { Icon(Icons.Default.PushPin, if (pinned) "Unpin session" else "Pin session", tint = if (pinned) Blue else Subtle, modifier = Modifier.size(18.dp)) }
@@ -512,6 +523,10 @@ private fun ConversationScreen(state: AppState, model: ZedLinkViewModel) {
     val snapshot = state.snapshot?.takeIf { it.threadId == state.selectedThreadId }
     val context = LocalContext.current
     val imageScope = rememberCoroutineScope()
+    var showImages by remember(projectAccessScope(state), state.live) { mutableStateOf(false) }
+    if (showImages && snapshot != null && "thread.image" in state.capabilities) {
+        ConversationImages(snapshot, model) { showImages = false }
+    }
     var imageToReview by remember(state.selectedThreadId) { mutableStateOf<Bitmap?>(null) }
     var imageLoading by remember { mutableStateOf(false) }
     fun reviewImage(uri: android.net.Uri?) {
@@ -605,9 +620,21 @@ private fun ConversationScreen(state: AppState, model: ZedLinkViewModel) {
                 DropdownMenu(expanded = showActions, onDismissRequest = { showActions = false }) {
                     DropdownMenuItem(text = { Text("Find in conversation") }, leadingIcon = { Icon(Icons.Default.Search, null) },
                         enabled = snapshot != null, onClick = { showActions = false; searchOpen = true })
+                    if (state.live && "thread.image" in state.capabilities) {
+                        DropdownMenuItem(
+                            text = { Text("Conversation images") },
+                            leadingIcon = { Icon(Icons.Default.PhotoLibrary, null) },
+                            enabled = snapshot != null,
+                            onClick = { showActions = false; showImages = true },
+                        )
+                    }
                     DropdownMenuItem(text = { Text("Agent history") }, onClick = { showActions = false; showAgentHistory = true })
                     DropdownMenuItem(text = { Text("Agent settings") }, onClick = { showActions = false; showAgentSettings = true })
-                    if (state.delivery.startsWith("Delivery unknown") && state.live && !state.sending) {
+                    if (state.pendingReview && !state.sending) {
+                        DropdownMenuItem(text = { Text("Check delivery") }, onClick = { showActions = false; model.restoreReceipt() })
+                        DropdownMenuItem(text = { Text("I checked Zed · clear locally") }, onClick = { showActions = false; model.acknowledgeReceipt() })
+                    }
+                    if (state.canRetry && state.live && !state.sending) {
                         DropdownMenuItem(text = { Text("Retry original request") }, onClick = { showActions = false; model.retryPending() })
                     }
                     if (state.delivery.isNotBlank()) {
@@ -638,13 +665,37 @@ private fun ConversationScreen(state: AppState, model: ZedLinkViewModel) {
                     floating = true,
                 )
             }
-            if (state.delivery.isNotBlank() && (!state.live || state.sending || state.delivery.startsWith("Delivery unknown"))) {
-                Notice(
-                    text = state.delivery,
-                    modifier = Modifier.align(Alignment.BottomCenter),
-                    floating = true,
-                    dismissible = !state.sending,
-                )
+            if (state.delivery.isNotBlank() && (!state.live || state.sending || state.pendingReview)) {
+                if (state.pendingReview && !state.sending) {
+                    Surface(
+                        modifier = Modifier.align(Alignment.BottomCenter).fillMaxWidth().padding(horizontal = 12.dp, vertical = 8.dp),
+                        shape = RoundedCornerShape(12.dp),
+                        color = Raised,
+                        shadowElevation = 6.dp,
+                        border = androidx.compose.foundation.BorderStroke(1.dp, Warning.copy(alpha = 0.6f)),
+                    ) {
+                        Column(Modifier.padding(horizontal = 12.dp, vertical = 10.dp), verticalArrangement = Arrangement.spacedBy(6.dp)) {
+                            Text(state.delivery, color = Warning, fontSize = 12.sp)
+                            Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                                TextButton(onClick = model::restoreReceipt) { Text("Check", fontSize = 12.sp) }
+                                if (state.canRetry && state.live) {
+                                    Button(
+                                        onClick = model::retryPending,
+                                        contentPadding = PaddingValues(horizontal = 12.dp, vertical = 4.dp),
+                                    ) { Text("Retry original", fontSize = 12.sp) }
+                                }
+                                TextButton(onClick = model::acknowledgeReceipt) { Text("Clear locally", fontSize = 12.sp) }
+                            }
+                        }
+                    }
+                } else {
+                    Notice(
+                        text = state.delivery,
+                        modifier = Modifier.align(Alignment.BottomCenter),
+                        floating = true,
+                        dismissible = !state.sending,
+                    )
+                }
             }
         }
         snapshot?.agentError?.let { error ->
@@ -930,12 +981,27 @@ private fun diffSection(content: String, path: String): String? {
 private fun ConversationPhase(state: AppState, snapshot: ThreadSnapshot?) {
     val waiting = state.live && snapshot?.waitingForUser(state.elicitations) == true
     val working = state.live && snapshot?.isBusy == true && !waiting && snapshot.activityPhase != "paused_tool"
+    val observedBaseMs = snapshot?.runningObservedMs
+    val baseUptime = remember(working, observedBaseMs) { android.os.SystemClock.elapsedRealtime() }
+    var elapsedTickMs by remember(working, observedBaseMs) { mutableLongStateOf(observedBaseMs ?: -1L) }
+    LaunchedEffect(working, observedBaseMs) {
+        if (working && observedBaseMs != null) {
+            elapsedTickMs = observedBaseMs
+            while (true) {
+                delay(1000)
+                elapsedTickMs = observedBaseMs + (android.os.SystemClock.elapsedRealtime() - baseUptime)
+            }
+        }
+    }
+    val runningSuffix = if (working && observedBaseMs != null) {
+        formatElapsedDuration(elapsedTickMs)?.let { " · $it" }.orEmpty()
+    } else ""
     val label = when {
         !state.live -> state.status
         snapshot == null -> "Loading conversation…"
         waiting -> "Waiting for you"
         snapshot.activityPhase == "paused_tool" -> "Tool paused"
-        working -> if (snapshot.activityPhase == "compacting") "Compacting context" else "Working"
+        working -> (if (snapshot.activityPhase == "compacting") "Compacting context" else "Working") + runningSuffix
         snapshot.agentError?.retrying == true -> "Retrying"
         snapshot.agentError != null -> "Request failed"
         snapshot.status == "Idle" -> "Ready"
@@ -1076,6 +1142,11 @@ private fun Messages(snapshot: ThreadSnapshot, model: ZedLinkViewModel, searchOp
                             }
                         },
                     )
+                }
+                if (model.state.live && "thread.image" in model.state.capabilities) {
+                    meta?.imageIds?.forEach { id ->
+                        ImageThumbnail(ImageSource(projectAccessScope(model.state), absoluteIndex, id), model)
+                    }
                 }
                 snapshot.rewindPoints.firstOrNull { it.entryIndex == absoluteIndex }?.let { point ->
                     if (!snapshot.isBusy && "thread.rewind" in model.state.capabilities) {
@@ -1499,7 +1570,7 @@ private fun Composer(
         }
     }
     val canCancel = state.live && state.snapshot?.currentTurnId != null && "thread.cancel" in state.capabilities
-    val sendEnabled = state.live && (draft.isNotBlank() || state.attachments.isNotEmpty() || state.contextPaths.isNotEmpty()) && !state.sending
+    val sendEnabled = !state.pendingReview && state.live && (draft.isNotBlank() || state.attachments.isNotEmpty() || state.contextPaths.isNotEmpty()) && !state.sending
     var confirmStop by remember(state.selectedThreadId, canCancel) { mutableStateOf(false) }
     LaunchedEffect(confirmStop) {
         if (confirmStop) {
@@ -1514,8 +1585,14 @@ private fun Composer(
         val modelName = settings.acpActiveModelLabel
             ?: settings.models.firstOrNull { it.modelId == settings.modelId && it.providerId == settings.providerId }?.name
             ?: settings.modelId
-        val effortLabel = settings.acpEffortLabel
-            ?: if (settings.thinkingSupported && settings.thinkingEnabled == true) "Thinking" else null
+        val nativeEffortName = settings.thinkingEffort?.let { id ->
+            settings.thinkingEfforts.firstOrNull { it.id == id }?.name ?: id
+        }
+        val effortLabel = settings.acpEffortLabel ?: when {
+            settings.thinkingSupported && settings.thinkingEnabled == true && nativeEffortName != null -> "Thinking · $nativeEffortName"
+            settings.thinkingSupported && settings.thinkingEnabled == true -> "Thinking"
+            else -> null
+        }
         val modelWithEffort = listOfNotNull(modelName, effortLabel).joinToString(" ").ifBlank { null }
         val routeLabel = if (state.isDirectLan) " · Direct LAN" else ""
         Text(agent + (modelWithEffort?.let { " · $it" } ?: "") + routeLabel, color = Muted, fontSize = 11.sp,

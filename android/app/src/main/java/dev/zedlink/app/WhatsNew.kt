@@ -1,0 +1,185 @@
+package dev.zedlink.app
+
+import android.content.SharedPreferences
+import androidx.compose.foundation.background
+import androidx.compose.foundation.layout.*
+import androidx.compose.foundation.rememberScrollState
+import androidx.compose.foundation.shape.RoundedCornerShape
+import androidx.compose.foundation.verticalScroll
+import androidx.compose.material3.*
+import androidx.compose.runtime.Composable
+import androidx.compose.ui.Alignment
+import androidx.compose.ui.Modifier
+import androidx.compose.ui.draw.clip
+import androidx.compose.ui.text.font.FontWeight
+import androidx.compose.ui.unit.dp
+import androidx.compose.ui.unit.sp
+
+data class WhatsNewItem(
+    val title: String,
+    val detail: String,
+)
+
+data class WhatsNewRelease(
+    val versionCode: Int,
+    val versionName: String,
+    val summary: String,
+    val items: List<WhatsNewItem>,
+)
+
+object WhatsNew {
+    internal const val KEY_LAST_SEEN_VERSION_CODE = "whats_new_last_seen_code"
+    private val EXISTING_USER_MARKER_KEYS = listOf(
+        "profiles",
+        "active_profile",
+        "active_gateway",
+        "appearance",
+        "update_check_mode",
+        "endpoint",
+    )
+
+    val releases: List<WhatsNewRelease> = listOf(
+        WhatsNewRelease(
+            versionCode = 38,
+            versionName = "0.5.0",
+            summary = "Zed v1.33.0 bridge, scoped image viewer, durable delivery receipts, and live turn timer.",
+            items = listOf(
+                WhatsNewItem(
+                    title = "In-chat & project image viewer",
+                    detail = "View screenshots and images in conversations or the project file browser with fullscreen pinch-to-zoom, gallery view, Save, and Share.",
+                ),
+                WhatsNewItem(
+                    title = "Durable send receipts",
+                    detail = "Unconfirmed messages stay tracked across reconnects and app restarts with Check, Retry, and Clear controls so turns are never duplicated.",
+                ),
+                WhatsNewItem(
+                    title = "Live running timer",
+                    detail = "See how long an active agent turn has been running right in the session list and conversation header.",
+                ),
+                WhatsNewItem(
+                    title = "Native Zed thinking effort",
+                    detail = "Adjust thinking effort levels for native Zed Agent models in Agent Settings alongside full ACP configuration options.",
+                ),
+                WhatsNewItem(
+                    title = "Zed v1.33.0 compatibility",
+                    detail = "Updated desktop bridge with in-flight settings double-tap protection and What's New release notes in Settings.",
+                ),
+            ),
+        ),
+        WhatsNewRelease(
+            versionCode = 37,
+            versionName = "0.4.5",
+            summary = "Direct LAN auto-discovery, FCM background push, and smoother mobile chat.",
+            items = listOf(
+                WhatsNewItem(
+                    title = "Direct LAN & automatic failover",
+                    detail = "Connect directly over local Wi-Fi or hotspot with pinned TLS and seamlessly switch between LAN and remote routes.",
+                ),
+                WhatsNewItem(
+                    title = "In-app GitHub Releases updater",
+                    detail = "Check for new builds automatically or on demand with SHA-256 verification before installing.",
+                ),
+                WhatsNewItem(
+                    title = "Saved chat history & ACP settings",
+                    detail = "Open saved Zed chats remotely and configure ACP agent options directly from the phone.",
+                ),
+            ),
+        ),
+    )
+
+    internal fun shouldShowForState(
+        lastSeenCode: Int,
+        hasExistingUserData: Boolean,
+        currentVersionCode: Int,
+    ): Boolean {
+        if (currentVersionCode <= 0) return false
+        if (lastSeenCode > 0) return lastSeenCode < currentVersionCode
+        return hasExistingUserData
+    }
+
+    fun shouldShowOnLaunch(preferences: SharedPreferences, currentVersionCode: Int): Boolean {
+        val lastSeen = preferences.getInt(KEY_LAST_SEEN_VERSION_CODE, 0)
+        val hasExisting = EXISTING_USER_MARKER_KEYS.any { preferences.contains(it) }
+        return shouldShowForState(lastSeen, hasExisting, currentVersionCode)
+    }
+
+    fun markSeen(preferences: SharedPreferences, versionCode: Int) {
+        preferences.edit().putInt(KEY_LAST_SEEN_VERSION_CODE, versionCode).apply()
+    }
+}
+
+@Composable
+internal fun WhatsNewDialog(
+    releases: List<WhatsNewRelease>,
+    currentVersionCode: Int,
+    onDismiss: () -> Unit,
+) {
+    AlertDialog(
+        onDismissRequest = onDismiss,
+        containerColor = Surface,
+        title = {
+            Row(verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                Text("What's new", fontWeight = FontWeight.SemiBold, modifier = Modifier.weight(1f))
+                releases.firstOrNull()?.let { latest ->
+                    Text(
+                        "v${latest.versionName}",
+                        color = Blue,
+                        fontSize = 12.sp,
+                        fontWeight = FontWeight.SemiBold,
+                        modifier = Modifier
+                            .clip(RoundedCornerShape(8.dp))
+                            .background(Blue.copy(alpha = 0.14f))
+                            .padding(horizontal = 8.dp, vertical = 3.dp),
+                    )
+                }
+            }
+        },
+        text = {
+            Column(
+                Modifier
+                    .fillMaxWidth()
+                    .heightIn(max = 460.dp)
+                    .verticalScroll(rememberScrollState()),
+                verticalArrangement = Arrangement.spacedBy(14.dp),
+            ) {
+                releases.forEachIndexed { index, release ->
+                    if (index > 0) {
+                        HorizontalDivider(color = Line)
+                    }
+                    Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
+                        Row(verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                            Text(
+                                "Version ${release.versionName}",
+                                fontWeight = FontWeight.SemiBold,
+                                fontSize = 14.sp,
+                                color = if (release.versionCode == currentVersionCode) Blue else Ink,
+                            )
+                            if (release.versionCode == currentVersionCode) {
+                                Text("CURRENT", color = Blue, fontSize = 10.sp, fontWeight = FontWeight.Bold)
+                            }
+                        }
+                        if (release.summary.isNotBlank()) {
+                            Text(release.summary, color = Muted, fontSize = 12.sp)
+                        }
+                        release.items.forEach { item ->
+                            Column(
+                                Modifier
+                                    .fillMaxWidth()
+                                    .clip(RoundedCornerShape(10.dp))
+                                    .background(Raised)
+                                    .padding(horizontal = 12.dp, vertical = 9.dp),
+                                verticalArrangement = Arrangement.spacedBy(2.dp),
+                            ) {
+                                Text(item.title, fontWeight = FontWeight.Medium, fontSize = 13.sp, color = Ink)
+                                Text(item.detail, color = Muted, fontSize = 12.sp)
+                            }
+                        }
+                    }
+                }
+            }
+        },
+        confirmButton = {
+            Button(onClick = onDismiss) { Text("Got it") }
+        },
+    )
+}

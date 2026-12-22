@@ -362,7 +362,10 @@ fn application(state: Gateway) -> Router {
         .route("/v1/gateway", get(info))
         .route("/v1/pair", post(pair))
         .route("/v1/pairing-events", get(pairing_events))
-        .route("/v1/rpc", post(rpc))
+        .route(
+            "/v1/rpc",
+            post(rpc).layer(axum::middleware::map_response(no_store)),
+        )
         .route("/v1/events", get(events))
         .route("/v1/notifications/config", get(notification_config))
         .route("/v1/notifications/subscribe", post(notification_subscribe))
@@ -1090,7 +1093,7 @@ fn static_response(content_type: &'static str, body: &'static str) -> Response {
     headers.insert(
         HeaderName::from_static("content-security-policy"),
         HeaderValue::from_static(
-            "default-src 'none'; script-src 'self'; worker-src 'self'; style-src 'self'; connect-src 'self'; img-src 'self'; font-src 'self'; manifest-src 'self'; base-uri 'none'; form-action 'self'; frame-ancestors 'none'",
+            "default-src 'none'; script-src 'self'; worker-src 'self'; style-src 'self'; connect-src 'self'; img-src 'self' blob:; font-src 'self'; manifest-src 'self'; base-uri 'none'; form-action 'self'; frame-ancestors 'none'",
         ),
     );
     response
@@ -3063,6 +3066,14 @@ async fn fcm_test(State(state): State<Gateway>, headers: HeaderMap) -> impl Into
     }
 }
 
+async fn no_store(mut response: Response) -> Response {
+    response.headers_mut().insert(
+        axum::http::header::CACHE_CONTROL,
+        HeaderValue::from_static("no-store"),
+    );
+    response
+}
+
 async fn rpc(State(state): State<Gateway>, headers: HeaderMap, body: Bytes) -> impl IntoResponse {
     let Some(device_id) = state.authorize(&headers).await else {
         return (
@@ -3106,6 +3117,7 @@ async fn rpc(State(state): State<Gateway>, headers: HeaderMap, body: Bytes) -> i
             | "thread.unexpose"
             | "thread.snapshot"
             | "thread.history"
+            | "thread.image"
             | "thread.events"
             | "thread.commands"
             | "thread.settings"
@@ -3139,6 +3151,7 @@ async fn rpc(State(state): State<Gateway>, headers: HeaderMap, body: Bytes) -> i
             | "project.files"
             | "project.directory"
             | "project.file"
+            | "project.image"
             | "project.search"
             | "changes.snapshot"
             | "changes.diff"

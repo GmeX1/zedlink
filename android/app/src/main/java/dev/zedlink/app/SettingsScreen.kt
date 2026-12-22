@@ -4,6 +4,7 @@ import android.content.Intent
 import android.provider.Settings
 import androidx.activity.compose.LocalActivity
 import androidx.compose.foundation.layout.*
+import androidx.compose.foundation.horizontalScroll
 import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.text.KeyboardOptions
 import androidx.compose.foundation.verticalScroll
@@ -72,6 +73,7 @@ import androidx.lifecycle.compose.LocalLifecycleOwner
     if (help) SettingsDetailDialog("Help & about", { help = false }) {
         SettingsValue("Version", "${BuildConfig.VERSION_NAME} (${BuildConfig.VERSION_CODE})")
         SettingsValue("Interface revision", BuildConfig.UI_REVISION)
+        TextButton(onClick = { help = false; model.openWhatsNew() }) { Text("What's new") }
         TextButton(onClick = { context.startActivity(Intent(Intent.ACTION_VIEW, android.net.Uri.parse("https://github.com/${AppUpdater.GITHUB_REPO}/releases"))) }) { Text("GitHub Releases") }
         TextButton(onClick = { context.startActivity(Intent(Intent.ACTION_VIEW, android.net.Uri.parse("https://github.com/${AppUpdater.GITHUB_REPO}/blob/main/SETUP.md"))) }) { Text("Setup & pairing") }
         TextButton(onClick = { context.startActivity(Intent(Intent.ACTION_VIEW, android.net.Uri.parse("https://github.com/${AppUpdater.GITHUB_REPO}/blob/main/LICENSE"))) }) { Text("License") }
@@ -221,6 +223,7 @@ import androidx.lifecycle.compose.LocalLifecycleOwner
                 onClick = { model.checkForUpdates(manual = true) },
                 enabled = !state.updateChecking && !state.updateDownloading,
             ) { Text(if (state.updateChecking) "Checking…" else "Check now") }
+            TextButton(onClick = model::openWhatsNew) { Text("What's new") }
         }
         if (state.updateStatusMessage.isNotBlank()) {
             Text(state.updateStatusMessage, color = Muted, fontSize = 12.sp)
@@ -332,8 +335,34 @@ import androidx.lifecycle.compose.LocalLifecycleOwner
                 it.profiles.forEach { profile -> TextButton(onClick = { model.updateAgentSettings(profileId = profile.id) }, enabled = editable) { Text((if (profile.id == it.profileId) "✓ " else "") + profile.name) } }
             }
             if (it.thinkingSupported && it.thinkingEnabled != null) {
-                Row { Text("Model thinking", modifier = Modifier.weight(1f)); Switch(it.thinkingEnabled, { value -> model.updateAgentSettings(thinking = value) }, enabled = editable && it.thinkingCanDisable) }
+                Row(verticalAlignment = Alignment.CenterVertically) {
+                    Text("Model thinking", modifier = Modifier.weight(1f))
+                    Switch(it.thinkingEnabled, { value -> model.updateAgentSettings(thinking = value) }, enabled = editable && it.thinkingCanDisable)
+                }
                 if (!it.thinkingCanDisable) Text("This model requires thinking.", color = Muted, fontSize = 12.sp)
+            }
+            if (it.thinkingEfforts.isNotEmpty() && it.thinkingEnabled != false) {
+                val activeEffort = it.thinkingEfforts.firstOrNull { effort -> effort.id == it.thinkingEffort }
+                    ?: it.thinkingEfforts.firstOrNull { effort -> effort.isDefault }
+                SettingsValue("Thinking effort", activeEffort?.name ?: "Default")
+                Row(
+                    Modifier.fillMaxWidth().horizontalScroll(rememberScrollState()).padding(vertical = 4.dp),
+                    horizontalArrangement = Arrangement.spacedBy(6.dp),
+                ) {
+                    it.thinkingEfforts.forEach { effort ->
+                        FilterChip(
+                            selected = effort.id == (it.thinkingEffort ?: activeEffort?.id),
+                            onClick = {
+                                if (effort.id != it.thinkingEffort) {
+                                    model.updateAgentSettings(thinkingEffort = effort.id)
+                                }
+                            },
+                            enabled = editable,
+                            label = { Text(effort.name, maxLines = 1) },
+                            shape = RoundedCornerShape(10.dp),
+                        )
+                    }
+                }
             }
             it.models.forEach { option ->
                 TextButton(onClick = { model.selectModel(option) }, enabled = editable) {

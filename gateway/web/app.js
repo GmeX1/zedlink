@@ -1,7 +1,7 @@
 "use strict";
 
 const $ = (id) => document.getElementById(id);
-const UI_BUILD = "2026.12.02.6";
+const UI_BUILD = "2026.12.22.1";
 const state = {
   gatewayId: null,
   token: null,
@@ -1062,6 +1062,7 @@ function startEventStream() {
       clearTransientNotice();
       if (Number.isInteger(result.last_sequence)) state.sequence = Math.max(state.sequence, result.last_sequence);
       if (result.events.some((item) => item?.kind === "entry.removed")) {
+        resetImages();
         state.renderedEntries = [];
         state.renderedEntryStart = 0;
         state.totalEntries = 0;
@@ -1276,6 +1277,7 @@ function resetTargetSession() {
   closeAgentPicker();
   state.pending = null;
   state.sequence = 0;
+  resetImages();
   state.renderedEntries = [];
   state.renderedThreadId = null;
   state.renderedEntryStart = 0;
@@ -1455,6 +1457,7 @@ async function loadThreads() {
     renderThreadSettings();
     document.body.classList.remove("thread-open", "mobile-sessions");
     state.sequence = 0;
+    resetImages();
     state.renderedEntries = [];
     state.renderedThreadId = null;
     state.renderedEntryStart = 0;
@@ -1924,9 +1927,19 @@ function formatRelativeTime(ms) {
   return new Date(ms).toLocaleDateString(undefined, { month: "short", day: "numeric" });
 }
 
+function formatRunningElapsed(ms) {
+  const sec = Math.max(0, Math.floor(Number(ms) / 1000));
+  if (sec < 60) return `${sec}s`;
+  const min = Math.floor(sec / 60);
+  const rem = sec % 60;
+  if (min < 60) return rem ? `${min}m ${rem}s` : `${min}m`;
+  const hrs = Math.floor(min / 60);
+  return `${hrs}h ${min % 60}m`;
+}
+
 function renderThreads() {
   if ($("conversation-search").open && $("conversation-search").dataset.scope !== searchIdentity()) $("conversation-search").close();
-  const signature = JSON.stringify([state.threads.map((thread) => [thread.thread_id, thread.title, thread.project_name, thread.updated_at_ms, thread.agent, thread.status, thread.current_turn_id, thread.had_error, thread.agent_error, thread.retry_status, thread.approval_count, thread.input_count]), state.threadId, state.live, sessionFilter, $("session-search").value, $("session-tag-filter").value, [...sessionPins()], sessionTags(), sessionSeen(), [...sessionUpdated], Math.floor(Date.now() / 30000)]);
+  const signature = JSON.stringify([state.threads.map((thread) => [thread.thread_id, thread.title, thread.project_name, thread.updated_at_ms, thread.running_observed_ms, thread.agent, thread.status, thread.current_turn_id, thread.had_error, thread.agent_error, thread.retry_status, thread.approval_count, thread.input_count]), state.threadId, state.live, sessionFilter, $("session-search").value, $("session-tag-filter").value, [...sessionPins()], sessionTags(), sessionSeen(), [...sessionUpdated], Math.floor(Date.now() / 15000)]);
   if (signature === threadsRenderSignature) return;
   threadsRenderSignature = signature;
   const list = $("thread-list"); const scrollTop = list.scrollTop;
@@ -1984,9 +1997,11 @@ function renderThreads() {
     const activityMs = Number(thread.updated_at_ms) || seenAt || 0;
     const ageLabel = activityMs ? formatRelativeTime(activityMs) : "";
     const displayTag = [projectLabel, tags[id], ageLabel].filter(Boolean).join(" · ");
+    const runningElapsed = activity.running && state.live && Number.isFinite(Number(thread.running_observed_ms)) && Number(thread.running_observed_ms) >= 0
+      ? formatRunningElapsed(thread.running_observed_ms) : "";
     groups[group].sessions.push({
       id, title: thread.title || "Untitled Agent thread", agent: agent.name, agentImage: agentImage(agent),
-      status: `${state.live ? "" : "Last known: "}${activity.label}`,
+      status: `${state.live ? "" : "Last known: "}${activity.label}${runningElapsed ? ` · ${runningElapsed}` : ""}`,
       running: !!(activity.running && state.live), attention: !!activity.attention,
       active: id === state.threadId, pinned, updated: sessionUpdated.has(sessionKey(thread)),
       tag: displayTag, seenAt: activityMs,
@@ -2098,6 +2113,7 @@ async function selectThread(threadId) {
   document.body.classList.remove("mobile-sessions");
   updateSidebarToggle();
   state.sequence = 0;
+  resetImages();
   state.renderedEntries = [];
   state.renderedThreadId = null;
   state.renderedEntryStart = 0;
@@ -2454,6 +2470,9 @@ async function previewProjectFile(path, focusLine = null) {
   $("file-search").blur();
   $("project-search").blur();
   const request = ++state.previewRequest;
+  if (state.capabilities.includes("project.image") && /\.(png|jpe?g|webp)$/i.test(path)) {
+    return openImage({ path, scope: searchIdentity() });
+  }
   const scope = workspaceScope();
   $("file-preview-name").textContent = path;
   $("file-preview-content").textContent = "Loading file…";
@@ -3948,12 +3967,27 @@ function renderThreadSettings() {
   const thinking = $("zed-thinking");
   thinking.checked = settings?.thinking_enabled === true;
   const thinkingEditable = !!settings?.thinking_supported && !!settings?.thinking_can_disable;
+  const nativeEfforts = !external && Array.isArray(settings?.thinking_efforts) ? settings.thinking_efforts : [];
+  const effortField = $("zed-thinking-effort-field");
+  const effortSelect = $("zed-thinking-effort");
+  if (effortField && effortSelect) {
+    effortField.classList.toggle("hidden", external || !nativeEfforts.length);
+    effortSelect.replaceChildren();
+    for (const item of nativeEfforts) {
+      if (typeof item?.id !== "string" || typeof item?.name !== "string") continue;
+      const option = new Option(item.name, item.id);
+      option.selected = item.id === settings?.thinking_effort;
+      effortSelect.add(option);
+    }
+  }
+  const effortEditable = !external && nativeEfforts.length > 0 && (settings?.thinking_enabled === true || !settings?.thinking_can_disable);
   const editable = supported && !!settings && settings.editable !== false && (!external || hasAcpOptions) && !busy && !state.settingsBusy;
   renderAcpConfigOptions(acpOptions, editable && hasAcpOptions);
   model.disabled = !editable || external || !settings?.models?.length;
   profile.disabled = !editable || external;
   thinking.disabled = !editable || external || !thinkingEditable;
-  $("save-zed-settings").disabled = !editable || (external ? !hasAcpOptions : (!profile.options.length && !thinkingEditable));
+  if (effortSelect) effortSelect.disabled = !editable || !effortEditable;
+  $("save-zed-settings").disabled = !editable || (external ? !hasAcpOptions : (!profile.options.length && !thinkingEditable && !effortEditable));
   stateLabel.className = editable ? "ready" : "";
   if (state.settingsBusy) stateLabel.textContent = "Loading";
   else if (!state.threadId) stateLabel.textContent = "No session";
@@ -4046,6 +4080,10 @@ async function saveThreadSettings(event) {
     };
     if (state.threadSettings.thinking_supported && state.threadSettings.thinking_can_disable) {
       params.thinking_enabled = thinkingEnabled;
+    }
+    const effortValue = $("zed-thinking-effort")?.value;
+    if (Array.isArray(state.threadSettings.thinking_efforts) && state.threadSettings.thinking_efforts.length && effortValue) {
+      params.thinking_effort = effortValue;
     }
     successMessage = "Native Zed session settings updated.";
   }
@@ -4634,6 +4672,243 @@ async function refreshSnapshot() {
   }
 }
 
+const imageEntries = new Map();
+const visibleThumbnails = new Set();
+let thumbnailWorkers = 0;
+let activeImage = null;
+
+function mergeImages(page, start, prepend = false) {
+  if (!prepend) {
+    for (const index of imageEntries.keys()) {
+      if (index >= start || index < state.renderedEntryStart) imageEntries.delete(index);
+    }
+  }
+  if (state.capabilities.includes("thread.image") && Array.isArray(page.entries_meta) && page.entries_meta.length === page.entries_markdown.length) {
+    page.entries_meta.forEach((meta, offset) => {
+      if (!Array.isArray(meta?.image_ids)) return;
+      const ids = [...new Set(meta.image_ids.filter((id) => typeof id === "string" && /^\d{1,20}$/.test(id)))];
+      if (ids.length) imageEntries.set(start + offset, ids);
+    });
+  }
+  if (activeImage?.image_id && !imageEntries.get(activeImage.entry_index)?.includes(activeImage.image_id)) {
+    $("image-viewer").close();
+  }
+  if ($("image-gallery").open) renderImageGallery();
+}
+
+async function fetchRemoteImage(source, thumbnail) {
+  const { scope, ...params } = source;
+  if (scope !== searchIdentity()) throw new Error("Session changed");
+  const result = await rpc(params.path ? "project.image" : "thread.image", { ...baseThreadParams(), ...params, thumbnail });
+  if (scope !== searchIdentity() || !["image/png", "image/jpeg", "image/webp"].includes(result.mime_type)
+      || typeof result.data !== "string" || result.data.length > 2796204) throw new Error("Invalid image payload");
+  const bytes = Uint8Array.from(atob(result.data), (ch) => ch.charCodeAt(0));
+  if (!bytes.length || bytes.length > 2097152) throw new Error("Image too large");
+  return new Blob([bytes], { type: result.mime_type });
+}
+
+function releaseThumbnail(button) {
+  visibleThumbnails.delete(button);
+  if (button.previewURL) {
+    URL.revokeObjectURL(button.previewURL);
+    button.previewURL = null;
+    button.textContent = "Loading image…";
+  }
+}
+
+async function loadThumbnail(button) {
+  button.loadingPreview = true;
+  thumbnailWorkers++;
+  try {
+    const blob = await fetchRemoteImage(button.source, true);
+    if (!button.isConnected || !visibleThumbnails.has(button)) return;
+    const image = document.createElement("img");
+    image.alt = button.getAttribute("aria-label") || "Image preview";
+    image.src = button.previewURL = URL.createObjectURL(blob);
+    button.replaceChildren(image);
+  } catch {
+    visibleThumbnails.delete(button);
+    button.textContent = "Preview unavailable · Open image";
+  } finally {
+    button.loadingPreview = false;
+    thumbnailWorkers--;
+    pumpThumbnails();
+  }
+}
+
+function pumpThumbnails() {
+  for (const button of visibleThumbnails) {
+    if (thumbnailWorkers >= 2) return;
+    if (!button.loadingPreview && !button.previewURL && button.isConnected) void loadThumbnail(button);
+  }
+}
+
+const imageObserver = new IntersectionObserver((entries) => {
+  for (const { target, isIntersecting } of entries) {
+    if (isIntersecting && target.isConnected) visibleThumbnails.add(target);
+    else releaseThumbnail(target);
+  }
+  pumpThumbnails();
+}, { rootMargin: "160px" });
+
+function imageTile(entry_index, image_id) {
+  const button = document.createElement("button");
+  button.type = "button";
+  button.className = "image-tile";
+  button.textContent = "Loading image…";
+  button.source = { entry_index, image_id, scope: searchIdentity() };
+  button.setAttribute("aria-label", `Open image from message ${entry_index + 1}`);
+  button.addEventListener("click", () => openImage(button.source));
+  imageObserver.observe(button);
+  return button;
+}
+
+function discardTiles(root) {
+  if (!root) return;
+  root.querySelectorAll(".image-tile").forEach((button) => {
+    imageObserver.unobserve(button);
+    releaseThumbnail(button);
+  });
+}
+
+function resetImages() {
+  imageEntries.clear();
+  const grid = $("gallery-grid");
+  if (grid) delete grid.dataset.key;
+  clearViewer();
+  discardTiles($("transcript-entries"));
+  if ($("image-viewer")?.open) $("image-viewer").close();
+  if ($("image-gallery")?.open) $("image-gallery").close();
+  discardTiles(grid);
+}
+
+function renderImageGallery() {
+  const grid = $("gallery-grid");
+  const key = JSON.stringify([...imageEntries]);
+  if (grid.dataset.key !== key) {
+    discardTiles(grid);
+    grid.dataset.key = key;
+    const tiles = [...imageEntries].sort(([a], [b]) => b - a)
+      .flatMap(([index, ids]) => ids.map((id) => imageTile(index, id)));
+    grid.replaceChildren(...tiles);
+    $("gallery-summary").textContent = tiles.length ? `${tiles.length} in loaded messages` : "No images in loaded messages";
+  }
+  $("gallery-earlier").hidden = !state.renderedEntryStart;
+  $("gallery-earlier").disabled = state.historyLoading;
+}
+
+$("action-images").addEventListener("click", () => {
+  closeComposerTools();
+  $("show-actions").focus();
+  $("image-gallery").showModal();
+  renderImageGallery();
+});
+$("close-image-gallery").addEventListener("click", () => $("image-gallery").close());
+$("image-gallery").addEventListener("close", () => {
+  if ($("image-gallery").open) return;
+  const grid = $("gallery-grid");
+  discardTiles(grid);
+  grid.replaceChildren();
+  delete grid.dataset.key;
+});
+$("gallery-earlier").addEventListener("click", async () => {
+  $("gallery-earlier").disabled = true;
+  await loadEarlierConversation();
+  if ($("image-gallery").open) renderImageGallery();
+});
+
+const imagePointers = new Map();
+function clearViewer() {
+  activeImage = null;
+  const image = $("viewer-photo");
+  if (image?.src) URL.revokeObjectURL(image.src);
+  image?.removeAttribute("src");
+  if (image) image.hidden = true;
+  $("viewer-save")?.removeAttribute("href");
+  if ($("viewer-share")) {
+    $("viewer-share").onclick = null;
+    $("viewer-share").hidden = true;
+  }
+  if ($("viewer-actions")) $("viewer-actions").hidden = true;
+  imagePointers.clear();
+}
+
+async function openImage(source) {
+  if (source.scope !== searchIdentity()) return;
+  clearViewer();
+  activeImage = source;
+  const dialog = $("image-viewer");
+  const status = $("viewer-status");
+  $("viewer-title").textContent = source.path?.split("/").pop() || `Message ${source.entry_index + 1}`;
+  status.textContent = "Loading image…";
+  dialog.showModal();
+  try {
+    const blob = await fetchRemoteImage(source, false);
+    if (activeImage !== source || !dialog.open) return;
+    const image = $("viewer-photo");
+    image.src = URL.createObjectURL(blob);
+    await image.decode();
+    if (activeImage !== source || !dialog.open) return;
+    image.hidden = false;
+    status.textContent = `${image.naturalWidth} × ${image.naturalHeight}`;
+    const name = `zedlink-image.${blob.type.split("/")[1]}`;
+    $("viewer-save").href = image.src;
+    $("viewer-save").download = name;
+    $("viewer-actions").hidden = false;
+    setImageZoom(1);
+    const files = [new File([blob], name, { type: blob.type })];
+    if (navigator.canShare?.({ files })) {
+      $("viewer-share").hidden = false;
+      $("viewer-share").onclick = () => navigator.share({ files }).catch((error) => {
+        if (error.name !== "AbortError") status.textContent = "Sharing unavailable. Use Save.";
+      });
+    }
+  } catch {
+    if (activeImage !== source) return;
+    clearViewer();
+    status.textContent = "Image unavailable. Check connection and exposure. Supported: PNG, JPEG, WebP up to 2 MiB.";
+  }
+}
+
+$("close-image-viewer").addEventListener("click", () => $("image-viewer").close());
+$("image-viewer").addEventListener("close", () => {
+  if (!$("image-viewer").open) clearViewer();
+});
+const imageStage = $("viewer-stage");
+let imageZoom = 1;
+function setImageZoom(value, x = imageStage.clientWidth / 2, y = imageStage.clientHeight / 2) {
+  const before = imageZoom;
+  imageZoom = Math.max(1, Math.min(8, value));
+  const left = (imageStage.scrollLeft + x) * imageZoom / before - x;
+  const top = (imageStage.scrollTop + y) * imageZoom / before - y;
+  $("viewer-photo").style.width = $("viewer-photo").style.height = `${100 * imageZoom}%`;
+  imageStage.scrollTo(left, top);
+  $("viewer-fit").textContent = `${Math.round(imageZoom * 100)}%`;
+}
+$("viewer-in").onclick = () => setImageZoom(imageZoom * 2);
+$("viewer-out").onclick = () => setImageZoom(imageZoom / 2);
+$("viewer-fit").onclick = () => setImageZoom(1);
+imageStage.ondblclick = () => setImageZoom(imageZoom === 1 ? 2 : 1);
+function pinchDistance() {
+  const [a, b] = [...imagePointers.values()];
+  return Math.hypot(a.clientX - b.clientX, a.clientY - b.clientY);
+}
+imageStage.onpointerdown = (event) => {
+  imageStage.setPointerCapture(event.pointerId);
+  imagePointers.set(event.pointerId, event);
+};
+imageStage.onlostpointercapture = (event) => imagePointers.delete(event.pointerId);
+imageStage.onpointermove = (event) => {
+  const previous = imagePointers.get(event.pointerId);
+  if (!previous) return;
+  const distance = imagePointers.size === 2 && pinchDistance();
+  imagePointers.set(event.pointerId, event);
+  if (distance) {
+    const rect = imageStage.getBoundingClientRect();
+    setImageZoom(imageZoom * pinchDistance() / distance, event.clientX - rect.left, event.clientY - rect.top);
+  } else imageStage.scrollBy(previous.clientX - event.clientX, previous.clientY - event.clientY);
+};
+
 const TRANSCRIPT_WINDOW_SIZE = 192;
 const TRANSCRIPT_WINDOW_STEP = 96;
 function renderTranscript() {
@@ -4648,8 +4923,10 @@ function renderTranscript() {
   for (const [offset, markdown] of visible.entries()) {
     const absoluteIndex = state.transcriptWindowStart + offset;
     const previous = container.children[offset];
+    const images = imageEntries.get(absoluteIndex) || [];
     if (previous?.dataset.entryIndex === String(absoluteIndex)
-        && previous._zedlinkMarkdown === markdown) continue;
+        && previous._zedlinkMarkdown === markdown
+        && previous.dataset.images === images.join(",")) continue;
     const article = makeEntry(markdown, absoluteIndex);
     const rewind = state.rewindPoints.find((item) => item.entry_index === absoluteIndex);
     if (rewind && state.capabilities.includes("thread.rewind") && state.threadStatus === "Idle") {
@@ -4657,6 +4934,13 @@ function renderTranscript() {
       button.type = "button"; button.className = "message-copy"; button.textContent = "Rewind here";
       button.addEventListener("click", () => rewindConversation(rewind));
       article.prepend(button);
+    }
+    article.dataset.images = images.join(",");
+    if (images.length) {
+      const grid = document.createElement("div");
+      grid.className = "entry-images";
+      grid.append(...images.map((id) => imageTile(absoluteIndex, id)));
+      article.append(grid);
     }
     article._zedlinkMarkdown = markdown;
     if (previous) {
@@ -4670,10 +4954,14 @@ function renderTranscript() {
           }
         });
       }
+      discardTiles(previous);
       previous.replaceWith(article);
     } else container.append(article);
   }
-  while (container.children.length > visible.length) container.lastElementChild.remove();
+  while (container.children.length > visible.length) {
+    discardTiles(container.lastElementChild);
+    container.lastElementChild.remove();
+  }
   const olderLoaded = state.transcriptWindowStart > loadedStart;
   const canLoad = olderLoaded || loadedStart > 0 && state.capabilities.includes("thread.history");
   $("load-history").classList.toggle("hidden", !canLoad);
@@ -4855,6 +5143,7 @@ async function loadEarlierConversation() {
         || !result.entries_markdown.every((entry) => typeof entry === "string")) {
       throw new Error("Conversation history changed. Refresh the session and try again.");
     }
+    mergeImages(result, result.entry_start_index, true);
     state.renderedEntries = [...result.entries_markdown, ...state.renderedEntries];
     state.renderedEntryStart = result.entry_start_index;
     state.totalEntries = Math.max(state.totalEntries, Number(result.total_entries) || 0);
@@ -4914,6 +5203,7 @@ async function snapshot() {
   state.transcriptObservedAt = Date.now();
   if (state.renderedThreadId !== result.thread_id) {
     container.replaceChildren();
+    resetImages();
     state.renderedEntries = [];
     state.renderedThreadId = result.thread_id;
     state.renderedEntryStart = pageStart;
@@ -4932,6 +5222,7 @@ async function snapshot() {
     state.transcriptWindowStart = null;
     state.followTranscript = true;
   }
+  mergeImages(result, pageStart);
   state.totalEntries = totalEntries;
   $("history-loading").classList.add("hidden");
   renderTranscript();
@@ -5011,6 +5302,7 @@ async function rewindConversation(point) {
   if (!confirm(`Rewind this conversation and remove ${point.entries_removed} entries after this message? Agent edits after this point may also be rejected.`)) return;
   try {
     await rpc("thread.rewind", { ...baseThreadParams(), client_user_message_id: point.client_user_message_id, expected_last_sequence: state.sequence });
+    resetImages();
     state.renderedEntries = []; state.renderedEntryStart = 0; state.totalEntries = 0;
     await refreshSnapshot();
   } catch (error) { notice(error.message); }
@@ -5111,6 +5403,7 @@ async function poll() {
     connection(state.eventSocket?.readyState === WebSocket.OPEN ? "Zed connected · live updates" : "Zed connected · polling", "online");
   } catch (error) {
     if (error.code === "RESYNC_REQUIRED") {
+      resetImages();
       state.renderedEntries = [];
       state.renderedEntryStart = 0;
       state.totalEntries = 0;
@@ -5889,6 +6182,7 @@ function renderComposerActions() {
   const cap = name => state.capabilities.includes(name);
   $("action-menu-agent").textContent = `Add to ${agent.name}`;
   const available = {
+    images: !!state.threadId && cap("thread.image"),
     file: cap("project.files") && cap("project.file"), upload: cap("thread.attachments"),
     clipboard: cap("clipboard.read") || cap("clipboard.write"), changes: cap("changes.snapshot"),
     terminal: cap("terminal.list"), settings: !!state.threadId, agent: !!state.threadId,
@@ -6354,6 +6648,7 @@ async function signOut() {
   $("pair-panel").classList.remove("hidden");
   $("sessions-panel").classList.add("hidden");
   $("settings-panel").classList.add("hidden");
+  resetImages();
   $("transcript-entries").replaceChildren();
   $("activity").classList.add("hidden");
   renderAgentHealth();

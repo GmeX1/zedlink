@@ -46,6 +46,9 @@ data class NativeThread(
     val projectRoot: String? = null,
     val workspaceId: String? = null,
     val updatedAtMs: Long? = null,
+    val lastSequence: Int? = null,
+    val lastActivityMs: Long? = null,
+    val runningObservedMs: Long? = null,
 )
 
 /**
@@ -76,6 +79,19 @@ fun formatRelativeTime(timestampMs: Long?, nowMs: Long = System.currentTimeMilli
         diffSec < 86400L -> "${diffSec / 3600L}h ago"
         diffSec < 86400L * 30L -> "${diffSec / 86400L}d ago"
         else -> "${diffSec / (86400L * 30L)}mo ago"
+    }
+}
+
+fun formatElapsedDuration(durationMs: Long?): String? {
+    if (durationMs == null || durationMs < 0L) return null
+    val totalSec = durationMs / 1000L
+    val hours = totalSec / 3600L
+    val minutes = (totalSec % 3600L) / 60L
+    val seconds = totalSec % 60L
+    return when {
+        hours > 0L -> "${hours}h ${minutes}m"
+        minutes > 0L -> "${minutes}m ${seconds}s"
+        else -> "${seconds}s"
     }
 }
 
@@ -151,6 +167,7 @@ data class NativeEditReview(
 }
 data class NativeModelOption(val id: String, val modelId: String, val providerId: String, val name: String)
 data class NativeAgentProfile(val id: String, val name: String)
+data class NativeThinkingEffort(val id: String, val name: String, val isDefault: Boolean = false)
 data class AcpConfigChoice(val value: String, val label: String, val group: String? = null)
 data class AcpConfigOption(
     val id: String,
@@ -166,6 +183,8 @@ data class NativeThreadSettings(
     val usedTokens: Int?, val maxTokens: Int?,
     val profileId: String? = null, val profiles: List<NativeAgentProfile> = emptyList(),
     val thinkingEnabled: Boolean? = null, val thinkingSupported: Boolean = false, val thinkingCanDisable: Boolean = false,
+    val thinkingEffort: String? = null,
+    val thinkingEfforts: List<NativeThinkingEffort> = emptyList(),
     val configurationOwner: String = "native",
     val editable: Boolean = true,
     val acpConfigOptions: List<AcpConfigOption> = emptyList(),
@@ -179,14 +198,27 @@ data class NativeSubagent(val id: String, val title: String, val status: String,
 }
 data class NativeProjectFile(val id: String, val kind: String, val size: Int?)
 data class NativeChange(val id: String, val status: String, val staging: String)
-data class NativeEntryMeta(val kind: String, val callId: String?, val elicitationId: String?) {
+data class NativeEntryMeta(
+    val kind: String,
+    val callId: String?,
+    val elicitationId: String?,
+    val imageIds: List<String> = emptyList(),
+) {
     companion object {
         fun page(value: org.json.JSONArray?, count: Int): List<NativeEntryMeta?> {
             if (value == null || value.length() != count) return List(count) { null }
             return (0 until count).map { index ->
                 value.optJSONObject(index)?.let { row ->
-                    NativeEntryMeta(row.optString("kind"), row.optString("call_id").takeIf(String::isNotBlank),
-                        row.optString("elicitation_id").takeIf(String::isNotBlank))
+                    NativeEntryMeta(
+                        row.optString("kind"),
+                        row.optString("call_id").takeIf(String::isNotBlank),
+                        row.optString("elicitation_id").takeIf(String::isNotBlank),
+                        row.optJSONArray("image_ids")?.let { ids ->
+                            (0 until ids.length()).mapNotNull { ids.opt(it) as? String }
+                                .filter { it.toULongOrNull() != null }
+                                .distinct()
+                        }.orEmpty(),
+                    )
                 }
             }
         }
@@ -232,6 +264,7 @@ data class ThreadSnapshot(
     val draftText: String? = null,
     val draftRevision: Long? = null,
     val draftHasMentions: Boolean = false,
+    val runningObservedMs: Long? = null,
 ) {
     val isBusy: Boolean get() = status == "Generating" || currentTurnId != null
     fun waitingForUser(inputs: List<NativeElicitation>) =

@@ -36,6 +36,7 @@ fun ProjectFileBrowser(state: AppState, model: ZedLinkViewModel, close: () -> Un
     val coroutineScope = rememberCoroutineScope()
     var directory by rememberSaveable(scopeKey) { mutableStateOf("") }
     var query by rememberSaveable(scopeKey) { mutableStateOf("") }
+    var imagePath by remember(scopeKey, state.live) { mutableStateOf<String?>(null) }
     var selectedPath by rememberSaveable(scopeKey) { mutableStateOf<String?>(null) }
     var wrap by remember { mutableStateOf(preferences.getBoolean("wrap", true)) }
     var finding by remember(selectedPath) { mutableStateOf(false) }
@@ -145,12 +146,27 @@ fun ProjectFileBrowser(state: AppState, model: ZedLinkViewModel, close: () -> Un
                             TextButton(onClick = { if (query.isBlank() && !catalogOnly) model.loadDirectory(directory) else model.loadProjectContext() }, enabled = state.live) { Text(if (query.isBlank()) "Retry folder" else "Retry catalog") }
                         }
                         items(entries, key = { it.id }) { entry ->
-                            TextButton(onClick = {
-                                focus.clearFocus()
-                                if (entry.kind == "directory") { directory = entry.id; query = "" }
-                                else { selectedPath = entry.id; model.previewFile(entry.id) }
-                            }, enabled = state.live && !state.projectFolderLoading && (entry.kind == "directory" || "project.file" in state.capabilities), modifier = Modifier.fillMaxWidth()) {
-                                Icon(if (entry.kind == "directory") Icons.Default.Folder else Icons.Default.Description, null)
+                            val isImage = entry.kind != "directory" && supportsImagePath(entry.id)
+                            TextButton(
+                                onClick = {
+                                    focus.clearFocus()
+                                    if (entry.kind == "directory") { directory = entry.id; query = "" }
+                                    else if ("project.image" in state.capabilities && isImage) imagePath = entry.id
+                                    else { selectedPath = entry.id; model.previewFile(entry.id) }
+                                },
+                                enabled = state.live && !state.projectFolderLoading &&
+                                    (entry.kind == "directory" || "project.file" in state.capabilities ||
+                                        ("project.image" in state.capabilities && isImage)),
+                                modifier = Modifier.fillMaxWidth(),
+                            ) {
+                                Icon(
+                                    when {
+                                        entry.kind == "directory" -> Icons.Default.Folder
+                                        isImage -> Icons.Default.Image
+                                        else -> Icons.Default.Description
+                                    },
+                                    null,
+                                )
                                 Text(if (query.isNotBlank()) entry.id else entry.id.substringAfterLast('/'), modifier = Modifier.weight(1f).padding(10.dp), maxLines = 2)
                                 if (entry.kind == "directory") Icon(Icons.Default.ChevronRight, null)
                             }
@@ -161,6 +177,9 @@ fun ProjectFileBrowser(state: AppState, model: ZedLinkViewModel, close: () -> Un
                 }
             }
         }
+    }
+    imagePath?.let { path ->
+        ImageViewer(ImageSource(scopeKey, path = path), model) { imagePath = null }
     }
 }
 
