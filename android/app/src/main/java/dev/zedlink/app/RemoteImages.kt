@@ -112,11 +112,11 @@ internal fun FullscreenDialog(onDismissRequest: () -> Unit, content: @Composable
 
 @Composable
 internal fun ConversationImages(snapshot: ThreadSnapshot, model: ZedLinkViewModel, close: () -> Unit) {
-    val scope = projectAccessScope(model.state)
+    val scope = listOf(model.state.profile?.gatewayId, model.state.targetId, model.state.selectedThreadId)
     var viewing by remember(scope) { mutableStateOf<ImageSource?>(null) }
     val images = remember(scope, snapshot.entryStartIndex, snapshot.entryMeta) {
         snapshot.entryMeta.flatMapIndexed { offset, meta ->
-            meta?.imageIds.orEmpty().map { ImageSource(scope, snapshot.entryStartIndex + offset, it) }
+            meta?.imageIds.orEmpty().map { ImageSource(projectAccessScope(model.state), snapshot.entryStartIndex + offset, it) }
         }.reversed()
     }
     FullscreenDialog(onDismissRequest = close) {
@@ -125,7 +125,7 @@ internal fun ConversationImages(snapshot: ThreadSnapshot, model: ZedLinkViewMode
                 Text("Conversation images", Modifier.weight(1f), style = MaterialTheme.typography.titleLarge)
                 TextButton(onClick = close) { Text("Done") }
             }
-            if (snapshot.hasOlderEntries) {
+            if (snapshot.hasOlderEntries && model.state.live && !model.state.snapshotFromCache) {
                 TextButton(
                     onClick = { model.loadEarlierHistory() },
                     contentPadding = PaddingValues(horizontal = 0.dp, vertical = 8.dp),
@@ -153,10 +153,23 @@ private fun LoadedImage(
     thumbnail: Boolean,
     content: @Composable (ImagePayload) -> Unit,
 ) {
-    var payload by remember(source) { mutableStateOf<ImagePayload?>(null) }
-    var failed by remember(source) { mutableStateOf(false) }
-    var attempt by remember(source) { mutableIntStateOf(0) }
-    LaunchedEffect(source, attempt) {
+    val stableKey = listOf(
+        source.scope.getOrNull(0),
+        source.scope.getOrNull(1),
+        source.scope.getOrNull(4),
+        source.method,
+        source.entryIndex,
+        source.id,
+        source.path,
+        thumbnail,
+    )
+    val isLive = model.state.live
+    var payload by remember(stableKey) { mutableStateOf(model.peekCachedImage(source, thumbnail)) }
+    var failed by remember(stableKey) { mutableStateOf(false) }
+    var attempt by remember(stableKey) { mutableIntStateOf(0) }
+    LaunchedEffect(stableKey, attempt, isLive) {
+        if (payload != null && attempt == 0) return@LaunchedEffect
+        if (failed && attempt == 0 && !isLive) return@LaunchedEffect
         failed = false
         try {
             payload = model.fetchImage(source, thumbnail)
@@ -218,8 +231,8 @@ internal fun ImageViewer(source: ImageSource, model: ZedLinkViewModel, close: ()
             Box(Modifier.weight(1f).fillMaxWidth(), contentAlignment = Alignment.Center) {
                 LoadedImage(source, model, false) { image ->
                     Column(Modifier.fillMaxSize()) {
-                        var scale by remember { mutableFloatStateOf(1f) }
-                        var offset by remember { mutableStateOf(Offset.Zero) }
+                        var scale by remember(source) { mutableFloatStateOf(1f) }
+                        var offset by remember(source) { mutableStateOf(Offset.Zero) }
                         Box(
                             Modifier
                                 .fillMaxWidth()

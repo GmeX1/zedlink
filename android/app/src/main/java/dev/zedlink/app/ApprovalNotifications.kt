@@ -20,6 +20,20 @@ class ApprovalNotifications(private val context: Context) {
     private val alertReceipts = AgentAlertReceipts(preferences)
     private var current = preferences.getStringSet("current", emptySet()).orEmpty().toSet()
     private var scope = ""
+    private var approvalsChannelCreated = false
+    private var activityChannelCreated = false
+    private fun ensureApprovalsChannel() {
+        if (!approvalsChannelCreated) {
+            manager.createNotificationChannel(NotificationChannel("zedlink-approvals", "Agent approvals", NotificationManager.IMPORTANCE_HIGH))
+            approvalsChannelCreated = true
+        }
+    }
+    private fun ensureActivityChannel() {
+        if (!activityChannelCreated) {
+            manager.createNotificationChannel(NotificationChannel("zedlink-activity", "Agent activity", NotificationManager.IMPORTANCE_HIGH))
+            activityChannelCreated = true
+        }
+    }
     val enabled get() = preferences.getBoolean("enabled", false)
     data class DeliveryStatus(val allowed: Boolean, val message: String, val requestable: Boolean = false)
     private fun baseDeliveryStatus(): DeliveryStatus {
@@ -38,7 +52,7 @@ class ApprovalNotifications(private val context: Context) {
     }
     fun sendTest() {
         check(enabled && deliveryStatus().allowed) { "Enable alerts and allow notifications in Android Settings first." }
-        manager.createNotificationChannel(NotificationChannel("zedlink-approvals", "Agent approvals", NotificationManager.IMPORTANCE_HIGH))
+        ensureApprovalsChannel()
         manager.notify("zedlink-test", 2, Notification.Builder(context, "zedlink-approvals")
             .setSmallIcon(R.drawable.ic_notification).setContentTitle("ZedLink")
             .setContentText("Test notification. No Agent approval is requested.")
@@ -46,7 +60,7 @@ class ApprovalNotifications(private val context: Context) {
     }
     fun sendActivityTest() {
         check(enabled && activityDeliveryStatus().allowed) { "Enable Agent activity alerts in Android Settings first." }
-        manager.createNotificationChannel(NotificationChannel("zedlink-activity", "Agent activity", NotificationManager.IMPORTANCE_HIGH))
+        ensureActivityChannel()
         manager.notify("zedlink-activity-test", 2, Notification.Builder(context, "zedlink-activity")
             .setSmallIcon(R.drawable.ic_notification).setContentTitle("ZedLink · Activity test")
             .setContentText("Test notification. No Agent session changed.")
@@ -120,7 +134,7 @@ class ApprovalNotifications(private val context: Context) {
         val eventScope = listOf(fields.getValue("gateway"), fields.getValue("target"), fields.getValue("instance"),
             fields.getValue("epoch"), threadId).joinToString(":")
         if (!alertReceipts.claim(eventScope, token)) return
-        manager.createNotificationChannel(NotificationChannel("zedlink-activity", "Agent activity", NotificationManager.IMPORTANCE_HIGH))
+        ensureActivityChannel()
         val key = "zedlink:$eventScope:$token"
         val prior = preferences.getStringSet("activity-alerts", emptySet()).orEmpty().toMutableSet()
         if (prior.size >= 128) prior.firstOrNull()?.let { prior.remove(it); manager.cancel(it, 1) }
@@ -175,6 +189,7 @@ class ApprovalNotifications(private val context: Context) {
     }
 
     fun update(state: AppState) {
+        if (!state.live || state.snapshotFromCache) return
         if (!enabled || !deliveryStatus().allowed) {
             clear(); return
         }
@@ -182,8 +197,9 @@ class ApprovalNotifications(private val context: Context) {
         val data = mapOf("gateway" to (state.profile?.gatewayId ?: return), "target" to (state.targetId ?: return),
             "instance" to snapshot.instanceId, "epoch" to snapshot.epoch, "thread" to snapshot.threadId)
         val nextScope = data.values.joinToString(":")
-        if (scope != nextScope) { clear(); scope = nextScope }
-        manager.createNotificationChannel(NotificationChannel("zedlink-approvals", "Agent approvals", NotificationManager.IMPORTANCE_HIGH))
+        val scopeChanged = scope != nextScope
+        if (scopeChanged) { clear(); scope = nextScope }
+        ensureApprovalsChannel()
         val next = mutableSetOf<String>()
         val sessionTitle = resolveSessionTitle(state, snapshot.threadId)
         val (approvalTitle, approvalBody) = SessionTitleCache.formatLocalNotification(
@@ -245,6 +261,8 @@ class ApprovalNotifications(private val context: Context) {
             }
         }
         val removed = current - next
+        if (!scopeChanged && removed.isEmpty() && next == current) return
+        if (next.isEmpty() && current.isEmpty()) return
         removed.forEach { manager.cancel(it, 1) }
         receipts.prune { fields ->
             fields["type"] in setOf("turn_status", "input_needed", "compaction") ||

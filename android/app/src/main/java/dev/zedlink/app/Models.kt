@@ -304,6 +304,29 @@ data class NativeEntry(
     val toolStatus: String? = null,
 ) {
     companion object {
+        private const val MAX_ENTRY_CACHE_SIZE = 200
+        private const val MAX_ENTRY_CACHE_CHARS = 512_000
+        private const val MAX_CACHED_ENTRY_LENGTH = 65_536
+        private val entryCacheLock = Any()
+        private var entryCacheChars = 0
+        private val entryCache = object : LinkedHashMap<Pair<String, String>, NativeEntry>(64, 0.75f, true) {
+            override fun removeEldestEntry(eldest: MutableMap.MutableEntry<Pair<String, String>, NativeEntry>?): Boolean {
+                if (eldest != null && size > MAX_ENTRY_CACHE_SIZE) {
+                    entryCacheChars = (entryCacheChars - eldest.key.first.length).coerceAtLeast(0)
+                    return true
+                }
+                return false
+            }
+        }
+
+        fun clearCache() {
+            synchronized(entryCacheLock) {
+                entryCache.clear()
+                entryCacheChars = 0
+            }
+        }
+
+        internal fun cachedEntryCount(): Int = synchronized(entryCacheLock) { entryCache.size }
         private val prefixes = listOf(
             Triple("## User\n\n", EntryKind.USER, "You"),
             Triple("## User (checkpoint)\n\n", EntryKind.USER, "You · checkpoint"),
@@ -314,6 +337,31 @@ data class NativeEntry(
         )
 
         fun parse(markdown: String, assistantLabel: String = "Zed Agent"): NativeEntry {
+            val cacheKey = if (markdown.length <= MAX_CACHED_ENTRY_LENGTH) markdown to assistantLabel else null
+            if (cacheKey != null) {
+                synchronized(entryCacheLock) { entryCache[cacheKey] }?.let { return it }
+            }
+            val parsed = parseUncached(markdown, assistantLabel)
+            if (cacheKey != null) {
+                synchronized(entryCacheLock) {
+                    if (!entryCache.containsKey(cacheKey)) {
+                        val iter = entryCache.entries.iterator()
+                        while (iter.hasNext() && entryCacheChars + markdown.length > MAX_ENTRY_CACHE_CHARS) {
+                            val oldest = iter.next()
+                            entryCacheChars = (entryCacheChars - oldest.key.first.length).coerceAtLeast(0)
+                            iter.remove()
+                        }
+                        entryCache[cacheKey] = parsed
+                        entryCacheChars += markdown.length
+                    } else {
+                        entryCache[cacheKey] = parsed
+                    }
+                }
+            }
+            return parsed
+        }
+
+        private fun parseUncached(markdown: String, assistantLabel: String): NativeEntry {
             val match = prefixes.firstOrNull { markdown.startsWith(it.first) }
             if (match != null) {
                 val payload = markdown.drop(match.first.length)
@@ -349,7 +397,7 @@ data class NativeEntry(
                 if (end < 0) break
                 cursor = end + "\n</thinking>".length
             }
-            return values
+            return java.util.Collections.unmodifiableList(values)
         }
 
         private fun removeReasoning(markdown: String): String {

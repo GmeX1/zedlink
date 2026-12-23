@@ -32,14 +32,23 @@ import androidx.lifecycle.compose.LocalLifecycleOwner
     val lifecycle = LocalLifecycleOwner.current
     var notificationRevision by remember { mutableIntStateOf(0) }
     var feedback by remember { mutableStateOf("") }
+    var cacheFeedback by remember { mutableStateOf("") }
     var logExportStatus by remember { mutableStateOf("") }
     var removing by remember { mutableStateOf<ConnectionProfile?>(null) }
     var diagnostics by remember { mutableStateOf(false) }
     var help by remember { mutableStateOf(false) }
     DisposableEffect(lifecycle) {
-        val observer = LifecycleEventObserver { _, event -> if (event == Lifecycle.Event.ON_RESUME) notificationRevision++ }
+        val observer = LifecycleEventObserver { _, event ->
+            if (event == Lifecycle.Event.ON_RESUME) {
+                notificationRevision++
+                model.refreshCacheSize()
+            }
+        }
         lifecycle.lifecycle.addObserver(observer)
         onDispose { lifecycle.lifecycle.removeObserver(observer) }
+    }
+    LaunchedEffect(state.cacheSizeLabel.isEmpty()) {
+        if (state.cacheSizeLabel.isEmpty()) model.refreshCacheSize()
     }
     // Refresh after system Settings, and after the activity's permission result.
     val permission = remember(notificationRevision, state.notificationsEnabled, model.notificationRevision) { model.approvalNotifications.generalDeliveryStatus() }
@@ -144,6 +153,14 @@ import androidx.lifecycle.compose.LocalLifecycleOwner
         TextButton(onClick = connections) { Text("Manage connections") }
         TextButton(onClick = { diagnostics = true }) { Text("Diagnostics") }
         state.profile?.let { profile -> TextButton(onClick = { removing = profile }) { Text("Remove local access", color = MaterialTheme.colorScheme.error) } }
+        SettingsSection("Storage & cache")
+        SettingsValue("Offline & media cache", state.cacheSizeLabel.ifBlank { "Calculating…" })
+        Text("Caches recent sessions, transcripts (last 15), and images locally for instant open and offline reading. Cleared automatically when removing access or stopping exposure.", color = Muted, fontSize = 12.sp)
+        TextButton(
+            onClick = { model.clearCache(); cacheFeedback = "Local cache cleared." },
+            enabled = state.cacheSizeLabel != "Empty",
+        ) { Text("Clear cache") }
+        if (cacheFeedback.isNotBlank()) Text(cacheFeedback, color = Muted, fontSize = 12.sp)
         SettingsSection("Updates")
         SettingsValue(
             "App version",
@@ -338,6 +355,13 @@ import androidx.lifecycle.compose.LocalLifecycleOwner
             if (state.updatingModel) Text("Applying in Zed…")
             if (state.issue.isNotBlank()) Text(state.issue, color = MaterialTheme.colorScheme.error)
             return@SettingsDetailDialog
+        }
+        if (!state.live && settings == null) {
+            Text("Offline · Connect to view or change agent settings.", color = Muted)
+            return@SettingsDetailDialog
+        }
+        if (!state.live) {
+            Text("Offline · Showing cached read-only settings.", color = Warning, fontSize = 12.sp, modifier = Modifier.padding(bottom = 8.dp))
         }
         if (settings == null || settings.models.isEmpty()) Text("This agent does not advertise a remote model selector. Configure it in desktop Zed.")
         settings?.let {

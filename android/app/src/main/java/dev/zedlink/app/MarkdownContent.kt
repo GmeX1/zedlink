@@ -16,6 +16,7 @@ import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
 import androidx.compose.runtime.setValue
+import androidx.compose.runtime.compositionLocalOf
 import androidx.compose.runtime.staticCompositionLocalOf
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
@@ -40,8 +41,10 @@ import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.withContext
 
-val LocalMermaidRenderer = staticCompositionLocalOf<suspend (String) -> ByteArray?> { { null } }
-val LocalMermaidScope = staticCompositionLocalOf { "" }
+val LocalMermaidRenderer = staticCompositionLocalOf<suspend (String) -> Bitmap?> { { null } }
+val LocalMermaidCachePeek = staticCompositionLocalOf<(String) -> Bitmap?> { { null } }
+val LocalMermaidScope = compositionLocalOf { "" }
+val LocalMermaidLive = compositionLocalOf { false }
 
 // Priority order: inline code -> Markdown link (supporting balanced parens) -> bare http(s) URL -> bold -> italic -> strikethrough.
 private val inlinePattern = Regex(
@@ -196,18 +199,24 @@ fun NativeMarkdown(text: String, modifier: Modifier, ink: Color, muted: Color, l
 @Composable
 private fun MermaidDiagram(source: String, ink: Color, muted: Color, line: Color, surface: Color) {
     val render = LocalMermaidRenderer.current
-    val scope = LocalMermaidScope.current
+    val peek = LocalMermaidCachePeek.current
+    val live = LocalMermaidLive.current
     val clipboard = LocalClipboardManager.current
-    var bitmap by remember(source, scope) { mutableStateOf<Bitmap?>(null) }
-    var loading by remember(source, scope) { mutableStateOf(true) }
-    var showSource by remember(source, scope) { mutableStateOf(false) }
-    LaunchedEffect(source, scope) {
-        loading = true
-        // Streaming replaces this block often; cancellation drops stale renders.
-        delay(400)
-        bitmap = render(source)?.let { bytes ->
-            withContext(Dispatchers.Default) { BitmapFactory.decodeByteArray(bytes, 0, bytes.size) }
+    var bitmap by remember(source) { mutableStateOf(peek(source)) }
+    var loading by remember(source) { mutableStateOf(bitmap == null) }
+    var failed by remember(source) { mutableStateOf(false) }
+    var showSource by remember(source) { mutableStateOf(false) }
+    LaunchedEffect(source, live) {
+        if (bitmap != null) {
+            loading = false
+            return@LaunchedEffect
         }
+        if (failed && !live) return@LaunchedEffect
+        loading = true
+        failed = false
+        val rendered = render(source)
+        bitmap = rendered
+        failed = rendered == null
         loading = false
     }
     Column(Modifier.fillMaxWidth().background(surface).border(1.dp, line).padding(10.dp)) {

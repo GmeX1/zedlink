@@ -6,6 +6,7 @@ import kotlinx.coroutines.withContext
 import kotlinx.coroutines.withTimeoutOrNull
 import org.json.JSONArray
 import org.json.JSONObject
+import java.util.concurrent.ConcurrentHashMap
 
 /**
  * Local bounded cache and privacy-preserving resolver for session titles shown in notifications.
@@ -18,6 +19,20 @@ object SessionTitleCache {
     private const val MAX_ENTRIES = 64
     private const val MAX_TITLE_LENGTH = 120
     private val GENERIC_TITLES = setOf("untitled agent thread", "new thread", "agent thread")
+    private val memCache = ConcurrentHashMap<String, String>()
+    @Volatile private var loaded = false
+
+    private fun ensureLoaded(context: Context): JSONObject {
+        val prefs = context.applicationContext.getSharedPreferences(PREFS, Context.MODE_PRIVATE)
+        val root = runCatching { JSONObject(prefs.getString(KEY_TITLES, "{}") ?: "{}") }.getOrDefault(JSONObject())
+        if (!loaded) {
+            root.keys().forEach { key ->
+                sanitizeTitle(root.optJSONObject(key)?.optString("t"))?.let { memCache[key] = it }
+            }
+            loaded = true
+        }
+        return root
+    }
 
     internal fun sanitizeTitle(raw: String?): String? {
         val cleaned = raw
@@ -47,42 +62,70 @@ object SessionTitleCache {
     @Synchronized
     fun putAll(context: Context, gatewayId: String?, entries: List<Pair<String, String?>>) {
         if (gatewayId.isNullOrBlank() || entries.isEmpty()) return
-        val prefs = context.applicationContext.getSharedPreferences(PREFS, Context.MODE_PRIVATE)
-        val root = runCatching { JSONObject(prefs.getString(KEY_TITLES, "{}") ?: "{}") }.getOrDefault(JSONObject())
-        val now = System.currentTimeMillis()
-        var changed = false
+        val loadedRoot = if (!loaded) ensureLoaded(context) else null
+        val updates = mutableListOf<Pair<String, String>>()
         for ((threadId, rawTitle) in entries) {
             if (threadId.isBlank()) continue
             val clean = sanitizeTitle(rawTitle) ?: continue
             val key = entryKey(gatewayId, threadId)
-            val existingTitle = root.optJSONObject(key)?.optString("t")?.takeIf { it.isNotBlank() }
+            val existingTitle = memCache[key]
+            if (existingTitle == clean) continue
             // Never overwrite a real title with a generic placeholder.
             if (existingTitle != null && !isGenericTitle(existingTitle) && isGenericTitle(clean)) continue
-            root.put(key, JSONObject().put("t", clean).put("ts", now))
-            changed = true
+            updates += key to clean
         }
-        if (!changed) return
+        if (updates.isEmpty()) return
+        val prefs = context.applicationContext.getSharedPreferences(PREFS, Context.MODE_PRIVATE)
+        val root = loadedRoot ?: ensureLoaded(context)
+        val now = System.currentTimeMillis()
+        for ((key, clean) in updates) {
+            root.put(key, JSONObject().put("t", clean).put("ts", now))
+            memCache[key] = clean
+        }
         if (root.length() > MAX_ENTRIES) {
             val ordered = root.keys().asSequence().map { key ->
                 key to (root.optJSONObject(key)?.optLong("ts", 0L) ?: 0L)
             }.sortedBy { it.second }.toList()
-            ordered.take((ordered.size - MAX_ENTRIES).coerceAtLeast(0)).forEach { (key, _) -> root.remove(key) }
+            ordered.take((ordered.size - MAX_ENTRIES).coerceAtLeast(0)).forEach { (key, _) ->
+                root.remove(key)
+                memCache.remove(key)
+            }
         }
         prefs.edit().putString(KEY_TITLES, root.toString()).apply()
     }
 
     @Synchronized
+    fun clearThread(context: Context, gatewayId: String?, threadId: String?) {
+        if (gatewayId.isNullOrBlank() || threadId.isNullOrBlank()) return
+        val key = entryKey(gatewayId, threadId)
+        memCache.remove(key)
+        val prefs = context.applicationContext.getSharedPreferences(PREFS, Context.MODE_PRIVATE)
+        val root = runCatching { JSONObject(prefs.getString(KEY_TITLES, "{}") ?: "{}") }.getOrNull() ?: return
+        if (root.remove(key) != null) {
+            prefs.edit().putString(KEY_TITLES, root.toString()).apply()
+        }
+    }
+
+    @Synchronized
+    fun clearAll(context: Context) {
+        memCache.clear()
+        loaded = true
+        context.applicationContext.getSharedPreferences(PREFS, Context.MODE_PRIVATE)
+            .edit().remove(KEY_TITLES).apply()
+    }
+
+    @Synchronized
     fun get(context: Context, gatewayId: String?, threadId: String?): String? {
         if (gatewayId.isNullOrBlank() || threadId.isNullOrBlank()) return null
-        val prefs = context.applicationContext.getSharedPreferences(PREFS, Context.MODE_PRIVATE)
-        val root = runCatching { JSONObject(prefs.getString(KEY_TITLES, "{}") ?: "{}") }.getOrNull() ?: return null
-        return sanitizeTitle(root.optJSONObject(entryKey(gatewayId, threadId))?.optString("t"))
+        if (!loaded) ensureLoaded(context)
+        return memCache[entryKey(gatewayId, threadId)]
     }
 
     @Synchronized
     fun clearGateway(context: Context, gatewayId: String?) {
         if (gatewayId.isNullOrBlank()) return
         val prefix = "${gatewayId.lowercase()}:"
+        memCache.keys.removeAll { it.startsWith(prefix) }
         val prefs = context.applicationContext.getSharedPreferences(PREFS, Context.MODE_PRIVATE)
         val root = runCatching { JSONObject(prefs.getString(KEY_TITLES, "{}") ?: "{}") }.getOrNull() ?: return
         val toRemove = root.keys().asSequence().filter { it.startsWith(prefix) }.toList()
@@ -127,7 +170,7 @@ object SessionTitleCache {
             ?.takeIf { it.startsWith("https://") }
 
         val candidates = buildList {
-            if (lastLan != null && pin != null) {
+            if (lastLan != null && pin != null && LanDiscovery.isLocalNetworkAvailable(context)) {
                 add(Triple(lastLan, pin, 800L))
             }
             add(Triple(profile.endpoint.trimEnd('/'), null, 1_200L))

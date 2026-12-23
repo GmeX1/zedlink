@@ -32,7 +32,7 @@ import kotlinx.coroutines.withContext
 
 @Composable
 fun ProjectFileBrowser(state: AppState, model: ZedLinkViewModel, close: () -> Unit) {
-    val outerScopeKey = projectAccessScope(state)
+    val outerScopeKey = listOf(state.profile?.gatewayId, state.targetId, state.selectedThreadId)
     var directory by rememberSaveable(outerScopeKey) { mutableStateOf("") }
     var query by rememberSaveable(outerScopeKey) { mutableStateOf("") }
     var imagePath by remember(outerScopeKey) { mutableStateOf<String?>(null) }
@@ -52,9 +52,7 @@ fun ProjectFileBrowser(state: AppState, model: ZedLinkViewModel, close: () -> Un
                 model.clearPreview()
             }
             directory.isNotEmpty() -> {
-                val parent = directory.substringBeforeLast('/', "")
-                directory = parent
-                model.loadDirectory(parent)
+                directory = directory.substringBeforeLast('/', "")
             }
             else -> close()
         }
@@ -66,6 +64,12 @@ fun ProjectFileBrowser(state: AppState, model: ZedLinkViewModel, close: () -> Un
         val focus = LocalFocusManager.current
         val listState = rememberLazyListState()
         val catalogOnly = "project.directory" !in currentState.capabilities && "project.files" in currentState.capabilities
+        LaunchedEffect(selectedPath, currentState.live) {
+            val path = selectedPath
+            if (path != null && currentState.previewTitle != path && !currentState.previewLoading && currentState.previewError.isBlank()) {
+                model.previewFile(path)
+            }
+        }
         LaunchedEffect(
             directory,
             currentState.live,
@@ -96,7 +100,7 @@ fun ProjectFileBrowser(state: AppState, model: ZedLinkViewModel, close: () -> Un
         fun refreshFolder() {
             coroutineScope.launch {
                 model.loadProjectContext().join()
-                model.loadDirectory(directory).join()
+                model.loadDirectory(directory, forceRefresh = true).join()
             }
         }
 
@@ -143,7 +147,7 @@ fun ProjectFileBrowser(state: AppState, model: ZedLinkViewModel, close: () -> Un
                     currentState.previewError.isNotBlank() -> {
                         Text(currentState.previewError, color = Warning, modifier = Modifier.padding(16.dp))
                         TextButton(
-                            onClick = { model.previewFile(path) },
+                            onClick = { model.previewFile(path, forceRefresh = true) },
                             enabled = currentState.live && "project.file" in currentState.capabilities,
                         ) { Text("Retry file") }
                         Spacer(Modifier.weight(1f))
@@ -162,17 +166,24 @@ fun ProjectFileBrowser(state: AppState, model: ZedLinkViewModel, close: () -> Un
                             IconButton(onClick = { findNext(1) }, enabled = matches.isNotEmpty()) { Icon(Icons.Default.KeyboardArrowDown, "Next match") }
                         }
                         val stringColor = Green; val keywordColor = Blue; val commentColor = Muted
-                        val content by produceState(
+                        val baseHighlighted by produceState(
                             initialValue = AnnotatedString(currentState.previewContent),
                             currentState.previewContent,
                             stringColor,
                             keywordColor,
                             commentColor,
-                            matches,
-                            matchIndex,
                         ) {
                             value = withContext(Dispatchers.Default) {
-                                highlightedSource(currentState.previewContent, stringColor, keywordColor, commentColor, matches, matchIndex)
+                                highlightedSource(currentState.previewContent, stringColor, keywordColor, commentColor)
+                            }
+                        }
+                        val content = remember(baseHighlighted, matches, matchIndex, keywordColor) {
+                            if (matches.isEmpty()) baseHighlighted
+                            else buildAnnotatedString {
+                                append(baseHighlighted)
+                                matches.forEachIndexed { index, range ->
+                                    addStyle(SpanStyle(background = keywordColor.copy(alpha = if (index == matchIndex) 0.35f else 0.16f)), range.first, range.last + 1)
+                                }
                             }
                         }
                         Box(Modifier.weight(1f).fillMaxWidth()) {
@@ -243,7 +254,7 @@ fun ProjectFileBrowser(state: AppState, model: ZedLinkViewModel, close: () -> Un
                 } else if (catalogOnly) {
                     Text("Browsing the loaded catalog. Folder refresh requires an updated Zed bridge.", color = Muted, fontSize = 12.sp, modifier = Modifier.padding(12.dp))
                 }
-                if ("project.file" !in currentState.capabilities) {
+                if (currentState.live && "project.file" !in currentState.capabilities) {
                     Text("File reading is unavailable. Enable project file access in desktop ZedLink settings.", color = Warning, fontSize = 12.sp, modifier = Modifier.padding(12.dp))
                 }
                 val awaitingFolder = currentState.projectFolderEntries == null && currentState.projectFolderError.isBlank() && currentState.live &&
@@ -260,7 +271,7 @@ fun ProjectFileBrowser(state: AppState, model: ZedLinkViewModel, close: () -> Un
                     if (listingError.isNotBlank()) item("listing-error") {
                         Text(listingError, color = Warning, modifier = Modifier.padding(16.dp))
                         TextButton(
-                            onClick = { if (query.isBlank() && !catalogOnly) model.loadDirectory(directory) else model.loadProjectContext() },
+                            onClick = { if (query.isBlank() && !catalogOnly) model.loadDirectory(directory, forceRefresh = true) else model.loadProjectContext() },
                             enabled = currentState.live,
                         ) { Text(if (query.isBlank()) "Retry folder" else "Retry catalog") }
                     }
@@ -313,20 +324,16 @@ fun ProjectFileBrowser(state: AppState, model: ZedLinkViewModel, close: () -> Un
     }
 }
 
+private val sourceHighlightRegex = Regex("""(?m)(//[^\n]*|#[^\n]*|"(?:\\.|[^"\\\n])*"|'(?:\\.|[^'\\\n])*'|\b(?:fn|func|let|var|const|class|struct|enum|import|from|def|return|if|else|for|while|public|private|fun|val|true|false|null|nil|async|await)\b|\b\d+(?:\.\d+)?\b)""")
+
 private fun highlightedSource(
     source: String,
     stringColor: Color,
     keywordColor: Color,
     commentColor: Color,
-    matches: List<IntRange> = emptyList(),
-    selectedMatch: Int = 0,
 ) = buildAnnotatedString {
     append(source)
-    matches.forEachIndexed { index, range ->
-        addStyle(SpanStyle(background = keywordColor.copy(alpha = if (index == selectedMatch) 0.35f else 0.16f)), range.first, range.last + 1)
-    }
-    val pattern = Regex("""(?m)(//[^\n]*|#[^\n]*|"(?:\\.|[^"\\\n])*"|'(?:\\.|[^'\\\n])*'|\b(?:fn|func|let|var|const|class|struct|enum|import|from|def|return|if|else|for|while|public|private|fun|val|true|false|null|nil|async|await)\b|\b\d+(?:\.\d+)?\b)""")
-    pattern.findAll(source).take(10000).forEach { match ->
+    sourceHighlightRegex.findAll(source).take(10000).forEach { match ->
         val token = match.value
         val color = if (token.startsWith("//") || token.startsWith("#")) commentColor
         else if (token.startsWith('"') || token.startsWith('\'')) stringColor else keywordColor

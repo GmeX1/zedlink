@@ -1,6 +1,8 @@
 package dev.zedlink.app
 
 import android.content.Context
+import android.net.ConnectivityManager
+import android.net.NetworkCapabilities
 import android.net.nsd.NsdManager
 import android.net.nsd.NsdServiceInfo
 import android.net.wifi.WifiManager
@@ -15,6 +17,7 @@ import kotlinx.coroutines.withContext
 import kotlinx.coroutines.withTimeoutOrNull
 import java.net.Inet4Address
 import java.net.InetAddress
+import java.net.NetworkInterface
 import java.util.concurrent.ConcurrentHashMap
 
 data class ResolvedRoute(
@@ -46,6 +49,11 @@ class LanDiscovery(context: Context) {
         val pin = PinnedTls.normalizePin(profile.lanTlsSha256)
         val lanPort = profile.lanPort?.takeIf { it in 1..65535 }
         if (pin == null || lanPort == null) {
+            return ResolvedRoute(profile.endpoint.trimEnd('/'), null, isDirectLan = false)
+        }
+
+        val hasLocalNet = withContext(Dispatchers.IO) { isLocalNetworkAvailable(appContext) }
+        if (!hasLocalNet) {
             return ResolvedRoute(profile.endpoint.trimEnd('/'), null, isDirectLan = false)
         }
 
@@ -133,12 +141,7 @@ class LanDiscovery(context: Context) {
     ) {
         val nsd = appContext.getSystemService(Context.NSD_SERVICE) as? NsdManager ?: return
         val wifi = appContext.getSystemService(Context.WIFI_SERVICE) as? WifiManager
-        val multicastLock = runCatching {
-            wifi?.createMulticastLock("zedlink-mdns")?.apply {
-                setReferenceCounted(false)
-                acquire()
-            }
-        }.getOrNull()
+        var multicastLock: WifiManager.MulticastLock? = null
 
         val done = CompletableDeferred<Unit>()
         val foundChannel = Channel<NsdServiceInfo>(Channel.UNLIMITED)
@@ -195,6 +198,12 @@ class LanDiscovery(context: Context) {
         }
 
         try {
+            multicastLock = runCatching {
+                wifi?.createMulticastLock("zedlink-mdns")?.apply {
+                    setReferenceCounted(false)
+                    acquire()
+                }
+            }.getOrNull()
             coroutineScope {
                 if (Build.VERSION.SDK_INT < 34) {
                     // Serialize legacy resolveService calls to avoid FAILURE_ALREADY_ACTIVE races on API 26-33.
@@ -217,6 +226,7 @@ class LanDiscovery(context: Context) {
                 }
                 nsd.discoverServices("_zedlink._tcp.", NsdManager.PROTOCOL_DNS_SD, listener)
                 done.await()
+                foundChannel.close()
             }
         } catch (_: Throwable) {
             // Cancelled or unsupported on this network.
@@ -235,7 +245,52 @@ class LanDiscovery(context: Context) {
     }
 
     companion object {
+        private val allowedLanPrefixes = listOf("wlan", "ap", "swlan", "softap", "eth", "usb", "rndis")
+        private val blockedLanPrefixes = listOf("tun", "tap", "rmnet", "ccmni", "pdp", "wwan", "v4-", "dummy", "lo")
+
         internal fun lastLanPrefKey(gatewayId: String): String = "lan_last.${gatewayId.lowercase()}"
+
+        internal fun isLanOrHotspotInterface(
+            name: String,
+            isUp: Boolean,
+            isLoopback: Boolean,
+            addresses: List<InetAddress>,
+        ): Boolean {
+            if (!isUp || isLoopback) return false
+            val lower = name.trim().lowercase()
+            if (lower.isEmpty()) return false
+            if (blockedLanPrefixes.any { lower.startsWith(it) }) return false
+            if (allowedLanPrefixes.none { lower.startsWith(it) }) return false
+            return addresses.any { addr ->
+                addr is Inet4Address && !addr.isLoopbackAddress && PinnedTls.isPrivateInetAddress(addr)
+            }
+        }
+
+        fun isLocalNetworkAvailable(context: Context): Boolean {
+            val cm = context.applicationContext.getSystemService(Context.CONNECTIVITY_SERVICE) as? ConnectivityManager
+            if (cm != null) {
+                val hasWifiOrEth = runCatching {
+                    @Suppress("DEPRECATION")
+                    cm.allNetworks.any { network ->
+                        val caps = cm.getNetworkCapabilities(network) ?: return@any false
+                        caps.hasTransport(NetworkCapabilities.TRANSPORT_WIFI) ||
+                            caps.hasTransport(NetworkCapabilities.TRANSPORT_ETHERNET)
+                    }
+                }.getOrDefault(false)
+                if (hasWifiOrEth) return true
+            }
+            // Covers Android Wi-Fi Hotspot / USB tethering where ConnectivityManager reports cellular.
+            return runCatching {
+                NetworkInterface.getNetworkInterfaces()?.toList().orEmpty().any { iface ->
+                    isLanOrHotspotInterface(
+                        name = iface.name.orEmpty(),
+                        isUp = iface.isUp,
+                        isLoopback = iface.isLoopback,
+                        addresses = iface.inetAddresses?.toList().orEmpty(),
+                    )
+                }
+            }.getOrDefault(false)
+        }
 
         internal fun formatHostForUrl(addr: InetAddress): String {
             val raw = addr.hostAddress?.substringBefore('%') ?: return ""

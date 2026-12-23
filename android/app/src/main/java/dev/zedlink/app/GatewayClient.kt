@@ -35,7 +35,8 @@ class GatewayClient(
 
     suspend fun discover(): GatewayDiscovery {
         val result = request("/v1/gateway")
-        val gatewayId = result.getString("gateway_id")
+        val gatewayId = result.optString("gateway_id").takeIf { it.isNotBlank() }
+            ?: throw classifyNonJsonResponse(200, "application/json", isDirectLan)
         val lanObj = result.optJSONObject("lan")
         val lan = if (lanObj != null) {
             val port = lanObj.optInt("port", -1)
@@ -176,7 +177,8 @@ class GatewayClient(
                         try {
                             response.use { res ->
                                 val status = res.code
-                                if (status in 300..399) throw GatewayException("Gateway redirects are not allowed.")
+                                val contentType = res.header("Content-Type")
+                                if (status in 300..399) throw classifyNonJsonResponse(status, contentType, isDirectLan)
                                 val bytes = res.body?.use { responseBody ->
                                     val source = responseBody.source()
                                     source.request(4_194_305L)
@@ -186,9 +188,11 @@ class GatewayClient(
                                     source.buffer.readByteArray()
                                 } ?: ByteArray(0)
                                 val objectValue = runCatching { JSONObject(bytes.toString(Charsets.UTF_8)) }
-                                    .getOrElse { throw GatewayException("Gateway returned an invalid response.") }
+                                    .getOrElse { throw classifyNonJsonResponse(status, contentType, isDirectLan) }
                                 if (status !in 200..299) {
-                                    val code = objectValue.optJSONObject("error")?.optString("code") ?: objectValue.optString("error", "HTTP $status")
+                                    val code = objectValue.optJSONObject("error")?.optString("code")?.takeIf { it.isNotBlank() }
+                                        ?: objectValue.optString("error").takeIf { it.isNotBlank() }
+                                        ?: throw classifyNonJsonResponse(status, contentType, isDirectLan)
                                     throw GatewayException(apiMessage(code), code)
                                 }
                                 if (cont.isActive) cont.resume(objectValue)
@@ -210,6 +214,35 @@ class GatewayClient(
         private val jsonMediaType = "application/json; charset=utf-8".toMediaType()
 
         fun profileFromPairingLink(text: String): Pair<ConnectionProfile, String?> = ConnectionLinks.parse(text)
+
+        internal fun classifyNonJsonResponse(
+            status: Int,
+            @Suppress("UNUSED_PARAMETER") contentType: String?,
+            isDirectLan: Boolean,
+        ): GatewayException = when {
+            status in 300..399 -> if (!isDirectLan) {
+                GatewayException(
+                    "Network error (HTTP $status): unexpected redirect before reaching the gateway.",
+                    "NETWORK_ERROR",
+                )
+            } else {
+                GatewayException("Gateway redirects are not allowed.", "GATEWAY_REDIRECT")
+            }
+            !isDirectLan && status in setOf(502, 503, 504) -> GatewayException(
+                "Tunnel error (HTTP $status): could not reach the desktop gateway.",
+                "TUNNEL_ERROR",
+            )
+            !isDirectLan && status == 404 -> GatewayException(
+                "Tunnel endpoint not found (HTTP 404). Check that the desktop tunnel is active.",
+                "TUNNEL_NOT_FOUND",
+            )
+            !isDirectLan -> GatewayException(
+                "Network error (HTTP $status): could not reach the gateway through the current network.",
+                "NETWORK_ERROR",
+            )
+            status !in 200..299 -> GatewayException("Gateway returned HTTP $status.", "HTTP_$status")
+            else -> GatewayException("Gateway returned an invalid response.", "INVALID_RESPONSE")
+        }
 
         private fun apiMessage(code: String): String = when (code) {
             "UNAUTHENTICATED" -> "Device credential was revoked. Pair again."

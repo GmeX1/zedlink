@@ -40,6 +40,29 @@ object WhatsNew {
 
     val releases: List<WhatsNewRelease> = listOf(
         WhatsNewRelease(
+            versionCode = 43,
+            versionName = "0.5.5",
+            summary = "Offline & instant 2-level caching, lower battery/network usage, batched session counts, and clearer network vs tunnel errors.",
+            items = listOf(
+                WhatsNewItem(
+                    title = "Instant session, transcript, and media cache",
+                    detail = "Keeps the session list, last 15 transcripts (read-only offline), images, Mermaid diagrams, and parsed markdown cached locally with a Clear cache button in Settings.",
+                ),
+                WhatsNewItem(
+                    title = "Quiet background & adaptive polling",
+                    detail = "Pauses polling and WebSockets shortly after leaving the app (FCM still delivers background alerts), skips empty WebSocket frames, compresses RPC responses with gzip, and throttles redundant refreshes.",
+                ),
+                WhatsNewItem(
+                    title = "Batched session counts & clearer error diagnostics",
+                    detail = "Bundles approval and input counts into session list responses to eliminate reconnect request bursts, and distinguishes tunnel errors from network errors without blaming the gateway.",
+                ),
+                WhatsNewItem(
+                    title = "Smarter LAN checks & lower display drain",
+                    detail = "Skips mDNS/LAN probes on cellular-only networks, removes continuous 120 Hz spinner/pulse animations, and eliminates repeated disk writes for unchanged titles and alerts.",
+                ),
+            ),
+        ),
+        WhatsNewRelease(
             versionCode = 41,
             versionName = "0.5.3",
             summary = "Full security & reliability audit fixes, Android 15 dialog bounds, file browser overhaul, and UI polish.",

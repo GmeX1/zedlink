@@ -13,6 +13,29 @@ sealed interface MarkdownBlock {
 enum class ColumnAlignment { LEADING, CENTER, TRAILING }
 
 object MarkdownDocument {
+    private const val MAX_PARSE_CACHE_ENTRIES = 150
+    private const val MAX_PARSE_CACHE_CHARS = 512_000
+    private const val MAX_CACHED_MARKDOWN_LENGTH = 65_536
+    private val parseCacheLock = Any()
+    private var parseCacheChars = 0
+    private val parseCache = object : LinkedHashMap<String, List<MarkdownBlock>>(64, 0.75f, true) {
+        override fun removeEldestEntry(eldest: MutableMap.MutableEntry<String, List<MarkdownBlock>>?): Boolean {
+            if (eldest != null && size > MAX_PARSE_CACHE_ENTRIES) {
+                parseCacheChars = (parseCacheChars - eldest.key.length).coerceAtLeast(0)
+                return true
+            }
+            return false
+        }
+    }
+
+    fun clearCache() {
+        synchronized(parseCacheLock) {
+            parseCache.clear()
+            parseCacheChars = 0
+        }
+    }
+
+    internal fun cachedEntryCount(): Int = synchronized(parseCacheLock) { parseCache.size }
     private val itemPattern = Regex("^(?:[-+*]|[0-9]+[.)]) +")
     private val separatorPattern = Regex("^:?-{3,}:?$")
     private val rulePattern = Regex("^(?:-{3,}|\\*{3,}|_{3,})$")
@@ -55,6 +78,9 @@ object MarkdownDocument {
     }
 
     fun parse(markdown: String): List<MarkdownBlock> {
+        if (markdown.length <= MAX_CACHED_MARKDOWN_LENGTH) {
+            synchronized(parseCacheLock) { parseCache[markdown] }?.let { return it }
+        }
         val lines = markdown.replace("\r\n", "\n").split('\n')
         val blocks = mutableListOf<MarkdownBlock>()
         val prose = mutableListOf<String>()
@@ -86,7 +112,11 @@ object MarkdownDocument {
                 while (index < lines.size && '|' in lines[index] && lines[index].isNotBlank()) {
                     rows.add((cells(lines[index]) + List(headers.size) { "" }).take(headers.size)); index++
                 }
-                blocks.add(MarkdownBlock.Table(headers, rows, alignments)); continue
+                blocks.add(MarkdownBlock.Table(
+                    java.util.Collections.unmodifiableList(headers),
+                    java.util.Collections.unmodifiableList(rows.map { java.util.Collections.unmodifiableList(it) }),
+                    java.util.Collections.unmodifiableList(alignments),
+                )); continue
             }
             if (rulePattern.matches(text)) { flush(); blocks.add(MarkdownBlock.Rule); index++; continue }
             val heading = text.takeWhile { it == '#' }.length
@@ -106,6 +136,24 @@ object MarkdownDocument {
             if (text.startsWith('>')) { flush(); blocks.add(MarkdownBlock.Quote(text.drop(1).trim())); index++; continue }
             prose.add(line); index++
         }
-        flush(); return blocks
+        flush()
+        val immutableBlocks = java.util.Collections.unmodifiableList(blocks)
+        if (markdown.length <= MAX_CACHED_MARKDOWN_LENGTH) {
+            synchronized(parseCacheLock) {
+                if (!parseCache.containsKey(markdown)) {
+                    val iter = parseCache.entries.iterator()
+                    while (iter.hasNext() && parseCacheChars + markdown.length > MAX_PARSE_CACHE_CHARS) {
+                        val oldest = iter.next()
+                        parseCacheChars = (parseCacheChars - oldest.key.length).coerceAtLeast(0)
+                        iter.remove()
+                    }
+                    parseCache[markdown] = immutableBlocks
+                    parseCacheChars += markdown.length
+                } else {
+                    parseCache[markdown] = immutableBlocks
+                }
+            }
+        }
+        return immutableBlocks
     }
 }
