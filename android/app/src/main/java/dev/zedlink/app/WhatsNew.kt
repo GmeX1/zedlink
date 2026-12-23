@@ -40,6 +40,17 @@ object WhatsNew {
 
     val releases: List<WhatsNewRelease> = listOf(
         WhatsNewRelease(
+            versionCode = 44,
+            versionName = "0.5.6",
+            summary = "Hotfix for cold-start crash when reopening ZedLink with a paired profile.",
+            items = listOf(
+                WhatsNewItem(
+                    title = "Fixed cold-start NullPointerException",
+                    detail = "Moved all ViewModel properties (including sessionCounts) above the init block so paired profiles no longer crash when connect() runs during process startup.",
+                ),
+            ),
+        ),
+        WhatsNewRelease(
             versionCode = 43,
             versionName = "0.5.5",
             summary = "Offline & instant 2-level caching, lower battery/network usage, batched session counts, and clearer network vs tunnel errors.",

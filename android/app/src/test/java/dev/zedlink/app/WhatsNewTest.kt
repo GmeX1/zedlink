@@ -34,7 +34,7 @@ class WhatsNewTest {
 
     @Test fun catalogStartsWithLatestRelease() {
         assertTrue(WhatsNew.releases.isNotEmpty())
-        assertEquals(43, WhatsNew.releases.first().versionCode)
+        assertEquals(44, WhatsNew.releases.first().versionCode)
         assertTrue(WhatsNew.releases.first().items.isNotEmpty())
         val codes = WhatsNew.releases.map { it.versionCode }
         assertEquals(codes.sortedDescending(), codes)

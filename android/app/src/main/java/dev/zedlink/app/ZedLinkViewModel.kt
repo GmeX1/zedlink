@@ -298,6 +298,17 @@ class ZedLinkViewModel(application: Application) : AndroidViewModel(application)
     private var lastCommandsRefresh = 0L
     private var recentlyClosedThreadId: String? = null
     private val preferences = application.getSharedPreferences("zedlink-profile", 0)
+    private val sessionCounts = java.util.concurrent.ConcurrentHashMap<String, Pair<Long, NativeThread>>()
+    private data class ChildHistory(val scope: List<Any?>, val start: Int, val end: Int, val entries: List<String>)
+    private var lastChildSnapshot = 0L
+    private val childHistory = mutableMapOf<String, ChildHistory>()
+    var loadingChildHistory by mutableStateOf(false)
+        private set
+    private var requestedTerminalId: String? = null
+    private var requestedTerminalSize: Triple<String, Int, Int>? = null
+    private val terminalInputMutex = Mutex()
+    private var terminalInputGeneration = 0
+    private val imageRequests = kotlinx.coroutines.sync.Semaphore(2)
 
     init {
         DiagnosticLog.install(application)
@@ -2231,7 +2242,6 @@ class ZedLinkViewModel(application: Application) : AndroidViewModel(application)
         applyThreadsList(threads)
     }
 
-    private val sessionCounts = java.util.concurrent.ConcurrentHashMap<String, Pair<Long, NativeThread>>()
     private fun sessionPinsKey() = "sessionPins." + listOf(state.profile?.gatewayId, state.targetId).joinToString("\n")
     private fun sessionRecentKey() = "sessionRecent." + listOf(state.profile?.gatewayId, state.targetId).joinToString("\n")
     fun toggleSessionPin(id: String) {
@@ -2730,11 +2740,6 @@ class ZedLinkViewModel(application: Application) : AndroidViewModel(application)
         } catch (error: Exception) { state = state.copy(issue = error.message.orEmpty()) }
     }
 
-    private data class ChildHistory(val scope: List<Any?>, val start: Int, val end: Int, val entries: List<String>)
-    private var lastChildSnapshot = 0L
-    private val childHistory = mutableMapOf<String, ChildHistory>()
-    var loadingChildHistory by mutableStateOf(false)
-        private set
     private fun childScope(): List<Any?> = listOf(connectionGeneration, state.profile?.gatewayId, state.targetId, state.instanceId, state.epoch, state.selectedThreadId)
 
     fun loadEarlierSubagent(childId: String) = viewModelScope.launch {
@@ -3032,8 +3037,6 @@ class ZedLinkViewModel(application: Application) : AndroidViewModel(application)
         } catch (error: Exception) { state = state.copy(issue = error.message.orEmpty()); null }
     }
     private fun terminalRecoveryKey() = "terminal.${state.profile?.gatewayId}.${state.targetId}.${state.instanceId}.${state.epoch}"
-    private var requestedTerminalId: String? = null
-    private var requestedTerminalSize: Triple<String, Int, Int>? = null
     fun createTerminal() = viewModelScope.launch {
         val transport = client ?: return@launch
         val thread = state.selectedThreadId ?: return@launch
@@ -3092,8 +3095,6 @@ class ZedLinkViewModel(application: Application) : AndroidViewModel(application)
         state = next.copy(terminalInputUncertain = uncertain && !next.terminalInputPending,
             terminalDelivery = if (uncertain && !next.terminalInputPending) "Delivery unknown. Check desktop Zed before sending more input." else next.terminalDelivery)
     } catch (error: Exception) { state = state.copy(issue = error.message.orEmpty()) } }
-    private val terminalInputMutex = Mutex()
-    private var terminalInputGeneration = 0
     fun sendTerminalInput(input: String, appendReturn: Boolean = true, draft: String? = null): kotlinx.coroutines.Deferred<Boolean> {
         val terminal = state.terminalSnapshot?.terminal
         val instance = state.instanceId
@@ -3292,7 +3293,6 @@ class ZedLinkViewModel(application: Application) : AndroidViewModel(application)
         directoryJob = job
         return job
     }
-    private val imageRequests = kotlinx.coroutines.sync.Semaphore(2)
 
     private fun imageCacheKey(source: ImageSource, thumbnail: Boolean): String {
         val gw = source.scope.getOrNull(0).orEmpty().lowercase()
