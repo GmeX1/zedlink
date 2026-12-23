@@ -72,6 +72,7 @@ const MAX_WEBSOCKETS: usize = 64;
 const MAX_DIAGRAM_SOURCE: usize = 8 * 1024;
 const MAX_DIAGRAM_PNG: usize = 700 * 1024;
 const EVENT_POLL: Duration = Duration::from_secs(1);
+const WS_KEEPALIVE: Duration = Duration::from_secs(10);
 const NOTIFICATION_POLL: Duration = Duration::from_secs(2);
 const PUSH_TIMEOUT: Duration = Duration::from_secs(12);
 
@@ -366,7 +367,7 @@ fn application(state: Gateway) -> Router {
         .route("/v1/pairing-events", get(pairing_events))
         .route(
             "/v1/rpc",
-            post(rpc).layer(axum::middleware::map_response(no_store)),
+            post(rpc).layer(middleware::from_fn(rpc_no_store_and_gzip)),
         )
         .route("/v1/events", get(events))
         .route("/v1/notifications/config", get(notification_config))
@@ -2275,6 +2276,64 @@ impl Gateway {
         }
     }
 
+    async fn enrich_thread_counts(
+        &self,
+        target_id: Option<&str>,
+        instance_id: &str,
+        epoch: &str,
+        threads: &mut [Value],
+        mut want_approvals: bool,
+        mut want_inputs: bool,
+    ) {
+        if instance_id.is_empty() || epoch.is_empty() {
+            return;
+        }
+        for thread in threads.iter_mut().take(64) {
+            if !want_approvals && !want_inputs {
+                break;
+            }
+            let Some(thread_id) = thread["thread_id"].as_str().map(str::to_owned) else {
+                continue;
+            };
+            let params = json!({
+                "thread_id": thread_id,
+                "instance_id": instance_id,
+                "epoch": epoch,
+            });
+            let approvals_fut = async {
+                if want_approvals {
+                    let req = json!({
+                        "version": 1,
+                        "request_id": Uuid::new_v4().to_string(),
+                        "method": "thread.approvals",
+                        "params": params.clone(),
+                    });
+                    self.probe(target_id, &req).await.ok()
+                } else {
+                    None
+                }
+            };
+            let inputs_fut = async {
+                if want_inputs {
+                    let req = json!({
+                        "version": 1,
+                        "request_id": Uuid::new_v4().to_string(),
+                        "method": "thread.elicitations",
+                        "params": params,
+                    });
+                    self.probe(target_id, &req).await.ok()
+                } else {
+                    None
+                }
+            };
+            let (approvals_resp, inputs_resp) = tokio::join!(approvals_fut, inputs_fut);
+            let (approvals_supported, inputs_supported) =
+                apply_thread_count_responses(thread, approvals_resp.as_ref(), inputs_resp.as_ref());
+            want_approvals &= approvals_supported;
+            want_inputs &= inputs_supported;
+        }
+    }
+
     async fn notification_monitor(&self) {
         let mut prior = HashMap::<String, ThreadObservation>::new();
         let mut interval = tokio::time::interval(NOTIFICATION_POLL);
@@ -3124,12 +3183,168 @@ async fn fcm_test(State(state): State<Gateway>, headers: HeaderMap) -> impl Into
     }
 }
 
-async fn no_store(mut response: Response) -> Response {
+fn accepts_gzip(headers: &HeaderMap) -> bool {
+    let mut has_positive = false;
+    let mut has_zero = false;
+    for entry in headers
+        .get_all(header::ACCEPT_ENCODING)
+        .iter()
+        .filter_map(|value| value.to_str().ok())
+        .flat_map(|raw| raw.split(','))
+    {
+        let mut parts = entry.trim().split(';');
+        let encoding = parts.next().unwrap_or("").trim();
+        if !encoding.eq_ignore_ascii_case("gzip") {
+            continue;
+        }
+        let mut q = 1.0_f32;
+        let mut valid = true;
+        for param in parts {
+            let trimmed = param.trim();
+            if trimmed.is_empty() {
+                continue;
+            }
+            let Some((key, val)) = trimmed.split_once('=') else {
+                valid = false;
+                break;
+            };
+            if key.trim().eq_ignore_ascii_case("q") {
+                match val.trim().parse::<f32>() {
+                    Ok(parsed) if parsed.is_finite() && (0.0..=1.0).contains(&parsed) => {
+                        q = parsed;
+                    }
+                    _ => {
+                        valid = false;
+                        break;
+                    }
+                }
+            }
+        }
+        if !valid {
+            continue;
+        }
+        if q == 0.0 {
+            has_zero = true;
+        } else {
+            has_positive = true;
+        }
+    }
+    has_positive && !has_zero
+}
+
+fn compress_gzip_if_smaller(raw: &[u8]) -> Option<Vec<u8>> {
+    if raw.len() < 1024 {
+        return None;
+    }
+    let mut encoder = flate2::write::GzEncoder::new(
+        Vec::with_capacity(raw.len() / 2),
+        flate2::Compression::fast(),
+    );
+    encoder.write_all(raw).ok()?;
+    let compressed = encoder.finish().ok()?;
+    (compressed.len() < raw.len()).then_some(compressed)
+}
+
+async fn rpc_no_store_and_gzip(request: AxumRequest, next: Next) -> Response {
+    let wants_gzip = accepts_gzip(request.headers());
+    let mut response = next.run(request).await;
     response.headers_mut().insert(
-        axum::http::header::CACHE_CONTROL,
+        header::CACHE_CONTROL,
         HeaderValue::from_static("no-store"),
     );
-    response
+    response.headers_mut().append(
+        header::VARY,
+        HeaderValue::from_static("Accept-Encoding"),
+    );
+    if !wants_gzip || response.headers().contains_key(header::CONTENT_ENCODING) {
+        return response;
+    }
+    let (mut parts, body) = response.into_parts();
+    let Ok(bytes) = axum::body::to_bytes(body, MAX_PROBE_RESPONSE as usize + 65_536).await else {
+        return (
+            StatusCode::INTERNAL_SERVER_ERROR,
+            [
+                (header::CACHE_CONTROL, "no-store"),
+                (header::VARY, "Accept-Encoding"),
+            ],
+            Json(json!({"error":"INTERNAL_ERROR"})),
+        )
+            .into_response();
+    };
+    let compressed = if bytes.len() >= 64 * 1024 {
+        let input = bytes.clone();
+        tokio::task::spawn_blocking(move || compress_gzip_if_smaller(&input))
+            .await
+            .ok()
+            .flatten()
+    } else {
+        compress_gzip_if_smaller(&bytes)
+    };
+    if let Some(compressed) = compressed {
+        parts.headers.remove(header::CONTENT_LENGTH);
+        parts.headers.insert(
+            header::CONTENT_ENCODING,
+            HeaderValue::from_static("gzip"),
+        );
+        Response::from_parts(parts, Body::from(compressed))
+    } else {
+        Response::from_parts(parts, Body::from(bytes))
+    }
+}
+
+fn apply_thread_count_responses(
+    thread: &mut Value,
+    approvals_resp: Option<&Value>,
+    elicitations_resp: Option<&Value>,
+) -> (bool, bool) {
+    let mut approvals_supported = true;
+    let mut inputs_supported = true;
+    if let Some(resp) = approvals_resp {
+        if resp["error"]["code"] == "UNSUPPORTED_CAPABILITY" {
+            approvals_supported = false;
+        } else if let Some(rows) = resp["result"]["approvals"].as_array()
+            && let Some(obj) = thread.as_object_mut()
+        {
+            obj.insert("approval_count".to_owned(), json!(rows.len()));
+        }
+    }
+    if let Some(resp) = elicitations_resp {
+        if resp["error"]["code"] == "UNSUPPORTED_CAPABILITY" {
+            inputs_supported = false;
+        } else if let Some(rows) = resp["result"]["elicitations"].as_array()
+            && let Some(obj) = thread.as_object_mut()
+        {
+            let count = rows.iter().filter(|row| row["status"] == "pending").count();
+            obj.insert("input_count".to_owned(), json!(count));
+        }
+    }
+    (approvals_supported, inputs_supported)
+}
+
+fn is_benign_ws_close_error(error: &axum::Error) -> bool {
+    let lower = error.to_string().to_ascii_lowercase();
+    lower.contains("broken pipe")
+        || lower.contains("connection reset")
+        || lower.contains("alreadyclosed")
+        || lower.contains("connectionclosed")
+        || lower.contains("not connected")
+}
+
+fn should_emit_event_frame(
+    sent_initial: bool,
+    has_error: bool,
+    has_events: bool,
+    sequence_changed: bool,
+    identity_changed: bool,
+    elapsed_since_send: Duration,
+    keepalive: Duration,
+) -> bool {
+    !sent_initial
+        || has_error
+        || has_events
+        || sequence_changed
+        || identity_changed
+        || elapsed_since_send >= keepalive
 }
 
 async fn rpc(State(state): State<Gateway>, headers: HeaderMap, body: Bytes) -> impl IntoResponse {
@@ -3410,22 +3625,12 @@ async fn rpc(State(state): State<Gateway>, headers: HeaderMap, body: Bytes) -> i
                     ),
                 )
                 .await;
-            let Ok(response) = response else {
-                return (
-                    StatusCode::SERVICE_UNAVAILABLE,
-                    Json(json!({"error":"INSTANCE_UNAVAILABLE"})),
-                );
-            };
-            if let Some(result) = response.get("result") {
-                if result["instance_id"] != info["instance_id"]
-                    || result["epoch"] != info["epoch"]
-                    || result["thread_id"] != thread_id
-                {
-                    return (
-                        StatusCode::SERVICE_UNAVAILABLE,
-                        Json(json!({"error":"INSTANCE_UNAVAILABLE"})),
-                    );
-                }
+            if let Ok(response) = response
+                && let Some(result) = response.get("result")
+                && result["instance_id"] == info["instance_id"]
+                && result["epoch"] == info["epoch"]
+                && result["thread_id"] == thread_id
+            {
                 snapshot = result.clone();
             }
         }
@@ -3449,10 +3654,31 @@ async fn rpc(State(state): State<Gateway>, headers: HeaderMap, body: Bytes) -> i
                 pending_status = result.clone();
             }
         }
+        let mut threads = list["threads"].clone();
+        if thread_id.is_none() || params["include_counts"].as_bool() == Some(true) {
+            let want_approvals = info["capabilities"]
+                .as_array()
+                .is_some_and(|caps| caps.iter().any(|cap| cap == "thread.approvals"));
+            let want_inputs = info["capabilities"]
+                .as_array()
+                .is_some_and(|caps| caps.iter().any(|cap| cap == "thread.elicitations"));
+            if let Some(rows) = threads.as_array_mut() {
+                state
+                    .enrich_thread_counts(
+                        Some(target_id),
+                        info["instance_id"].as_str().unwrap_or(""),
+                        info["epoch"].as_str().unwrap_or(""),
+                        rows,
+                        want_approvals,
+                        want_inputs,
+                    )
+                    .await;
+            }
+        }
         let mut result = json!({
             "instance_id": info["instance_id"], "epoch": info["epoch"], "capabilities": info["capabilities"],
             "target": {"target_id": target_id, "label": target.label, "available": true},
-            "threads": list["threads"], "snapshot": snapshot, "pending_status": pending_status,
+            "threads": threads, "snapshot": snapshot, "pending_status": pending_status,
         });
         // Leave room for the RPC envelope inside the client's 4 MiB response cap.
         let max_result_size = MAX_PROBE_RESPONSE as usize - 512;
@@ -3503,8 +3729,40 @@ async fn rpc(State(state): State<Gateway>, headers: HeaderMap, body: Bytes) -> i
         };
         request["params"]["original_request_id"] = json!(format!("{device_id}:{original_send_id}"));
     }
+    let include_counts =
+        method == "thread.list" && request["params"]["include_counts"].as_bool() == Some(true);
+    if method == "thread.list"
+        && let Some(params) = request.get_mut("params").and_then(Value::as_object_mut)
+    {
+        params.remove("include_counts");
+    }
     match state.probe(target_id.as_deref(), &request).await {
         Ok(mut response) => {
+            if include_counts {
+                let instance_id = response["result"]["instance_id"]
+                    .as_str()
+                    .unwrap_or("")
+                    .to_owned();
+                let epoch = response["result"]["epoch"]
+                    .as_str()
+                    .unwrap_or("")
+                    .to_owned();
+                if !instance_id.is_empty()
+                    && !epoch.is_empty()
+                    && let Some(rows) = response["result"]["threads"].as_array_mut()
+                {
+                    state
+                        .enrich_thread_counts(
+                            target_id.as_deref(),
+                            &instance_id,
+                            &epoch,
+                            rows,
+                            true,
+                            true,
+                        )
+                        .await;
+                }
+            }
             response["request_id"] = json!(original_request_id);
             (StatusCode::OK, Json(response))
         }
@@ -3605,7 +3863,11 @@ async fn event_stream(
     _permit: tokio::sync::OwnedSemaphorePermit,
 ) {
     let mut sequence = query.after_sequence.unwrap_or(0);
+    let mut sent_initial = false;
+    let mut last_sent_at = Instant::now();
+    let mut last_identity: Option<(String, String)> = None;
     let mut interval = tokio::time::interval(EVENT_POLL);
+    let mut peer_closed = false;
     'stream: loop {
         tokio::select! {
             biased;
@@ -3615,11 +3877,15 @@ async fn event_stream(
                         .await
                         .is_ok_and(|result| result.is_ok())
                     {
+                        peer_closed = true;
                         break;
                     }
                     continue;
                 }
-                Some(Ok(Message::Close(_))) | Some(Err(_)) | None => break,
+                Some(Ok(Message::Close(_))) | Some(Err(_)) | None => {
+                    peer_closed = true;
+                    break;
+                }
                 Some(Ok(_)) => continue,
             },
             _ = interval.tick() => {}
@@ -3647,10 +3913,14 @@ async fn event_stream(
                     Some(Ok(Message::Ping(payload))) => {
                         if !tokio::time::timeout(Duration::from_secs(5), socket.send(Message::Pong(payload)))
                             .await.is_ok_and(|result| result.is_ok()) {
+                            peer_closed = true;
                             break 'stream;
                         }
                     }
-                    Some(Ok(Message::Close(_))) | Some(Err(_)) | None => break 'stream,
+                    Some(Ok(Message::Close(_))) | Some(Err(_)) | None => {
+                        peer_closed = true;
+                        break 'stream;
+                    }
                     Some(Ok(_)) => {}
                 },
                 result = &mut probe => break result,
@@ -3672,22 +3942,57 @@ async fn event_stream(
         {
             break;
         }
+        let prev_sequence = sequence;
         if let Some(next) = response["result"]["last_sequence"].as_u64() {
             sequence = next;
         }
         let stop = response.get("error").is_some();
-        if tokio::time::timeout(
-            Duration::from_secs(5),
-            socket.send(Message::Text(response.to_string().into())),
-        )
-        .await
-        .map_or(true, |result| result.is_err())
-            || stop
-        {
-            break;
+        let has_events = response["result"]["events"]
+            .as_array()
+            .is_some_and(|events| !events.is_empty());
+        let sequence_changed = sequence != prev_sequence;
+        let cur_identity = match (
+            response["result"]["instance_id"].as_str(),
+            response["result"]["epoch"].as_str(),
+        ) {
+            (Some(instance), Some(epoch)) => Some((instance.to_owned(), epoch.to_owned())),
+            _ => None,
+        };
+        let identity_changed = cur_identity.is_some() && cur_identity != last_identity;
+        let should_send = should_emit_event_frame(
+            sent_initial,
+            stop,
+            has_events,
+            sequence_changed,
+            identity_changed,
+            last_sent_at.elapsed(),
+            WS_KEEPALIVE,
+        );
+        if should_send {
+            sent_initial = true;
+            last_sent_at = Instant::now();
+            if cur_identity.is_some() {
+                last_identity = cur_identity;
+            }
+            let send_failed = tokio::time::timeout(
+                Duration::from_secs(5),
+                socket.send(Message::Text(response.to_string().into())),
+            )
+            .await
+            .map_or(true, |result| result.is_err());
+            if send_failed {
+                peer_closed = true;
+                break;
+            }
+            if stop {
+                break;
+            }
         }
     }
-    if let Err(error) = socket.close().await {
+    if !peer_closed
+        && let Ok(Err(error)) = tokio::time::timeout(Duration::from_secs(2), socket.close()).await
+        && !is_benign_ws_close_error(&error)
+    {
         eprintln!("event stream close failed: {error}");
     }
 }
@@ -4005,5 +4310,156 @@ mod tests {
         assert_eq!(fcm_event_code("A Zed Agent session failed."), "failed");
         assert_eq!(fcm_event_code("Native push is ready for this device."), "test");
         assert_eq!(fcm_event_code("Something unexpected"), "status");
+    }
+
+    #[test]
+    fn accepts_gzip_header_parsing() {
+        let mut h = HeaderMap::new();
+        assert!(!accepts_gzip(&h));
+
+        h.insert(header::ACCEPT_ENCODING, HeaderValue::from_static("gzip"));
+        assert!(accepts_gzip(&h));
+
+        h.insert(header::ACCEPT_ENCODING, HeaderValue::from_static("deflate, br, gzip"));
+        assert!(accepts_gzip(&h));
+
+        h.insert(header::ACCEPT_ENCODING, HeaderValue::from_static("GZIP"));
+        assert!(accepts_gzip(&h));
+
+        h.insert(header::ACCEPT_ENCODING, HeaderValue::from_static("gzip;q=0"));
+        assert!(!accepts_gzip(&h));
+
+        h.insert(header::ACCEPT_ENCODING, HeaderValue::from_static("gzip;q=0.0"));
+        assert!(!accepts_gzip(&h));
+
+        h.insert(header::ACCEPT_ENCODING, HeaderValue::from_static("gzip;q=0.00"));
+        assert!(!accepts_gzip(&h));
+
+        h.insert(header::ACCEPT_ENCODING, HeaderValue::from_static("gzip;q=0.000"));
+        assert!(!accepts_gzip(&h));
+
+        h.insert(header::ACCEPT_ENCODING, HeaderValue::from_static("br, deflate"));
+        assert!(!accepts_gzip(&h));
+
+        h.insert(header::ACCEPT_ENCODING, HeaderValue::from_static("gzip;q=NaN"));
+        assert!(!accepts_gzip(&h));
+
+        h.insert(header::ACCEPT_ENCODING, HeaderValue::from_static("gzip;q=inf"));
+        assert!(!accepts_gzip(&h));
+
+        h.insert(header::ACCEPT_ENCODING, HeaderValue::from_static("gzip;q=abc"));
+        assert!(!accepts_gzip(&h));
+
+        h.insert(header::ACCEPT_ENCODING, HeaderValue::from_static("gzip;q=1, gzip;q=0"));
+        assert!(!accepts_gzip(&h));
+    }
+
+    #[test]
+    fn compresses_large_json_and_skips_tiny_or_incompressible() {
+        use std::io::Read;
+
+        let tiny = b"{\"ok\":true}".repeat(10);
+        assert!(tiny.len() < 1024);
+        assert!(compress_gzip_if_smaller(&tiny).is_none());
+
+        let mut incompressible = Vec::with_capacity(2048);
+        let mut seed = b"zedlink-seed".to_vec();
+        while incompressible.len() < 2048 {
+            let digest = Sha256::digest(&seed);
+            incompressible.extend_from_slice(&digest);
+            seed = digest.to_vec();
+        }
+        assert!(compress_gzip_if_smaller(&incompressible).is_none());
+
+        let large = serde_json::to_vec(&json!({
+            "entries": vec!["Repeated transcript markdown paragraph for gzip check."; 64]
+        }))
+        .unwrap();
+        assert!(large.len() >= 1024);
+        let compressed = compress_gzip_if_smaller(&large).expect("expected gzip output");
+        assert!(compressed.len() < large.len());
+        let mut decoder = flate2::read::GzDecoder::new(compressed.as_slice());
+        let mut decoded = Vec::new();
+        decoder.read_to_end(&mut decoded).unwrap();
+        assert_eq!(decoded, large);
+    }
+
+    #[test]
+    fn event_stream_suppresses_idle_empty_frames_until_keepalive() {
+        let keepalive = WS_KEEPALIVE;
+        assert!(should_emit_event_frame(
+            false, false, false, false, false, Duration::from_secs(0), keepalive
+        ));
+        assert!(!should_emit_event_frame(
+            true, false, false, false, false, Duration::from_secs(5), keepalive
+        ));
+        assert!(should_emit_event_frame(
+            true, true, false, false, false, Duration::from_secs(1), keepalive
+        ));
+        assert!(should_emit_event_frame(
+            true, false, true, false, false, Duration::from_secs(1), keepalive
+        ));
+        assert!(should_emit_event_frame(
+            true, false, false, true, false, Duration::from_secs(1), keepalive
+        ));
+        assert!(should_emit_event_frame(
+            true, false, false, false, true, Duration::from_secs(1), keepalive
+        ));
+        assert!(should_emit_event_frame(
+            true, false, false, false, false, Duration::from_secs(10), keepalive
+        ));
+    }
+
+    #[test]
+    fn enriches_thread_counts_and_stops_on_unsupported_capability() {
+        let mut thread = json!({"thread_id": "t1", "status": "Idle"});
+        let approvals = json!({"result": {"approvals": [{"id": "a1"}, {"id": "a2"}]}});
+        let elicitations = json!({"result": {"elicitations": [
+            {"status": "pending"},
+            {"status": "answered"},
+            {"status": "pending"},
+        ]}});
+        assert_eq!(
+            apply_thread_count_responses(&mut thread, Some(&approvals), Some(&elicitations)),
+            (true, true)
+        );
+        assert_eq!(thread["approval_count"], json!(2));
+        assert_eq!(thread["input_count"], json!(2));
+
+        let mut unsupported_thread = json!({"thread_id": "t2", "status": "Idle"});
+        let unsupported_approvals = json!({"error": {"code": "UNSUPPORTED_CAPABILITY"}});
+        let unsupported_inputs = json!({"error": {"code": "UNSUPPORTED_CAPABILITY"}});
+        assert_eq!(
+            apply_thread_count_responses(
+                &mut unsupported_thread,
+                Some(&unsupported_approvals),
+                Some(&unsupported_inputs),
+            ),
+            (false, false)
+        );
+        assert!(unsupported_thread.get("approval_count").is_none());
+        assert!(unsupported_thread.get("input_count").is_none());
+    }
+
+    #[test]
+    fn benign_ws_close_error_classifier_matches_peer_gone_errors() {
+        assert!(is_benign_ws_close_error(&axum::Error::new(
+            std::io::Error::new(std::io::ErrorKind::BrokenPipe, "Broken pipe (os error 32)")
+        )));
+        assert!(is_benign_ws_close_error(&axum::Error::new(
+            std::io::Error::new(std::io::ErrorKind::ConnectionReset, "Connection reset by peer")
+        )));
+        assert!(is_benign_ws_close_error(&axum::Error::new(
+            std::io::Error::new(std::io::ErrorKind::NotConnected, "not connected")
+        )));
+        assert!(is_benign_ws_close_error(&axum::Error::new(
+            std::io::Error::other("AlreadyClosed")
+        )));
+        assert!(is_benign_ws_close_error(&axum::Error::new(
+            std::io::Error::other("ConnectionClosed")
+        )));
+        assert!(!is_benign_ws_close_error(&axum::Error::new(
+            std::io::Error::other("unexpected protocol violation")
+        )));
     }
 }

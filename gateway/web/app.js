@@ -1424,7 +1424,11 @@ async function loadThreads() {
     if (scope !== JSON.stringify([state.gatewayId, state.targetId, state.instanceId, state.epoch])) return;
     const key = sessionKey(thread);
     const cached = sessionSummaryCache.get(key);
-    if (cached && Date.now() - cached.at < 5000 && cached.turn === thread.current_turn_id && cached.status === thread.status && cached.epoch === state.epoch) {
+    const hasInlineCounts = (!state.capabilities.includes("thread.approvals") || typeof thread.approval_count === "number")
+      && (!state.capabilities.includes("thread.elicitations") || typeof thread.input_count === "number");
+    if (hasInlineCounts) {
+      sessionSummaryCache.set(key, { at: Date.now(), epoch: state.epoch, turn: thread.current_turn_id, status: thread.status, approvals: thread.approval_count, inputs: thread.input_count });
+    } else if (cached && Date.now() - cached.at < 5000 && cached.turn === thread.current_turn_id && cached.status === thread.status && cached.epoch === state.epoch) {
       thread.approval_count = cached.approvals; thread.input_count = cached.inputs;
     } else {
       const params = { ...baseInstanceParams(), thread_id: thread.thread_id };
@@ -5403,7 +5407,7 @@ async function poll() {
     if (!state.instanceId) { await connect(); return; }
     if (state.threadId) {
       if (state.streamState === "live" && state.eventSocket?.readyState === WebSocket.OPEN
-          && Date.now() - state.lastLiveEventAt > 15000) {
+          && Date.now() - state.lastLiveEventAt > 30000) {
         state.streamState = "timed_out";
         state.eventSocket.close(4000, "Live updates stopped");
       }
