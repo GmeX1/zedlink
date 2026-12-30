@@ -4,7 +4,7 @@ set -euo pipefail
 project_root="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
 source_root="$project_root/zed-source"
 patch="$project_root/patches/zed-native-agent-remote-control.patch"
-pinned_revision="3b41dc26161f439597e42a189131869c46775d8c"
+pinned_revision="26894dd00047bf8ee8eeed0bfb555ea347054986"
 zed_upstream="https://github.com/zed-industries/zed.git"
 
 if [[ ! -d "$source_root/.git" ]]; then

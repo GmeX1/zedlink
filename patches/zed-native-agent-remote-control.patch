@@ -1,28 +1,28 @@
 diff --git a/Cargo.lock b/Cargo.lock
-index b7fbdc6..f585fa5 100644
+index b780cd9..2b0522c 100644
 --- a/Cargo.lock
 +++ b/Cargo.lock
-@@ -482,7 +482,9 @@ dependencies = [
-  "command_palette_hooks",
+@@ -483,7 +483,9 @@ dependencies = [
   "component",
   "context_server",
+  "ctor",
 + "dap",
   "db",
 + "debugger_ui",
   "editor",
-  "eval_utils",
   "extension",
-@@ -541,7 +543,9 @@ dependencies = [
+  "extension_host",
+@@ -536,7 +538,9 @@ dependencies = [
   "serde_json",
   "serde_json_lenient",
   "settings",
 + "sha2 0.10.9",
   "shlex 2.0.1",
 + "smol",
-  "streaming_diff",
   "task",
   "telemetry",
-@@ -560,6 +564,7 @@ dependencies = [
+  "tempfile",
+@@ -554,6 +558,7 @@ dependencies = [
   "vim",
   "watch",
   "workspace",
@@ -30,7 +30,7 @@ index b7fbdc6..f585fa5 100644
   "zed_actions",
  ]
  
-@@ -17043,7 +17048,9 @@ dependencies = [
+@@ -17211,7 +17216,9 @@ dependencies = [
   "serde_json",
   "settings",
   "shell_command_parser",
@@ -41,7 +41,7 @@ index b7fbdc6..f585fa5 100644
   "theme",
   "theme_settings",
 diff --git a/README.md b/README.md
-index 9f641fb..24840ee 100644
+index d193a3e..4f13a9f 100644
 --- a/README.md
 +++ b/README.md
 @@ -1,3 +1,6 @@
@@ -52,10 +52,10 @@ index 9f641fb..24840ee 100644
  
  [![Zed](https://img.shields.io/endpoint?url=https://raw.githubusercontent.com/zed-industries/zed/main/assets/badge/v0.json)](https://zed.dev)
 diff --git a/assets/settings/default.json b/assets/settings/default.json
-index 6395cf2..dfc89f6 100644
+index ee50f68..49e1186 100644
 --- a/assets/settings/default.json
 +++ b/assets/settings/default.json
-@@ -3006,6 +3006,40 @@
+@@ -3004,6 +3004,40 @@
    //   - "proxy": "socks5h://localhost:10808"
    //   - "proxy": "http://127.0.0.1:10809"
    "proxy": "",
@@ -97,10 +97,10 @@ index 6395cf2..dfc89f6 100644
    // When typing a query which is a key of this object, the value will be used instead.
    //
 diff --git a/crates/acp_thread/src/acp_thread.rs b/crates/acp_thread/src/acp_thread.rs
-index 9e6cec6..7668a12 100644
+index 07c3564..c9db6cc 100644
 --- a/crates/acp_thread/src/acp_thread.rs
 +++ b/crates/acp_thread/src/acp_thread.rs
-@@ -4566,6 +4566,15 @@ impl AcpThread {
+@@ -4572,6 +4572,15 @@ impl AcpThread {
          }
      }
  
@@ -117,28 +117,29 @@ index 9e6cec6..7668a12 100644
      /// deriving it from its own prompt turns.
      pub fn uses_reported_activity(&self) -> bool {
 diff --git a/crates/agent_ui/Cargo.toml b/crates/agent_ui/Cargo.toml
-index e6be8b3..82fe43e 100644
+index 1e99b91..0f4e375 100644
 --- a/crates/agent_ui/Cargo.toml
 +++ b/crates/agent_ui/Cargo.toml
-@@ -49,6 +49,8 @@ command_palette_hooks.workspace = true
+@@ -45,7 +45,9 @@ collections.workspace = true
+ command_palette_hooks.workspace = true
  component.workspace = true
  context_server.workspace = true
++dap.workspace = true
  db.workspace = true
 +debugger_ui.workspace = true
-+dap.workspace = true
  editor.workspace = true
- eval_utils = { workspace = true, optional = true }
  extension.workspace = true
-@@ -98,6 +100,8 @@ schemars.workspace = true
- search.workspace = true
- serde.workspace = true
+ extension_host.workspace = true
+@@ -93,6 +95,8 @@ serde.workspace = true
  serde_json.workspace = true
-+sha2.workspace = true
-+smol.workspace = true
  serde_json_lenient.workspace = true
  settings.workspace = true
- streaming_diff.workspace = true
-@@ -115,6 +119,7 @@ url.workspace = true
++sha2.workspace = true
++smol.workspace = true
+ task.workspace = true
+ telemetry.workspace = true
+ terminal.workspace = true
+@@ -107,6 +111,7 @@ url.workspace = true
  util.workspace = true
  uuid.workspace = true
  watch.workspace = true
@@ -147,10 +148,10 @@ index e6be8b3..82fe43e 100644
  git_ui_core.workspace = true
  zed_actions.workspace = true
 diff --git a/crates/agent_ui/src/agent_ui.rs b/crates/agent_ui/src/agent_ui.rs
-index 711b46c..4840249 100644
+index 241d24a..455c17e 100644
 --- a/crates/agent_ui/src/agent_ui.rs
 +++ b/crates/agent_ui/src/agent_ui.rs
-@@ -35,6 +35,8 @@ pub mod thread_worktree_archive;
+@@ -29,6 +29,8 @@ pub mod thread_worktree_archive;
  pub mod threads_archive_view;
  mod ui;
  mod unicode_confusables;
@@ -159,7 +160,7 @@ index 711b46c..4840249 100644
  
  use std::rc::Rc;
  use std::sync::Arc;
-@@ -686,6 +688,10 @@ pub fn init(
+@@ -677,6 +679,10 @@ pub fn init(
          init_language_model_settings(cx);
      }
      agent_panel::init(cx);
@@ -171,10 +172,10 @@ index 711b46c..4840249 100644
      thread_metadata_store::init(cx);
      terminal_thread_metadata_store::init(cx);
 diff --git a/crates/agent_ui/src/completion_provider.rs b/crates/agent_ui/src/completion_provider.rs
-index cef5324..1881213 100644
+index d06a2c1..769cdb3 100644
 --- a/crates/agent_ui/src/completion_provider.rs
 +++ b/crates/agent_ui/src/completion_provider.rs
-@@ -199,6 +199,8 @@ impl PromptContextAction {
+@@ -174,6 +174,8 @@ pub(crate) enum PromptContextType {
  pub enum PromptLocalCommand {
      ThumbsUp,
      ThumbsDown,
@@ -183,7 +184,7 @@ index cef5324..1881213 100644
  }
  
  impl PromptLocalCommand {
-@@ -206,6 +208,8 @@ impl PromptLocalCommand {
+@@ -181,6 +183,8 @@ impl PromptLocalCommand {
          match self {
              Self::ThumbsUp => "helpful",
              Self::ThumbsDown => "not-helpful",
@@ -192,7 +193,7 @@ index cef5324..1881213 100644
          }
      }
  
-@@ -213,6 +217,8 @@ impl PromptLocalCommand {
+@@ -188,6 +192,8 @@ impl PromptLocalCommand {
          match self {
              Self::ThumbsUp => "Positive Feedback",
              Self::ThumbsDown => "Negative Feedback",
@@ -201,7 +202,7 @@ index cef5324..1881213 100644
          }
      }
  
-@@ -224,6 +230,8 @@ impl PromptLocalCommand {
+@@ -199,6 +205,8 @@ impl PromptLocalCommand {
              Self::ThumbsDown => {
                  "Rate this response as not helpful. Sends the current conversation to the Zed team."
              }
@@ -210,7 +211,7 @@ index cef5324..1881213 100644
          }
      }
  
-@@ -231,6 +239,8 @@ impl PromptLocalCommand {
+@@ -206,6 +214,8 @@ impl PromptLocalCommand {
          match self {
              Self::ThumbsUp => IconName::ThumbsUp,
              Self::ThumbsDown => IconName::ThumbsDown,
@@ -219,50 +220,43 @@ index cef5324..1881213 100644
          }
      }
  }
-@@ -1465,6 +1475,7 @@ impl<T: PromptCompletionProviderDelegate> CompletionProvider for PromptCompletio
-                     Option<Hsla>,
-                     Arc<dyn Fn(CompletionIntent, &mut Window, &mut App) -> bool + Send + Sync>,
-                 );
-+                let editor_for_local_command = editor.clone();
-                 let slash_candidates: Task<Vec<(SlashCompletionCandidate, Option<SkillInfo>)>> = {
-                     let source = source.clone();
-                     cx.spawn(async move |_this, cx| {
-@@ -1637,16 +1648,31 @@ impl<T: PromptCompletionProviderDelegate> CompletionProvider for PromptCompletio
-                                     insert_text_mode: None,
-                                     confirm: Some(Arc::new({
-                                         let source = source.clone();
--                                        move |intent, _window, cx| {
--                                            cx.defer({
-+                                        let editor = editor_for_local_command.clone();
-+                                        move |intent, window, cx| {
-+                                            window.defer(cx, {
-                                                 let source = source.clone();
--                                                move |cx| match intent {
-+                                                let editor = editor.clone();
-+                                                move |window, cx| match intent {
-                                                     CompletionIntent::Complete
-                                                     | CompletionIntent::CompleteWithInsert
-                                                     | CompletionIntent::CompleteWithReplace => {
-                                                         source.run_local_command(command, cx);
-                                                     }
--                                                    CompletionIntent::Compose => {}
-+                                                    CompletionIntent::Compose => {
-+                                                        if let Some(editor) = editor.upgrade() {
-+                                                            editor.update(cx, |editor, cx| {
-+                                                                editor.insert(
-+                                                                    &format!(
-+                                                                        "/{}",
-+                                                                        command.keyword()
-+                                                                    ),
-+                                                                    window,
-+                                                                    cx,
-+                                                                );
-+                                                            });
-+                                                        }
-+                                                    }
-                                                 }
-                                             });
-                                             false
+@@ -945,15 +955,27 @@ impl PromptCompletionProvider {
+                     match_start: None,
+                     snippet_deduplication_key: None,
+                     insert_text_mode: None,
+-                    confirm: Some(Arc::new(move |intent, _window, cx| {
+-                        if !intent.is_compose()
+-                            && let Some(editor) = message_editor.upgrade()
+-                        {
+-                            cx.defer(move |cx| {
+-                                editor.update(cx, |_, cx| {
+-                                    cx.emit(MessageEditorEvent::LocalCommandInvoked(command))
+-                                })
+-                            });
++                    confirm: Some(Arc::new(move |intent, window, cx| {
++                        if let Some(editor) = message_editor.upgrade() {
++                            if !intent.is_compose() {
++                                cx.defer(move |cx| {
++                                    editor.update(cx, |_, cx| {
++                                        cx.emit(MessageEditorEvent::LocalCommandInvoked(command))
++                                    })
++                                });
++                            } else {
++                                window.defer(cx, move |window, cx| {
++                                    editor.update(cx, |message_editor, cx| {
++                                        message_editor.editor().update(cx, |editor, cx| {
++                                            editor.insert(
++                                                &format!("/{}", command.keyword()),
++                                                window,
++                                                cx,
++                                            );
++                                        });
++                                    });
++                                });
++                            }
+                         }
+                         false
+                     })),
 diff --git a/crates/agent_ui/src/conversation_view/message_queue.rs b/crates/agent_ui/src/conversation_view/message_queue.rs
 index 5984ffd..99980c1 100644
 --- a/crates/agent_ui/src/conversation_view/message_queue.rs
@@ -286,7 +280,7 @@ index 5984ffd..99980c1 100644
      /// instead of waiting for generation to fully complete. Only the front
      /// entry's value matters, since messages are delivered in FIFO order.
 diff --git a/crates/agent_ui/src/conversation_view/thread_view.rs b/crates/agent_ui/src/conversation_view/thread_view.rs
-index 9a3703c..16838d3 100644
+index 6253a99..30d7b27 100644
 --- a/crates/agent_ui/src/conversation_view/thread_view.rs
 +++ b/crates/agent_ui/src/conversation_view/thread_view.rs
 @@ -787,6 +787,8 @@ pub struct ThreadView {
@@ -757,7 +751,7 @@ index 9a3703c..16838d3 100644
      }
  
      pub fn move_queued_message_to_main_editor(
-@@ -8680,6 +9021,11 @@ impl ThreadView {
+@@ -8698,6 +9039,11 @@ impl ThreadView {
              commands.push(PromptLocalCommand::ThumbsDown);
          }
  
@@ -770,20 +764,21 @@ index 9a3703c..16838d3 100644
      }
  
 diff --git a/crates/agent_ui/src/message_editor.rs b/crates/agent_ui/src/message_editor.rs
-index 1f0d595..de2049f 100644
+index b2a95c3..5a0ad41 100644
 --- a/crates/agent_ui/src/message_editor.rs
 +++ b/crates/agent_ui/src/message_editor.rs
-@@ -786,8 +786,7 @@ impl MessageEditor {
-             .all(char::is_whitespace)
+@@ -845,6 +845,10 @@ impl MessageEditor {
+         &self.editor
      }
  
--    #[cfg(test)]
--    pub fn mention_set(&self) -> &Entity<MentionSet> {
 +    pub(crate) fn mention_set(&self) -> &Entity<MentionSet> {
-         &self.mention_set
-     }
- 
-@@ -2219,7 +2218,7 @@ fn image_preview_task_for_mention(
++        &self.mention_set
++    }
++
+     pub fn is_empty(&self, cx: &App) -> bool {
+         self.editor
+             .read(cx)
+@@ -2296,7 +2300,7 @@ fn image_preview_task_for_mention(
      )
  }
  
@@ -792,7 +787,7 @@ index 1f0d595..de2049f 100644
      uri: &MentionUri,
      mention: Option<&Mention>,
      supports_embedded_context: bool,
-@@ -3221,6 +3220,39 @@ mod tests {
+@@ -3298,6 +3302,39 @@ mod tests {
              invoked.borrow().as_slice(),
              &[PromptLocalCommand::ThumbsDown],
          );
@@ -834,10 +829,10 @@ index 1f0d595..de2049f 100644
      /// Opening slash-command autocomplete must emit
 diff --git a/crates/agent_ui/src/zedlink_probe.rs b/crates/agent_ui/src/zedlink_probe.rs
 new file mode 100644
-index 0000000..67ffb2c
+index 0000000..32c8882
 --- /dev/null
 +++ b/crates/agent_ui/src/zedlink_probe.rs
-@@ -0,0 +1,7338 @@
+@@ -0,0 +1,7359 @@
 +use std::{
 +    cell::{Cell, RefCell},
 +    collections::{HashMap, HashSet, VecDeque},
@@ -1409,6 +1404,22 @@ index 0000000..67ffb2c
 +        .and_then(|duration| u64::try_from(duration.as_millis()).ok())
 +}
 +
++fn running_observed_ms_for_thread(thread: &AcpThread, record: &mut ThreadEvents) -> Option<u64> {
++    if thread.status() != ThreadStatus::Generating {
++        record.running_since = None;
++        return None;
++    }
++    record.running_since.get_or_insert_with(Instant::now);
++    thread
++        .activity_duration()
++        .and_then(|duration| u64::try_from(duration.as_millis()).ok())
++        .or_else(|| {
++            record
++                .running_since
++                .and_then(|start| u64::try_from(start.elapsed().as_millis()).ok())
++        })
++}
++
 +struct ProbeGlobal(Rc<ProbeState>);
 +
 +impl Global for ProbeGlobal {}
@@ -1905,10 +1916,10 @@ index 0000000..67ffb2c
 +            };
 +            record.last_sequence = sequence;
 +            record.last_activity_ms = now_unix_ms();
-+            if thread.read(cx).status() == ThreadStatus::Idle {
-+                record.running_since = None;
-+            } else {
++            if thread.read(cx).status() == ThreadStatus::Generating {
 +                record.running_since.get_or_insert_with(Instant::now);
++            } else {
++                record.running_since = None;
 +            }
 +            record.records.push_back(json!({
 +                "sequence": sequence,
@@ -1937,10 +1948,10 @@ index 0000000..67ffb2c
 +    {
 +        let mut events = state.events.borrow_mut();
 +        let record = events.entry(id.clone()).or_default();
-+        if thread.read(cx).status() == ThreadStatus::Idle {
-+            record.running_since = None;
-+        } else {
++        if thread.read(cx).status() == ThreadStatus::Generating {
 +            record.running_since.get_or_insert_with(Instant::now);
++        } else {
++            record.running_since = None;
 +        }
 +    }
 +    state
@@ -2962,18 +2973,8 @@ index 0000000..67ffb2c
 +                            let (last_sequence, event_activity_ms, running_observed_ms) = {
 +                                let mut events = state.events.borrow_mut();
 +                                let record = events.entry(id.clone()).or_default();
-+                                if thread.status() == ThreadStatus::Idle {
-+                                    record.running_since = None;
-+                                } else {
-+                                    record.running_since.get_or_insert_with(Instant::now);
-+                                }
-+                                (
-+                                    record.last_sequence,
-+                                    record.last_activity_ms,
-+                                    record
-+                                        .running_since
-+                                        .and_then(|start| u64::try_from(start.elapsed().as_millis()).ok()),
-+                                )
++                                let observed = running_observed_ms_for_thread(thread, record);
++                                (record.last_sequence, record.last_activity_ms, observed)
 +                            };
 +                            let updated_at_ms = [
 +                                session_updated_ms,
@@ -3160,16 +3161,14 @@ index 0000000..67ffb2c
 +            let (last_sequence, running_observed_ms) = {
 +                let mut events = state.events.borrow_mut();
 +                let record = events.entry(id.to_string()).or_default();
-+                if thread.status() == ThreadStatus::Idle {
-+                    record.running_since = None;
-+                } else {
-+                    record.running_since.get_or_insert_with(Instant::now);
-+                }
-+                let observed = record
-+                    .running_since
-+                    .and_then(|start| u64::try_from(start.elapsed().as_millis()).ok());
++                let observed = running_observed_ms_for_thread(thread, record);
 +                (record.last_sequence, observed)
 +            };
++            let native_thread = view.read(cx).as_native_thread(cx);
++            let context_usage = context_usage_value(
++                thread,
++                native_thread.as_ref().map(|native| native.read(cx)),
++            );
 +            let mut payload = json!({
 +                "instance_id": state.instance_id,
 +                "epoch": state.epoch,
@@ -3186,6 +3185,7 @@ index 0000000..67ffb2c
 +                "rewind_points": rewind_points,
 +                "retry_status": retry_status,
 +                "activity": thread_activity_value(thread),
++                "context_usage": context_usage,
 +                "pending_approvals": pending_approvals(thread, cx),
 +                "subagents": subagent_snapshots(thread, server_view.as_ref(), Some(state), cx),
 +                "entries_markdown": entries,
@@ -5488,11 +5488,13 @@ index 0000000..67ffb2c
 +                (Vec::new(), false, Value::Null)
 +            };
 +
++        let context_usage = context_usage_value(thread_ref, None);
 +        return json!({
 +            "thread_id": thread_id,
 +            "status": status,
 +            "agent": agent,
 +            "model": model_value,
++            "context_usage": context_usage,
 +            "profile_id": Value::Null,
 +            "profiles": [],
 +            "config_options": config_options,
@@ -5532,7 +5534,7 @@ index 0000000..67ffb2c
 +                .collect();
 +        }
 +    }
-+    let token_usage = native.latest_token_usage();
++    let context_usage = context_usage_value(thread.read(cx), Some(native));
 +    let models = LanguageModelRegistry::read_global(cx)
 +        .available_models(cx)
 +        .map(|model| {
@@ -5559,13 +5561,7 @@ index 0000000..67ffb2c
 +            "provider_id": model.provider_id().0.to_string(),
 +        })),
 +        "models": models,
-+        "context_usage": token_usage.map(|usage| json!({
-+            "used_tokens": usage.used_tokens,
-+            "max_tokens": usage.max_tokens,
-+            "input_tokens": usage.input_tokens,
-+            "output_tokens": usage.output_tokens,
-+            "remaining_tokens": usage.max_tokens.saturating_sub(usage.used_tokens),
-+        })),
++        "context_usage": context_usage,
 +        "profile_id": native.profile().as_str(),
 +        "profiles": profiles,
 +        "thinking_enabled": native.thinking_enabled()
@@ -5579,6 +5575,26 @@ index 0000000..67ffb2c
 +        "configuration_owner": "zed",
 +        "provisional": true,
 +    })
++}
++
++fn context_usage_value(
++    thread: &AcpThread,
++    native: Option<&agent::Thread>,
++) -> Option<Value> {
++    let usage = native
++        .and_then(|native| native.latest_token_usage())
++        .or_else(|| thread.token_usage().cloned())?;
++    let (used_tokens, max_tokens) = usage
++        .used_tokens
++        .zip(usage.max_tokens)
++        .filter(|(_, max)| *max > 0)?;
++    Some(json!({
++        "used_tokens": used_tokens,
++        "max_tokens": max_tokens,
++        "input_tokens": usage.input_tokens,
++        "output_tokens": usage.output_tokens,
++        "remaining_tokens": max_tokens.saturating_sub(used_tokens),
++    }))
 +}
 +
 +fn thread_agent_value(view: &Entity<ThreadView>, cx: &App) -> Value {
@@ -8177,7 +8193,7 @@ index 0000000..67ffb2c
 +    json!({"version": 1, "request_id": request_id, "error": {"code": code}})
 +}
 diff --git a/crates/debugger_ui/src/debugger_panel.rs b/crates/debugger_ui/src/debugger_panel.rs
-index cdad7d0..812645a 100644
+index ab6f3f0..776880a 100644
 --- a/crates/debugger_ui/src/debugger_panel.rs
 +++ b/crates/debugger_ui/src/debugger_panel.rs
 @@ -139,8 +139,7 @@ impl DebugPanel {
@@ -10205,10 +10221,10 @@ index f5af877..426a73b 100644
      use feature_flags::FeatureFlagAppExt as _;
  
 diff --git a/crates/settings_ui/src/settings_ui.rs b/crates/settings_ui/src/settings_ui.rs
-index 86aab95..7197a7d 100644
+index 82214e1..c2801fd 100644
 --- a/crates/settings_ui/src/settings_ui.rs
 +++ b/crates/settings_ui/src/settings_ui.rs
-@@ -640,6 +640,7 @@ fn init_renderers(cx: &mut App) {
+@@ -638,6 +638,7 @@ fn init_renderers(cx: &mut App) {
          .add_basic_renderer::<settings::NotifyWhenAgentWaiting>(render_dropdown)
          .add_basic_renderer::<settings::PlaySoundWhenAgentDone>(render_dropdown)
          .add_basic_renderer::<settings::ThinkingBlockDisplay>(render_dropdown)
@@ -10304,10 +10320,10 @@ index 56803d6..21ae5d0 100644
      let start = AlacPoint::new(term.topmost_line(), Column(0));
      let end = AlacPoint::new(term.bottommost_line(), term.last_column());
 diff --git a/crates/terminal/src/terminal.rs b/crates/terminal/src/terminal.rs
-index 9d62f87..d508480 100644
+index dfe759d..99c69b4 100644
 --- a/crates/terminal/src/terminal.rs
 +++ b/crates/terminal/src/terminal.rs
-@@ -2520,6 +2520,11 @@ impl Terminal {
+@@ -2524,6 +2524,11 @@ impl Terminal {
          f(renderable_cells(&term))
      }
  

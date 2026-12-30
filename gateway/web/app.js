@@ -61,6 +61,7 @@ const state = {
   gatewayVerified: false,
   stoppingTurn: false,
   threadSettings: null,
+  snapshotContextUsage: null,
   lastSettingsAt: 0,
   settingsBusy: false,
   pendingRename: null,
@@ -3980,7 +3981,7 @@ function renderThreadSettings() {
     model.add(option);
   }
   if (!model.options.length) model.add(new Option(external ? `Managed by ${agent.name}` : state.threadId ? "Model identity unavailable" : "No session selected", ""));
-  const usage = settings?.context_usage;
+  const usage = activeContextUsage(settings);
   $("zed-context-usage").textContent = usage
     ? `${Number(usage.used_tokens).toLocaleString()} / ${Number(usage.max_tokens).toLocaleString()} tokens`
     : "Unavailable";
@@ -4012,7 +4013,7 @@ function renderThreadSettings() {
     for (const item of nativeEfforts) {
       if (typeof item?.id !== "string" || typeof item?.name !== "string") continue;
       const option = new Option(item.name, item.id);
-      option.selected = item.id === settings?.thinking_effort || (!settings?.thinking_effort && item.default === true);
+      option.selected = item.id === settings?.thinking_effort || (!settings?.thinking_effort && (item.is_default === true || item.default === true));
       effortSelect.add(option);
     }
   }
@@ -4053,8 +4054,15 @@ function renderThreadSettings() {
   }
 }
 
+function activeContextUsage(settings = state.threadSettings) {
+  const fromSnapshot = state.snapshotContextUsage && state.snapshotContextUsage.threadId === state.threadId
+    ? state.snapshotContextUsage.usage
+    : null;
+  return fromSnapshot || settings?.context_usage || null;
+}
+
 function renderContextBudget() {
-  const usage = state.threadSettings?.context_usage;
+  const usage = activeContextUsage();
   const used = Number(usage?.used_tokens);
   const max = Number(usage?.max_tokens);
   const valid = Number.isFinite(used) && Number.isFinite(max) && max > 0 && used >= 0;
@@ -4066,6 +4074,9 @@ function renderContextBudget() {
   $("context-budget-detail").textContent = valid
     ? `${used.toLocaleString()} / ${max.toLocaleString()} input tokens · ${percent}%`
     : "Context usage unavailable";
+  $("zed-context-usage").textContent = valid
+    ? `${used.toLocaleString()} / ${max.toLocaleString()} tokens`
+    : "Unavailable";
   $("context-budget-fill").style.width = `${percent}%`;
   $("compact-native").disabled = !state.threadId || !!state.pending || state.threadStatus !== "Idle"
     || !state.live || !state.commands.some((command) => command.name === "compact");
@@ -5211,6 +5222,10 @@ async function snapshot() {
   }
   state.sequence = Math.max(state.sequence, result.last_sequence);
   state.rewindPoints = Array.isArray(result.rewind_points) ? result.rewind_points : [];
+  state.snapshotContextUsage = result.context_usage
+    ? { threadId: result.thread_id, usage: result.context_usage }
+    : (state.snapshotContextUsage?.threadId === result.thread_id ? null : state.snapshotContextUsage);
+  renderContextBudget();
   state.lastSnapshotAt = Date.now();
   const scroller = $("messages");
   const container = $("transcript-entries");
