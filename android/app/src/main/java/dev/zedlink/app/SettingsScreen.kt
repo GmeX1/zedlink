@@ -303,14 +303,18 @@ import androidx.lifecycle.compose.LocalLifecycleOwner
         val external = thread?.isExternalAcp == true || settings?.configurationOwner == "external_agent"
         val editable = state.live && state.snapshot?.status == "Idle" && !state.updatingModel &&
             "thread.settings.update" in state.capabilities && (settings?.editable != false)
+        val contextUsage = state.snapshot?.contextUsage ?: ContextUsage.fromSettings(settings)
         if (external) {
             val acpOptions = settings?.acpConfigOptions.orEmpty()
             if (acpOptions.isEmpty()) {
+                if (contextUsage != null) {
+                    SettingsValue("Context usage", "${contextUsage.percent}% · ${formatTokenCount(contextUsage.usedTokens)} / ${formatTokenCount(contextUsage.maxTokens)}")
+                }
                 Text("${thread?.agentName ?: "This agent"} manages its model and configuration in desktop Zed.")
                 return@SettingsDetailDialog
             }
-            if (settings?.usedTokens != null && settings.maxTokens != null) {
-                SettingsValue("Context", "${settings.usedTokens} / ${settings.maxTokens} tokens")
+            if (contextUsage != null) {
+                SettingsValue("Context usage", "${contextUsage.percent}% · ${formatTokenCount(contextUsage.usedTokens)} / ${formatTokenCount(contextUsage.maxTokens)}")
             }
             acpOptions.forEach { option ->
                 val optEditable = editable && !option.readOnly
@@ -365,7 +369,10 @@ import androidx.lifecycle.compose.LocalLifecycleOwner
         }
         if (settings == null || settings.models.isEmpty()) Text("This agent does not advertise a remote model selector. Configure it in desktop Zed.")
         settings?.let {
-            SettingsValue("Context", if (it.usedTokens != null && it.maxTokens != null) "${it.usedTokens} / ${it.maxTokens} tokens" else "Unavailable")
+            SettingsValue(
+                "Context usage",
+                contextUsage?.let { u -> "${u.percent}% · ${formatTokenCount(u.usedTokens)} / ${formatTokenCount(u.maxTokens)}" } ?: "Unavailable",
+            )
             if (it.profiles.isNotEmpty()) {
                 SettingsValue("Agent profile", it.profiles.firstOrNull { profile -> profile.id == it.profileId }?.name ?: "Unavailable")
                 it.profiles.forEach { profile -> TextButton(onClick = { model.updateAgentSettings(profileId = profile.id) }, enabled = editable) { Text((if (profile.id == it.profileId) "✓ " else "") + profile.name) } }

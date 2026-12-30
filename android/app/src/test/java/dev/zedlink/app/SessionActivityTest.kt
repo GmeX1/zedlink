@@ -41,5 +41,24 @@ class SessionActivityTest {
         assertTrue(hasNewSessionActivity(base.copy(inputCount = 0), base.copy(inputCount = 1)))
         assertTrue(hasNewSessionActivity(base, base.copy(failed = true)))
         assertTrue(hasNewSessionActivity(base, base.copy(updatedAtMs = 1_700_000_010_000L)))
+        assertTrue(hasNewSessionActivity(base.copy(lastSequence = 10), base.copy(lastSequence = 11)))
+        assertFalse(hasNewSessionActivity(base.copy(lastSequence = 10), base.copy(lastSequence = 10)))
+    }
+
+    @Test fun surfacesCompletionAfterClosingThreadWhileIgnoringIdleJitter() {
+        val idle = NativeThread(
+            id = "t1",
+            title = "Refactor",
+            status = "Idle",
+            currentTurnId = null,
+            updatedAtMs = 1_700_000_000_000L,
+            lastSequence = 20,
+        )
+        // Pure timestamp shift on an already-idle thread right after close stays suppressed.
+        assertFalse(hasAuthoritativeProgressAfterClose(idle, idle.copy(updatedAtMs = 1_700_000_020_000L)))
+        // Finishing a turn (Generating -> Idle) or advancing lastSequence after close MUST surface "New activity".
+        val running = idle.copy(status = "Generating", currentTurnId = 5)
+        assertTrue(hasAuthoritativeProgressAfterClose(running, idle))
+        assertTrue(hasAuthoritativeProgressAfterClose(idle, idle.copy(lastSequence = 21)))
     }
 }

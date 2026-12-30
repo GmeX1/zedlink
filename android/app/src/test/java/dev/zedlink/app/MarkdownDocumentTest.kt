@@ -1,5 +1,9 @@
 package dev.zedlink.app
 
+import androidx.compose.ui.graphics.Color
+import androidx.compose.ui.text.font.FontFamily
+import androidx.compose.ui.text.font.FontWeight
+import androidx.compose.ui.text.style.TextDecoration
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertTrue
 import org.junit.Test
@@ -40,5 +44,22 @@ class MarkdownDocumentTest {
             ),
             MarkdownDocument.parse(md),
         )
+    }
+
+    @Test fun highlightsInlineCodeAndSupportsMultilineBoldAndStrikethrough() {
+        val codeBg = Color(0xFF2B2D30)
+        val styled = inlineMarkdown(
+            "Use `**literal**` with **multi\nline bold** and ~~old\ntext~~.",
+            codeBackground = codeBg,
+        )
+        assertEquals("Use **literal** with multi\nline bold and old\ntext.", styled.text)
+        assertTrue(styled.spanStyles.any { it.item.fontFamily == FontFamily.Monospace && it.item.background == codeBg })
+        assertTrue(styled.spanStyles.any { it.item.fontWeight == FontWeight.Bold })
+        assertTrue(styled.spanStyles.any { it.item.textDecoration == TextDecoration.LineThrough })
+
+        // Double-underscore identifiers across lines must NOT be stripped or bolded.
+        val dunder = inlineMarkdown("Call FOO__BAR\nand BAZ__QUX with __real bold__.")
+        assertEquals("Call FOO__BAR\nand BAZ__QUX with real bold.", dunder.text)
+        assertEquals(1, dunder.spanStyles.count { it.item.fontWeight == FontWeight.Bold })
     }
 }

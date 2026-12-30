@@ -5,6 +5,7 @@ import android.graphics.BitmapFactory
 import androidx.compose.foundation.Image
 import androidx.compose.foundation.background
 import androidx.compose.foundation.border
+import androidx.compose.foundation.clickable
 import androidx.compose.foundation.horizontalScroll
 import androidx.compose.foundation.layout.*
 import androidx.compose.foundation.rememberScrollState
@@ -46,19 +47,68 @@ val LocalMermaidCachePeek = staticCompositionLocalOf<(String) -> Bitmap?> { { nu
 val LocalMermaidScope = compositionLocalOf { "" }
 val LocalMermaidLive = compositionLocalOf { false }
 
+internal object CollapsibleTextPolicy {
+    const val CODE_BLOCK_COLLAPSE_MIN_LINES = 12
+    const val CODE_BLOCK_PREVIEW_LINES = 8
+    const val CODE_BLOCK_COLLAPSE_MIN_CHARS = 900
+    const val CODE_BLOCK_PREVIEW_CHARS = 500
+
+    const val APPROVAL_INPUT_COLLAPSE_MIN_LINES = 6
+    const val APPROVAL_INPUT_PREVIEW_LINES = 5
+    const val APPROVAL_INPUT_COLLAPSE_MIN_CHARS = 420
+    const val APPROVAL_INPUT_PREVIEW_CHARS = 320
+
+    data class Preview(
+        val text: String,
+        val truncated: Boolean,
+        val totalLines: Int,
+        val hiddenLines: Int,
+    )
+
+    fun preview(
+        text: String,
+        maxLinesBeforeCollapse: Int,
+        previewLines: Int,
+        maxCharsBeforeCollapse: Int,
+        previewChars: Int,
+    ): Preview {
+        val lines = text.lines()
+        val totalLines = lines.size
+        val exceedsLines = totalLines > maxLinesBeforeCollapse
+        val exceedsChars = text.length > maxCharsBeforeCollapse
+        if (!exceedsLines && !exceedsChars) {
+            return Preview(text, truncated = false, totalLines = totalLines, hiddenLines = 0)
+        }
+        val byLines = lines.take(previewLines).joinToString("\n")
+        val clipped = if (byLines.length > previewChars) {
+            byLines.take(previewChars).trimEnd() + "…"
+        } else {
+            byLines
+        }
+        val shownLines = clipped.lines().size
+        return Preview(
+            text = clipped,
+            truncated = true,
+            totalLines = totalLines,
+            hiddenLines = (totalLines - shownLines).coerceAtLeast(0),
+        )
+    }
+}
+
 // Priority order: inline code -> Markdown link (supporting balanced parens) -> bare http(s) URL -> bold -> italic -> strikethrough.
 private val inlinePattern = Regex(
     "`([^`]+)`" +
         "|\\[([^]]+)]\\(([^\\s()]+(?:\\([^\\s()]*\\)[^\\s()]*)*)\\)" +
         "|(https?://[^\\s<>\\]]+)" +
-        "|\\*\\*(.+?)\\*\\*" +
-        "|__(.+?)__" +
+        "|\\*\\*([\\s\\S]+?)\\*\\*" +
+        "|(?<![\\w])__([^\\n]+?)__(?![\\w])" +
         "|\\*([^*\\n]+)\\*" +
         "|(?<![\\w])_([^_\\n]+)_(?![\\w])" +
-        "|~~(.+?)~~"
+        "|~~([\\s\\S]+?)~~"
 )
 
 private val defaultLinkColor = Color(0xFF4C9AFF)
+private val defaultCodeBackground = Color(0xFF1F2227)
 
 private fun isWebUrl(url: String): Boolean {
     if (!(url.startsWith("https://", ignoreCase = true) || url.startsWith("http://", ignoreCase = true))) return false
@@ -82,6 +132,7 @@ fun inlineMarkdown(
     linkColor: Color = defaultLinkColor,
     linkListener: LinkInteractionListener? = null,
     insideLink: Boolean = false,
+    codeBackground: Color = defaultCodeBackground,
 ): AnnotatedString = buildAnnotatedString {
     val linkSpanStyle = SpanStyle(color = linkColor, textDecoration = TextDecoration.Underline)
     val linkTextStyles = TextLinkStyles(style = linkSpanStyle)
@@ -90,7 +141,7 @@ fun inlineMarkdown(
         append(text.substring(offset, match.range.first))
         when {
             match.groups[1] != null -> {
-                pushStyle(SpanStyle(fontFamily = FontFamily.Monospace))
+                pushStyle(SpanStyle(fontFamily = FontFamily.Monospace, background = codeBackground))
                 append(match.groups[1]!!.value)
                 pop()
             }
@@ -99,11 +150,11 @@ fun inlineMarkdown(
                 val url = match.groups[3]!!.value.trim()
                 if (!insideLink && isWebUrl(url)) {
                     pushLink(LinkAnnotation.Url(url = url, styles = linkTextStyles, linkInteractionListener = linkListener))
-                    append(inlineMarkdown(label, linkColor, linkListener, insideLink = true))
+                    append(inlineMarkdown(label, linkColor, linkListener, insideLink = true, codeBackground = codeBackground))
                     pop()
                 } else {
                     pushStyle(linkSpanStyle)
-                    append(inlineMarkdown(label, linkColor, linkListener, insideLink = true))
+                    append(inlineMarkdown(label, linkColor, linkListener, insideLink = true, codeBackground = codeBackground))
                     pop()
                 }
             }
@@ -121,18 +172,18 @@ fun inlineMarkdown(
             match.groups[5] != null || match.groups[6] != null -> {
                 val content = (match.groups[5] ?: match.groups[6])!!.value
                 pushStyle(SpanStyle(fontWeight = FontWeight.Bold))
-                append(inlineMarkdown(content, linkColor, linkListener, insideLink))
+                append(inlineMarkdown(content, linkColor, linkListener, insideLink, codeBackground))
                 pop()
             }
             match.groups[7] != null || match.groups[8] != null -> {
                 val content = (match.groups[7] ?: match.groups[8])!!.value
                 pushStyle(SpanStyle(fontStyle = FontStyle.Italic))
-                append(inlineMarkdown(content, linkColor, linkListener, insideLink))
+                append(inlineMarkdown(content, linkColor, linkListener, insideLink, codeBackground))
                 pop()
             }
             match.groups[9] != null -> {
                 pushStyle(SpanStyle(textDecoration = TextDecoration.LineThrough))
-                append(inlineMarkdown(match.groups[9]!!.value, linkColor, linkListener, insideLink))
+                append(inlineMarkdown(match.groups[9]!!.value, linkColor, linkListener, insideLink, codeBackground))
                 pop()
             }
         }
@@ -145,6 +196,7 @@ fun inlineMarkdown(
 fun NativeMarkdown(text: String, modifier: Modifier, ink: Color, muted: Color, line: Color, surface: Color) {
     val blocks = remember(text) { MarkdownDocument.parse(text) }
     val linkColor = Blue
+    val codeBackground = remember(line) { line.copy(alpha = 0.6f) }
     val uriHandler = LocalUriHandler.current
     val clipboard = LocalClipboardManager.current
     val safeLinkListener = remember(uriHandler) {
@@ -154,42 +206,89 @@ fun NativeMarkdown(text: String, modifier: Modifier, ink: Color, muted: Color, l
         }
     }
     Column(modifier, verticalArrangement = Arrangement.spacedBy(10.dp)) {
-        blocks.forEach { block ->
+        blocks.forEachIndexed { blockIndex, block ->
             when (block) {
                 is MarkdownBlock.Paragraph -> {
-                    val styled = remember(block.text, linkColor, safeLinkListener) { inlineMarkdown(block.text, linkColor, safeLinkListener) }
+                    val styled = remember(block.text, linkColor, codeBackground, safeLinkListener) {
+                        inlineMarkdown(block.text, linkColor, safeLinkListener, codeBackground = codeBackground)
+                    }
                     Text(styled, color = ink, fontSize = 15.sp, lineHeight = 23.sp)
                 }
                 is MarkdownBlock.Heading -> {
-                    val styled = remember(block.text, linkColor, safeLinkListener) { inlineMarkdown(block.text, linkColor, safeLinkListener) }
+                    val styled = remember(block.text, linkColor, codeBackground, safeLinkListener) {
+                        inlineMarkdown(block.text, linkColor, safeLinkListener, codeBackground = codeBackground)
+                    }
                     Text(styled, color = ink, fontWeight = FontWeight.Bold, fontSize = if (block.level <= 2) 20.sp else 17.sp)
                 }
                 is MarkdownBlock.Item -> Row(Modifier.padding(start = (block.indent.coerceAtMost(16) * 6).dp), verticalAlignment = Alignment.Top) {
-                    val styled = remember(block.text, linkColor, safeLinkListener) { inlineMarkdown(block.text, linkColor, safeLinkListener) }
+                    val styled = remember(block.text, linkColor, codeBackground, safeLinkListener) {
+                        inlineMarkdown(block.text, linkColor, safeLinkListener, codeBackground = codeBackground)
+                    }
                     Text(block.marker, color = ink, modifier = Modifier.widthIn(min = 18.dp).padding(end = 8.dp))
                     Text(styled, color = ink, fontSize = 15.sp, lineHeight = 23.sp, modifier = Modifier.weight(1f))
                 }
                 is MarkdownBlock.Quote -> {
-                    val styled = remember(block.text, linkColor, safeLinkListener) { inlineMarkdown(block.text, linkColor, safeLinkListener) }
+                    val styled = remember(block.text, linkColor, codeBackground, safeLinkListener) {
+                        inlineMarkdown(block.text, linkColor, safeLinkListener, codeBackground = codeBackground)
+                    }
                     Text(styled, color = muted, modifier = Modifier.border(1.dp, line).padding(10.dp))
                 }
                 is MarkdownBlock.Code -> if (block.language.split(' ').firstOrNull().equals("mermaid", ignoreCase = true)) {
                     MermaidDiagram(block.text, ink, muted, line, surface)
                 } else Column(Modifier.fillMaxWidth().background(surface).border(1.dp, line).padding(10.dp)) {
+                    val preview = remember(block.text) {
+                        CollapsibleTextPolicy.preview(
+                            text = block.text,
+                            maxLinesBeforeCollapse = CollapsibleTextPolicy.CODE_BLOCK_COLLAPSE_MIN_LINES,
+                            previewLines = CollapsibleTextPolicy.CODE_BLOCK_PREVIEW_LINES,
+                            maxCharsBeforeCollapse = CollapsibleTextPolicy.CODE_BLOCK_COLLAPSE_MIN_CHARS,
+                            previewChars = CollapsibleTextPolicy.CODE_BLOCK_PREVIEW_CHARS,
+                        )
+                    }
+                    var expanded by remember(blockIndex) { mutableStateOf(false) }
                     var copied by remember(block.text) { mutableStateOf(false) }
                     LaunchedEffect(copied) { if (copied) { delay(1800); copied = false } }
+                    val sizeHint = if (preview.totalLines == 1) "${block.text.length} chars" else "${preview.totalLines} lines"
                     Row(Modifier.fillMaxWidth(), verticalAlignment = Alignment.CenterVertically) {
-                        Text(block.language.ifEmpty { "code" }, color = muted, fontSize = 11.sp, modifier = Modifier.weight(1f))
+                        val headerText = if (preview.truncated) {
+                            "${block.language.ifEmpty { "code" }} · $sizeHint"
+                        } else {
+                            block.language.ifEmpty { "code" }
+                        }
+                        Text(headerText, color = muted, fontSize = 11.sp, modifier = Modifier.weight(1f))
                         TextButton(onClick = { clipboard.setText(AnnotatedString(block.text)); copied = true }, contentPadding = PaddingValues(horizontal = 8.dp, vertical = 2.dp)) {
                             Text(if (copied) "Copied" else "Copy", fontSize = 11.sp)
                         }
                     }
-                    Text(block.text, color = ink, fontFamily = FontFamily.Monospace, fontSize = 12.sp, softWrap = true)
+                    val displayedText = if (preview.truncated && !expanded) preview.text else block.text
+                    Text(
+                        displayedText,
+                        color = ink,
+                        fontFamily = FontFamily.Monospace,
+                        fontSize = 12.sp,
+                        softWrap = true,
+                        modifier = if (preview.truncated && !expanded) {
+                            Modifier.fillMaxWidth().clickable { expanded = true }
+                        } else {
+                            Modifier.fillMaxWidth()
+                        },
+                    )
+                    if (preview.truncated) {
+                        TextButton(
+                            onClick = { expanded = !expanded },
+                            contentPadding = PaddingValues(horizontal = 4.dp, vertical = 2.dp),
+                        ) {
+                            Text(
+                                if (expanded) "Show less" else "Show full ($sizeHint)",
+                                fontSize = 11.sp,
+                            )
+                        }
+                    }
                 }
                 MarkdownBlock.Rule -> Box(Modifier.fillMaxWidth().height(1.dp).background(line))
                 is MarkdownBlock.Table -> Column(Modifier.horizontalScroll(rememberScrollState()).border(1.dp, line)) {
-                    MarkdownTableRow(block.headers, block.alignments, true, ink, line, surface, safeLinkListener)
-                    block.rows.forEach { MarkdownTableRow(it, block.alignments, false, ink, line, surface, safeLinkListener) }
+                    MarkdownTableRow(block.headers, block.alignments, true, ink, line, surface, codeBackground, safeLinkListener)
+                    block.rows.forEach { MarkdownTableRow(it, block.alignments, false, ink, line, surface, codeBackground, safeLinkListener) }
                 }
             }
         }
@@ -243,13 +342,16 @@ private fun MarkdownTableRow(
     ink: Color,
     line: Color,
     surface: Color,
+    codeBackground: Color,
     linkListener: LinkInteractionListener,
 ) {
     val linkColor = Blue
     Column {
         Row(Modifier.background(if (header) surface else Color.Transparent), verticalAlignment = Alignment.Top) {
             cells.forEachIndexed { index, text ->
-                val styled = remember(text, linkColor, linkListener) { inlineMarkdown(text, linkColor, linkListener) }
+                val styled = remember(text, linkColor, codeBackground, linkListener) {
+                    inlineMarkdown(text, linkColor, linkListener, codeBackground = codeBackground)
+                }
                 Text(styled, color = ink, fontSize = 14.sp,
                     fontWeight = if (header) FontWeight.Bold else FontWeight.Normal,
                     textAlign = when (alignments[index]) { ColumnAlignment.LEADING -> TextAlign.Start; ColumnAlignment.CENTER -> TextAlign.Center; ColumnAlignment.TRAILING -> TextAlign.End },

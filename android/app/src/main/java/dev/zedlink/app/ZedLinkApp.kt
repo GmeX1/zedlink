@@ -13,6 +13,7 @@ import android.content.Context
 import android.graphics.Bitmap
 import androidx.activity.compose.rememberLauncherForActivityResult
 import androidx.activity.result.contract.ActivityResultContracts
+import androidx.compose.foundation.Canvas
 import androidx.compose.foundation.ExperimentalFoundationApi
 import androidx.compose.foundation.background
 import androidx.compose.foundation.border
@@ -47,6 +48,8 @@ import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.graphics.SolidColor
+import androidx.compose.ui.graphics.StrokeCap
+import androidx.compose.ui.graphics.drawscope.Stroke
 import androidx.compose.ui.platform.LocalClipboardManager
 import androidx.activity.compose.BackHandler
 import androidx.compose.ui.platform.LocalContext
@@ -196,12 +199,13 @@ private fun SessionsScreen(
     var showingNew by remember { mutableStateOf(false) }
     var showingHistory by remember { mutableStateOf(false) }
     var nowMs by remember { mutableLongStateOf(System.currentTimeMillis()) }
+    val anyRunning = state.live && state.threads.any { SessionActivity.from(it).running }
     val lifecycle = LocalLifecycleOwner.current
-    LaunchedEffect(lifecycle) {
+    LaunchedEffect(lifecycle, anyRunning) {
         lifecycle.repeatOnLifecycle(Lifecycle.State.STARTED) {
             while (true) {
                 nowMs = System.currentTimeMillis()
-                delay(30_000)
+                delay(if (anyRunning) 1_000L else 30_000L)
             }
         }
     }
@@ -518,7 +522,11 @@ internal fun ThreadRow(thread: NativeThread, live: Boolean, pinned: Boolean, upd
                 Text("${if (live) "" else "Last known · "}${activity.label}$count", color = tint, fontSize = 11.sp, modifier = Modifier.widthIn(max = 150.dp))
             }
             Text(thread.title, fontWeight = FontWeight.SemiBold, fontSize = 16.sp)
-            val runningLabel = if (live && activity.running) formatElapsedDuration(thread.runningObservedMs)?.let { "Running · $it" } else null
+            val liveRunningMs = thread.runningObservedMs?.let { base ->
+                val delta = thread.runningObservedAtMs?.let { (nowMs - it).coerceAtLeast(0L) } ?: 0L
+                base + delta
+            }
+            val runningLabel = if (live && activity.running) formatElapsedDuration(liveRunningMs)?.let { "Running · $it" } else null
             val ageLabel = runningLabel ?: formatRelativeTime(thread.updatedAtMs ?: thread.lastActivityMs, nowMs)
             val metaLine = listOfNotNull(thread.projectName, ageLabel).joinToString(" · ")
             if (metaLine.isNotBlank()) Text(
@@ -637,6 +645,19 @@ private fun ConversationScreen(state: AppState, model: ZedLinkViewModel) {
     historyChildId?.let { id -> SubagentReader(id, model) { historyChildId = null } }
     var showAgentSettings by remember(state.selectedThreadId) { mutableStateOf(false) }
     if (showAgentSettings) AgentSettingsDialog(state, model) { showAgentSettings = false }
+    var showContextUsage by remember(state.selectedThreadId) { mutableStateOf(false) }
+    val activeContextUsage = snapshot?.contextUsage ?: ContextUsage.fromSettings(state.threadSettings)
+    LaunchedEffect(activeContextUsage == null) {
+        if (activeContextUsage == null && showContextUsage) showContextUsage = false
+    }
+    if (showContextUsage && activeContextUsage != null) {
+        ContextUsageDialog(
+            usage = activeContextUsage,
+            state = state,
+            model = model,
+            onDismiss = { showContextUsage = false },
+        )
+    }
     var proposedTitle by remember(snapshot?.threadId) { mutableStateOf(snapshot?.title.orEmpty()) }
     Box(Modifier.fillMaxSize()) {
     Column(Modifier.fillMaxSize().navigationBarsPadding().imePadding()) {
@@ -843,6 +864,8 @@ private fun ConversationScreen(state: AppState, model: ZedLinkViewModel) {
                 chosenSlashDraft = model.draftText
             },
             onOpenSettings = { model.refreshThreadSettings(); showAgentSettings = true },
+            contextUsage = activeContextUsage,
+            onOpenContextUsage = { showContextUsage = true },
         )
     }
     if (showContextPage != null) {
@@ -1513,6 +1536,9 @@ internal fun Message(entry: NativeEntry, thinkingLive: Boolean = false, onScroll
 @Composable
 private fun ToolCard(entry: NativeEntry) {
     var expanded by rememberSaveable { mutableStateOf(false) }
+    val clipboard = LocalClipboardManager.current
+    var copiedCommand by remember(entry.toolCommand) { mutableStateOf(false) }
+    LaunchedEffect(copiedCommand) { if (copiedCommand) { delay(1800); copiedCommand = false } }
     val (icon, tint) = when (entry.toolStatus) {
         "Completed" -> Icons.Default.CheckCircle to Green
         "In Progress", "InProgress" -> Icons.Default.PlayArrow to Blue
@@ -1525,17 +1551,47 @@ private fun ToolCard(entry: NativeEntry) {
     }
     Column(Modifier.fillMaxWidth().padding(horizontal = 14.dp)) {
         Row(Modifier.fillMaxWidth().heightIn(min = 48.dp)
-            .clickable(role = Role.Button, onClickLabel = if (expanded) "Hide output" else "Show output") { expanded = !expanded }
+            .clickable(role = Role.Button, onClickLabel = if (expanded) "Hide details" else "Show details") { expanded = !expanded }
             .semantics { stateDescription = if (expanded) "Expanded" else "Collapsed" },
             verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(8.dp)) {
             Icon(icon, null, Modifier.size(18.dp), tint = tint)
             Column(Modifier.weight(1f)) {
-                Text(entry.toolName ?: "Native tool", fontWeight = FontWeight.Medium)
+                Text(
+                    entry.toolName ?: "Native tool",
+                    fontWeight = FontWeight.Medium,
+                    maxLines = 2,
+                    overflow = TextOverflow.Ellipsis,
+                )
                 Text(entry.toolStatus ?: "Status unavailable", color = tint, fontSize = 12.sp)
             }
             Icon(if (expanded) Icons.Default.ExpandLess else Icons.Default.ExpandMore, null, tint = Muted)
         }
-        if (expanded) SelectionContainer { MarkdownLikeText(entry.body, Modifier.padding(vertical = 8.dp)) }
+        if (expanded) {
+            val command = entry.toolCommand
+            val details = entry.toolDetails
+            val showCommandBox = command != null && (command.contains('\n') || command.length > 80 || details == null)
+            Column(Modifier.fillMaxWidth().padding(vertical = 8.dp), verticalArrangement = Arrangement.spacedBy(8.dp)) {
+                if (showCommandBox && command != null) {
+                    Column(Modifier.fillMaxWidth().background(Surface).border(1.dp, Line).padding(10.dp)) {
+                        Row(Modifier.fillMaxWidth(), verticalAlignment = Alignment.CenterVertically) {
+                            Text("Command", color = Muted, fontSize = 11.sp, modifier = Modifier.weight(1f))
+                            TextButton(
+                                onClick = { clipboard.setText(AnnotatedString(command)); copiedCommand = true },
+                                contentPadding = PaddingValues(horizontal = 8.dp, vertical = 2.dp),
+                            ) { Text(if (copiedCommand) "Copied" else "Copy", fontSize = 11.sp) }
+                        }
+                        SelectionContainer {
+                            Text(command, color = Ink, fontFamily = FontFamily.Monospace, fontSize = 12.sp, softWrap = true)
+                        }
+                    }
+                }
+                if (details != null) {
+                    SelectionContainer { MarkdownLikeText(details) }
+                } else if (!showCommandBox) {
+                    SelectionContainer { MarkdownLikeText(entry.body) }
+                }
+            }
+        }
     }
 }
 
@@ -1546,12 +1602,73 @@ private fun MarkdownLikeText(text: String, modifier: Modifier = Modifier) {
 
 @Composable
 private fun ApprovalCard(approval: NativeApproval, model: ZedLinkViewModel) {
+    val clipboard = LocalClipboardManager.current
+    var displayExpanded by remember(approval.id, approval.display) { mutableStateOf(false) }
+    var inputExpanded by remember(approval.id, approval.rawInput) { mutableStateOf(false) }
+    var copiedInput by remember(approval.id, approval.rawInput) { mutableStateOf(false) }
+    LaunchedEffect(copiedInput) { if (copiedInput) { delay(1800); copiedInput = false } }
+    val displayIsLong = remember(approval.display) {
+        approval.display.count { it == '\n' } >= 3 || approval.display.length > 220
+    }
+    val rawInputPreview = remember(approval.rawInput) {
+        approval.rawInput?.let {
+            CollapsibleTextPolicy.preview(
+                text = it,
+                maxLinesBeforeCollapse = CollapsibleTextPolicy.APPROVAL_INPUT_COLLAPSE_MIN_LINES,
+                previewLines = CollapsibleTextPolicy.APPROVAL_INPUT_PREVIEW_LINES,
+                maxCharsBeforeCollapse = CollapsibleTextPolicy.APPROVAL_INPUT_COLLAPSE_MIN_CHARS,
+                previewChars = CollapsibleTextPolicy.APPROVAL_INPUT_PREVIEW_CHARS,
+            )
+        }
+    }
     Column(Modifier.fillMaxWidth().background(Surface).border(1.dp, Warning).padding(14.dp)) {
         Text(if (approval.authorizationKind == "action_choice") "CHOOSE AN ACTION" else "PERMISSION REQUESTED",
             color = Warning, fontSize = 10.sp, fontFamily = FontFamily.Monospace)
         Text(approval.toolName, fontWeight = FontWeight.SemiBold, modifier = Modifier.padding(top = 7.dp))
-        Text(approval.display, color = Muted)
-        approval.rawInput?.let { SelectionContainer { Text(it, fontFamily = FontFamily.Monospace, fontSize = 11.sp, modifier = Modifier.padding(top = 8.dp)) } }
+        Text(
+            approval.display,
+            color = Muted,
+            maxLines = if (displayIsLong && !displayExpanded) 3 else Int.MAX_VALUE,
+            overflow = TextOverflow.Ellipsis,
+            modifier = if (displayIsLong) Modifier.fillMaxWidth().clickable { displayExpanded = !displayExpanded } else Modifier.fillMaxWidth(),
+        )
+        if (displayIsLong) {
+            TextButton(
+                onClick = { displayExpanded = !displayExpanded },
+                contentPadding = PaddingValues(horizontal = 0.dp, vertical = 2.dp),
+            ) { Text(if (displayExpanded) "Hide summary" else "Show full summary", fontSize = 11.sp) }
+        }
+        approval.rawInput?.let { raw ->
+            val preview = rawInputPreview
+            val inputSizeHint = if (preview != null && preview.totalLines == 1) "${raw.length} chars" else "${preview?.totalLines ?: 0} lines"
+            Column(Modifier.fillMaxWidth().padding(top = 8.dp).background(Black).border(1.dp, Line).padding(8.dp)) {
+                Row(Modifier.fillMaxWidth(), verticalAlignment = Alignment.CenterVertically) {
+                    val label = if (preview?.truncated == true) "Arguments · $inputSizeHint" else "Arguments"
+                    Text(label, color = Muted, fontSize = 10.sp, fontFamily = FontFamily.Monospace, modifier = Modifier.weight(1f))
+                    TextButton(
+                        onClick = { clipboard.setText(AnnotatedString(raw)); copiedInput = true },
+                        contentPadding = PaddingValues(horizontal = 6.dp, vertical = 0.dp),
+                    ) { Text(if (copiedInput) "Copied" else "Copy", fontSize = 11.sp) }
+                }
+                val shown = if (preview?.truncated == true && !inputExpanded) preview.text else raw
+                SelectionContainer {
+                    Text(
+                        shown,
+                        fontFamily = FontFamily.Monospace,
+                        fontSize = 11.sp,
+                        modifier = if (preview?.truncated == true && !inputExpanded) {
+                            Modifier.fillMaxWidth().clickable { inputExpanded = true }
+                        } else Modifier.fillMaxWidth(),
+                    )
+                }
+                if (preview?.truncated == true) {
+                    TextButton(
+                        onClick = { inputExpanded = !inputExpanded },
+                        contentPadding = PaddingValues(horizontal = 0.dp, vertical = 2.dp),
+                    ) { Text(if (inputExpanded) "Show less" else "Show full command ($inputSizeHint)", fontSize = 11.sp) }
+                }
+            }
+        }
         if (approval.decisions.isEmpty()) {
             Text("Update patched Zed to resolve this request remotely.", color = Warning, fontSize = 11.sp, modifier = Modifier.padding(top = 8.dp))
         } else approval.decisions.forEach { decision ->
@@ -1626,6 +1743,150 @@ private fun CommandList(
 }
 
 @Composable
+private fun ContextUsageRing(
+    usage: ContextUsage,
+    modifier: Modifier = Modifier,
+) {
+    val errorColor = MaterialTheme.colorScheme.error
+    val progressColor = when {
+        usage.isExceeded -> errorColor
+        usage.isWarning -> Warning
+        else -> Ink.copy(alpha = 0.78f)
+    }
+    val trackColor = Muted.copy(alpha = 0.28f)
+    val sweep = 360f * usage.ratio.coerceIn(0f, 1f)
+    Canvas(modifier.size(16.dp)) {
+        val stroke = Stroke(width = 2.dp.toPx(), cap = StrokeCap.Round)
+        drawArc(
+            color = trackColor,
+            startAngle = 0f,
+            sweepAngle = 360f,
+            useCenter = false,
+            style = stroke,
+        )
+        if (sweep > 0f) {
+            drawArc(
+                color = progressColor,
+                startAngle = -90f,
+                sweepAngle = sweep,
+                useCenter = false,
+                style = stroke,
+            )
+        }
+    }
+}
+
+@Composable
+private fun ContextUsageBadge(
+    usage: ContextUsage,
+    onClick: () -> Unit,
+) {
+    val errorColor = MaterialTheme.colorScheme.error
+    val labelColor = when {
+        usage.isExceeded -> errorColor
+        usage.isWarning -> Warning
+        else -> Muted
+    }
+    Row(
+        modifier = Modifier
+            .clip(RoundedCornerShape(10.dp))
+            .clickable(role = Role.Button, onClickLabel = "Context usage", onClick = onClick)
+            .semantics {
+                contentDescription = "Context usage ${usage.percent} percent, ${formatTokenCount(usage.usedTokens)} of ${formatTokenCount(usage.maxTokens)} tokens"
+            }
+            .padding(horizontal = 6.dp, vertical = 4.dp),
+        verticalAlignment = Alignment.CenterVertically,
+        horizontalArrangement = Arrangement.spacedBy(5.dp),
+    ) {
+        ContextUsageRing(usage)
+        Text("${usage.percent}%", color = labelColor, fontSize = 11.sp, fontFamily = FontFamily.Monospace)
+    }
+}
+
+@Composable
+private fun ContextUsageDialog(
+    usage: ContextUsage,
+    state: AppState,
+    model: ZedLinkViewModel,
+    onDismiss: () -> Unit,
+) {
+    val exactFormatter = remember { java.text.NumberFormat.getIntegerInstance() }
+    val errorColor = MaterialTheme.colorScheme.error
+    val barColor = when {
+        usage.isExceeded -> errorColor
+        usage.isWarning -> Warning
+        else -> Blue
+    }
+    val hasCompactCommand = state.commands.any { it.name == "compact" }
+    val snap = state.snapshot
+    val canCompact = state.live && !state.snapshotFromCache &&
+        snap != null && !snap.isBusy && !snap.waitingForUser(state.elicitations) &&
+        !state.pendingReview && !state.sending && hasCompactCommand
+    AlertDialog(
+        onDismissRequest = onDismiss,
+        title = {
+            Row(verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                ContextUsageRing(usage, Modifier.size(18.dp))
+                Text("Context usage")
+            }
+        },
+        text = {
+            Column(verticalArrangement = Arrangement.spacedBy(10.dp)) {
+                Text(
+                    "${usage.percent}%  •  ${formatTokenCount(usage.usedTokens)} / ${formatTokenCount(usage.maxTokens)}",
+                    fontWeight = FontWeight.SemiBold,
+                    fontSize = 16.sp,
+                )
+                LinearProgressIndicator(
+                    progress = { usage.ratio.coerceIn(0f, 1f) },
+                    modifier = Modifier.fillMaxWidth().height(6.dp).clip(RoundedCornerShape(3.dp)),
+                    color = barColor,
+                    trackColor = Line,
+                )
+                Text(
+                    "${exactFormatter.format(usage.usedTokens)} / ${exactFormatter.format(usage.maxTokens)} tokens",
+                    color = Muted,
+                    fontSize = 12.sp,
+                    fontFamily = FontFamily.Monospace,
+                )
+                if (usage.inputTokens != null && usage.outputTokens != null && (usage.inputTokens > 0L || usage.outputTokens > 0L)) {
+                    Text(
+                        "Input: ${formatTokenCount(usage.inputTokens)}  ·  Output: ${formatTokenCount(usage.outputTokens)}",
+                        color = Muted,
+                        fontSize = 12.sp,
+                    )
+                }
+                if (usage.isExceeded) {
+                    Text("Context window limit reached. Compact the thread to continue smoothly.", color = errorColor, fontSize = 12.sp)
+                } else if (usage.isWarning) {
+                    Text("Approaching context window limit. Consider running /compact.", color = Warning, fontSize = 12.sp)
+                }
+            }
+        },
+        confirmButton = {
+            Row(horizontalArrangement = Arrangement.spacedBy(4.dp)) {
+                if (hasCompactCommand) {
+                    TextButton(
+                        enabled = canCompact,
+                        onClick = {
+                            if (model.draftText.isNotBlank() || state.attachments.isNotEmpty() || state.contextPaths.isNotEmpty()) {
+                                model.reportIssue("Send or clear your draft and attachments before compacting this thread.")
+                                onDismiss()
+                            } else {
+                                onDismiss()
+                                model.sendCompact()
+                            }
+                        },
+                    ) { Text("Compact") }
+                }
+                TextButton(onClick = onDismiss) { Text("Close") }
+            }
+        },
+        containerColor = Surface,
+    )
+}
+
+@Composable
 private fun Composer(
     state: AppState,
     model: ZedLinkViewModel,
@@ -1640,6 +1901,8 @@ private fun Composer(
     onClearChosenSlash: () -> Unit = {},
     onSubmitted: () -> Unit = {},
     onOpenSettings: () -> Unit = {},
+    contextUsage: ContextUsage? = null,
+    onOpenContextUsage: () -> Unit = {},
 ) {
     val draft = model.draftText
     LaunchedEffect(draft, chosenSlashDraft) {
@@ -1677,24 +1940,46 @@ private fun Composer(
     }
     val shape = RoundedCornerShape(22.dp)
     Column(Modifier.fillMaxWidth()) {
-    if (state.live) state.threadSettings?.let { settings ->
-        val agent = state.threads.firstOrNull { it.id == state.selectedThreadId }?.agentName ?: "Zed Agent"
-        val modelName = settings.acpActiveModelLabel
-            ?: settings.models.firstOrNull { it.modelId == settings.modelId && it.providerId == settings.providerId }?.name
-            ?: settings.modelId
-        val nativeEffortName = settings.thinkingEffort?.let { id ->
-            settings.thinkingEfforts.firstOrNull { it.id == id }?.name ?: id
+    val metaSettings = if (state.live) state.threadSettings else null
+    if (metaSettings != null || contextUsage != null) {
+        val metaText = metaSettings?.let { settings ->
+            val agent = state.threads.firstOrNull { it.id == state.selectedThreadId }?.agentName ?: "Zed Agent"
+            val modelName = settings.acpActiveModelLabel
+                ?: settings.models.firstOrNull { it.modelId == settings.modelId && it.providerId == settings.providerId }?.name
+                ?: settings.modelId
+            val nativeEffortName = settings.thinkingEffort?.let { id ->
+                settings.thinkingEfforts.firstOrNull { it.id == id }?.name ?: id
+            }
+            val effortLabel = settings.acpEffortLabel ?: when {
+                settings.thinkingSupported && settings.thinkingEnabled == true && nativeEffortName != null -> "Thinking · $nativeEffortName"
+                settings.thinkingSupported && settings.thinkingEnabled == true -> "Thinking"
+                else -> null
+            }
+            val modelWithEffort = listOfNotNull(modelName, effortLabel).joinToString(" ").ifBlank { null }
+            val routeLabel = if (state.isDirectLan) " · Direct LAN" else ""
+            agent + (modelWithEffort?.let { " · $it" } ?: "") + routeLabel
         }
-        val effortLabel = settings.acpEffortLabel ?: when {
-            settings.thinkingSupported && settings.thinkingEnabled == true && nativeEffortName != null -> "Thinking · $nativeEffortName"
-            settings.thinkingSupported && settings.thinkingEnabled == true -> "Thinking"
-            else -> null
+        Row(
+            Modifier.fillMaxWidth().padding(start = 22.dp, end = 16.dp, top = 2.dp, bottom = 2.dp),
+            verticalAlignment = Alignment.CenterVertically,
+            horizontalArrangement = Arrangement.spacedBy(8.dp),
+        ) {
+            if (metaText != null) {
+                Text(
+                    metaText,
+                    color = Muted,
+                    fontSize = 11.sp,
+                    maxLines = 1,
+                    overflow = TextOverflow.Ellipsis,
+                    modifier = Modifier.weight(1f).clickable(onClick = onOpenSettings).padding(vertical = 4.dp),
+                )
+            } else {
+                Spacer(Modifier.weight(1f))
+            }
+            if (contextUsage != null) {
+                ContextUsageBadge(usage = contextUsage, onClick = onOpenContextUsage)
+            }
         }
-        val modelWithEffort = listOfNotNull(modelName, effortLabel).joinToString(" ").ifBlank { null }
-        val routeLabel = if (state.isDirectLan) " · Direct LAN" else ""
-        Text(agent + (modelWithEffort?.let { " · $it" } ?: "") + routeLabel, color = Muted, fontSize = 11.sp,
-            maxLines = 1, overflow = TextOverflow.Ellipsis,
-            modifier = Modifier.fillMaxWidth().clickable(onClick = onOpenSettings).padding(horizontal = 22.dp, vertical = 4.dp))
     }
     if (confirmStop && canCancel) {
         Text("Tap Stop again within 4s to cancel this turn", color = Warning, fontSize = 11.sp,

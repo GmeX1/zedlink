@@ -49,6 +49,7 @@ data class NativeThread(
     val lastSequence: Int? = null,
     val lastActivityMs: Long? = null,
     val runningObservedMs: Long? = null,
+    val runningObservedAtMs: Long? = null,
 )
 
 /**
@@ -59,6 +60,11 @@ data class NativeThread(
 fun hasNewSessionActivity(previous: NativeThread, current: NativeThread): Boolean {
     if (previous.status != current.status) return true
     if (previous.currentTurnId != current.currentTurnId) return true
+    if (previous.lastSequence != null && current.lastSequence != null &&
+        current.lastSequence > previous.lastSequence
+    ) {
+        return true
+    }
     if ((current.approvalCount ?: 0) > (previous.approvalCount ?: 0)) return true
     if ((current.inputCount ?: 0) > (previous.inputCount ?: 0)) return true
     if (!previous.failed && current.failed) return true
@@ -67,6 +73,24 @@ fun hasNewSessionActivity(previous: NativeThread, current: NativeThread): Boolea
     ) {
         return true
     }
+    return false
+}
+
+/**
+ * Right after closing a thread, ignore pure updatedAtMs jitter, but still surface
+ * real transitions (such as Generating -> Idle, a newer sequence, or new approvals/inputs).
+ */
+fun hasAuthoritativeProgressAfterClose(previous: NativeThread, current: NativeThread): Boolean {
+    if (previous.status != current.status) return true
+    if (previous.currentTurnId != current.currentTurnId) return true
+    if (previous.lastSequence != null && current.lastSequence != null &&
+        current.lastSequence > previous.lastSequence
+    ) {
+        return true
+    }
+    if ((current.approvalCount ?: 0) > (previous.approvalCount ?: 0)) return true
+    if ((current.inputCount ?: 0) > (previous.inputCount ?: 0)) return true
+    if (!previous.failed && current.failed) return true
     return false
 }
 
@@ -240,6 +264,56 @@ data class NativeAgentError(val kind: String, val title: String, val message: St
     }
 }
 
+data class ContextUsage(
+    val usedTokens: Long,
+    val maxTokens: Long,
+    val inputTokens: Long? = null,
+    val outputTokens: Long? = null,
+) {
+    val valid: Boolean get() = maxTokens > 0L && usedTokens >= 0L
+    val ratio: Float get() = if (maxTokens > 0L) (usedTokens.toFloat() / maxTokens.toFloat()).coerceAtLeast(0f) else 0f
+    val percent: Int get() = kotlin.math.round(ratio * 100f).toInt().coerceAtLeast(0)
+    val isWarning: Boolean get() = valid && ratio >= 0.85f
+    val isExceeded: Boolean get() = valid && usedTokens >= maxTokens
+    val remainingTokens: Long get() = (maxTokens - usedTokens).coerceAtLeast(0L)
+
+    companion object {
+        fun decode(obj: org.json.JSONObject?): ContextUsage? {
+            if (obj == null) return null
+            val max = obj.optLong("max_tokens", -1L)
+            val used = obj.optLong("used_tokens", -1L)
+            if (max <= 0L || used < 0L) return null
+            val input = if (obj.has("input_tokens") && !obj.isNull("input_tokens")) {
+                obj.optLong("input_tokens", -1L).takeIf { it >= 0L }
+            } else null
+            val output = if (obj.has("output_tokens") && !obj.isNull("output_tokens")) {
+                obj.optLong("output_tokens", -1L).takeIf { it >= 0L }
+            } else null
+            return ContextUsage(used, max, input, output)
+        }
+
+        fun fromSettings(settings: NativeThreadSettings?): ContextUsage? {
+            val used = settings?.usedTokens ?: return null
+            val max = settings.maxTokens ?: return null
+            if (max <= 0 || used < 0) return null
+            return ContextUsage(used.toLong(), max.toLong())
+        }
+    }
+}
+
+fun formatTokenCount(tokens: Long): String {
+    if (tokens < 1_000L) return tokens.toString()
+    if (tokens < 1_000_000L) {
+        val k = tokens / 1_000.0
+        val rounded = kotlin.math.round(k * 10.0) / 10.0
+        if (rounded >= 1_000.0) return "1M"
+        return if (rounded % 1.0 == 0.0) "${rounded.toLong()}k" else String.format(java.util.Locale.US, "%.1fk", rounded)
+    }
+    val m = tokens / 1_000_000.0
+    val rounded = kotlin.math.round(m * 10.0) / 10.0
+    return if (rounded % 1.0 == 0.0) "${rounded.toLong()}M" else String.format(java.util.Locale.US, "%.1fM", rounded)
+}
+
 data class ThreadSnapshot(
     val threadId: String,
     val title: String,
@@ -265,6 +339,7 @@ data class ThreadSnapshot(
     val draftRevision: Long? = null,
     val draftHasMentions: Boolean = false,
     val runningObservedMs: Long? = null,
+    val contextUsage: ContextUsage? = null,
 ) {
     val isBusy: Boolean get() = status == "Generating" || currentTurnId != null
     fun waitingForUser(inputs: List<NativeElicitation>) =
@@ -302,6 +377,8 @@ data class NativeEntry(
     val reasoning: List<String>,
     val toolName: String? = null,
     val toolStatus: String? = null,
+    val toolCommand: String? = null,
+    val toolDetails: String? = null,
 ) {
     companion object {
         private const val MAX_ENTRY_CACHE_SIZE = 200
@@ -371,15 +448,35 @@ data class NativeEntry(
             val reasoning = extractReasoning(markdown)
             val cleaned = removeReasoning(markdown).trim()
             if (cleaned.startsWith("**Tool Call: ")) {
-                val closeMarker = cleaned.indexOf("**\n", startIndex = 13)
+                val knownStatusMarker = Regex(
+                    "\\*\\*\\nStatus: (?:Completed|In Progress|InProgress|Pending|Waiting for confirmation|Paused|Failed|Rejected|Canceled)(?:\\n|$)"
+                ).find(cleaned, startIndex = 13)?.range?.first
+                val closeMarker = knownStatusMarker ?: cleaned.indexOf("**\n", startIndex = 13)
                 val first = cleaned.lineSequence().firstOrNull().orEmpty()
-                val (name, rest) = if (closeMarker > 13) {
-                    cleaned.substring(13, closeMarker).replace('\n', ' ').trim() to cleaned.substring(closeMarker + 3)
-                } else {
-                    first.removePrefix("**Tool Call: ").removeSuffix("**").trim() to cleaned.substringAfter('\n', "")
+                val (rawCommand, rest) = when {
+                    closeMarker > 13 -> cleaned.substring(13, closeMarker).trim() to cleaned.substring(closeMarker + 3)
+                    cleaned.endsWith("**") && cleaned.length > 15 -> cleaned.substring(13, cleaned.length - 2).trim() to ""
+                    else -> first.removePrefix("**Tool Call: ").removeSuffix("**").trim() to cleaned.substringAfter('\n', "")
                 }
-                val status = rest.lineSequence().firstOrNull()?.takeIf { it.startsWith("Status: ") }?.removePrefix("Status: ")?.trim()
-                return NativeEntry(EntryKind.TOOL, "Zed tool", cleaned, reasoning, name, status)
+                val compactName = rawCommand
+                    .lineSequence()
+                    .map { it.trim() }
+                    .filter { it.isNotEmpty() }
+                    .joinToString(" ")
+                    .ifBlank { rawCommand.trim() }
+                val firstRestLine = rest.lineSequence().firstOrNull()
+                val status = firstRestLine?.takeIf { it.startsWith("Status: ") }?.removePrefix("Status: ")?.trim()
+                val details = (if (status != null) rest.substringAfter('\n', "") else rest).trim()
+                return NativeEntry(
+                    kind = EntryKind.TOOL,
+                    label = "Zed tool",
+                    body = cleaned,
+                    reasoning = reasoning,
+                    toolName = compactName,
+                    toolStatus = status,
+                    toolCommand = rawCommand.takeIf { it.isNotBlank() },
+                    toolDetails = details.takeIf { it.isNotBlank() },
+                )
             }
             return NativeEntry(EntryKind.OTHER, "Native entry", cleaned, reasoning)
         }

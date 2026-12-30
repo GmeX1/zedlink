@@ -40,6 +40,25 @@ object WhatsNew {
 
     val releases: List<WhatsNewRelease> = listOf(
         WhatsNewRelease(
+            versionCode = 46,
+            versionName = "0.5.8",
+            summary = "Zed-style context usage ring, collapsible long commands and code blocks, live-update reliability fixes, and audit hardening.",
+            items = listOf(
+                WhatsNewItem(
+                    title = "Context usage ring",
+                    detail = "Added a circular context gauge next to the model bar above the input box. Tap it to view Context usage details (tokens, percentage, input/output split) and run /compact safely without touching drafts or attachments.",
+                ),
+                WhatsNewItem(
+                    title = "Collapsible long commands and code blocks",
+                    detail = "Long inline scripts in tool cards, approval prompts, and code blocks collapse to a compact preview and expand on tap with one-tap copy, staying open while streaming.",
+                ),
+                WhatsNewItem(
+                    title = "Fixed live-update stalls and session status",
+                    detail = "Detects missed sequence updates on WebSocket keepalives, resyncs cleanly with backoff on RESYNC_REQUIRED, refreshes sessions immediately on return so completed threads show New activity instead of stale Running · 0s, and ticks active timers smoothly.",
+                ),
+            ),
+        ),
+        WhatsNewRelease(
             versionCode = 44,
             versionName = "0.5.6",
             summary = "Hotfix for cold-start crash when reopening ZedLink with a paired profile.",

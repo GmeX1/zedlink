@@ -391,6 +391,18 @@ class LocalCache(context: Context) {
                 }
                 snapshot.activityPhase?.let { put("activity_phase", it) }
                 snapshot.runningObservedMs?.let { put("running_observed_ms", it) }
+                snapshot.contextUsage?.let { usage ->
+                    put(
+                        "context_usage",
+                        JSONObject()
+                            .put("used_tokens", usage.usedTokens)
+                            .put("max_tokens", usage.maxTokens)
+                            .apply {
+                                usage.inputTokens?.let { put("input_tokens", it) }
+                                usage.outputTokens?.let { put("output_tokens", it) }
+                            },
+                    )
+                }
             }
             .put("saved_at_ms", System.currentTimeMillis())
 
@@ -480,6 +492,7 @@ class LocalCache(context: Context) {
                 entryMeta = meta,
                 activityPhase = root.optString("activity_phase").takeIf { it.isNotBlank() && it != "null" },
                 runningObservedMs = if (root.has("running_observed_ms") && !root.isNull("running_observed_ms")) root.optLong("running_observed_ms") else null,
+                contextUsage = ContextUsage.decode(root.optJSONObject("context_usage")),
             )
         }.getOrNull()
     }
